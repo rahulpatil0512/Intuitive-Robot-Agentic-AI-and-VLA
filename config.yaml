@@ -1,0 +1,136 @@
+# ============================================================================
+#  Intuitive Robot - all settings in one place
+#  Lines starting with # are comments. Change values, keep the indentation.
+# ============================================================================
+
+# ---------------------------------------------------------------- the table --
+scene:
+  # Names of the 4 holes AS SEEN IN THE OVERHEAD CAMERA IMAGE.
+  holes: [top left, top right, bottom left, bottom right]
+  bins: 2
+  # Only used to SUGGEST a colour mix while recording. Colours are never part of
+  # what the VLA learns, so any pill works later. The robot's eyes find colours.
+  # A white pill on the white holder is hard to see: check "python main.py look".
+  pill_colors: [red, blue, green, black]
+
+# ---------------------------------------------------------------- hardware --
+robot:
+  type: so101_follower
+  port: COM3
+  id: follower          # must match your calibration file name
+teleop:
+  type: so101_leader
+  port: COM4
+  id: leader
+
+cameras:
+  # The camera text LeRobot gets for record AND for running the policy.
+  # camera1 = overhead (head) camera, camera2 = wrist camera.
+  # Keep these two NAMES: smolVLA expects camera1/camera2, so no rename is needed.
+  # If you already use a working cameras text with a crop, paste it here but
+  # keep the names camera1 and camera2.
+  lerobot: "{ camera1: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, camera2: {type: opencv, index_or_path: 1, width: 640, height: 480, fps: 30}}"
+  # The overhead camera number for the robot's own "eyes" (VLM + OpenCV).
+  overhead_index: 0
+  width: 640
+  height: 480
+
+# ------------------------------------------------------------ LeRobot tools --
+lerobot:
+  record_executable: lerobot-record
+  train_executable: lerobot-train
+  rollout_executable: lerobot-rollout
+
+dataset:
+  # The dataset the model is trained on. intuitive_pills_48_target is the copy of
+  # your 48 recorded episodes WITH the target numbers (python main.py make-target-dataset).
+  name: intuitive_pills_48_target
+  dir: E:/Rahul/Application_Project_Rahul/Recorded_Data
+  recorded_name: intuitive_pills_48   # the original recording (never changed)
+  repo_prefix: rahul0512
+  episodes: 48                # 3 per colour x 2 colours x 4 holes x 2 bins
+  episode_time_s: 30
+  reset_time_s: 1
+  display_data: false
+  seed: 7                     # same seed = same recording plan
+
+# ---------------------------------------------------------------- training --
+training:
+  policy: smolvla             # which entry of "policies" below to train
+  policies:
+    smolvla:
+      # Local copy of the base model (LeRobot on Windows breaks "lerobot/smolvla_base").
+      # Download once:  hf download lerobot/smolvla_base --local-dir models/smolvla_base
+      args: ["--policy.path={project}/models/smolvla_base", "--policy.scheduler_decay_steps=20000"]
+    act:                      # baseline for comparison. Gets the target via the 6 numbers too.
+      args: ["--policy.type=act"]
+  steps: 20000
+  batch_size: 16              # RTX 2080 Ti: 16 is safe. Out of memory -> 8
+  save_freq: 5000
+  device: cuda
+  output_dir: outputs/train
+  # Episodes NOT used for training (bad grasps). Numbers as in the dataset.
+  exclude_episodes: [17, 26, 39]
+  rename_map: ""              # only if LeRobot reports a camera name mismatch
+  extra_args: ["--dataset.image_transforms.enable=true", "--seed=1000", "--wandb.enable=false"]
+
+# ------------------------------------------------- running the trained VLA --
+vla:
+  # empty = newest checkpoint in outputs/train/smolvla_intuitive_pills_48_target.
+  # To use another checkpoint, put the path of its pretrained_model folder here.
+  policy_path: ""
+  # The sentence the VLA gets. It MUST be the same in recording and at runtime.
+  # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
+  # WHICH hole holds the pill the user asked for.
+  prompt: "Pick the pill from the {hole} hole and place it in bin {bin}."
+  # The model gets the target hole and bin as 6 extra numbers (robot/target.py).
+  # Needs a model trained on the converted dataset (make-target-dataset).
+  target_conditioning: true
+  auto_stop: true             # stop when the arm is back in its start pose
+  auto_stop_min_s: 6          # never stop before this many seconds
+  duration_s: 60              # hard time limit for one pick-and-place
+  retries: 1                  # try again once if the pill is still in its hole
+  free_gpu_before_move: true  # unload Ollama models so the VLA has GPU memory
+  extra_args: []             # e.g. ["--inference.type=rtc"]
+
+# ------------------------------------------------------------ agent (brain) --
+agent:
+  confirm_before_moving: false   # true = robot always asks "Shall I?" first
+  verify_after_move: true        # look again and check the pill is gone
+  verify_with_vlm: true          # the VLM checks too (slower, but it can see any colour)
+  verify_bin: true               # also try to see the pill inside the bin
+
+llm:                          # understands what you say
+  enabled: true
+  base_url: http://localhost:11434
+  model: qwen2.5:7b-instruct
+  timeout_s: 40
+
+vlm:                          # looks at the camera picture
+  enabled: true
+  model: qwen2.5vl:7b
+  timeout_s: 60
+
+perception:
+  scene_file: data/scene.json
+  occupied_diff: 22           # how different a hole must look from "empty"
+  hole_radius_factor: 0.16    # size of the checked circle (x hole distance)
+  bin_min_pixels: 60
+
+# ------------------------------------------------------------------ speech --
+stt:
+  model_size: medium          # small = faster, medium = more accurate
+  device: auto                # auto | cuda | cpu
+  language: en
+audio:
+  sample_rate: 16000
+  input_device: null          # null = Windows default microphone
+  silence_s: 1.0
+  max_utterance_s: 14
+  min_rms: 0.010
+tts:
+  engine: auto                # auto | kokoro | pyttsx3
+  kokoro_model: models/kokoro-v1.0.onnx
+  kokoro_voices: models/voices-v1.0.bin
+  voice: af_heart             # warm American female. Others: af_bella, af_nicole, af_sarah
+  speed: 1.0

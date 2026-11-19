@@ -1,0 +1,610 @@
+# Intuitive Robot
+
+Talk to a robot arm. It understands what you want, looks at the table, finds
+the pills you mean, moves them into the bin you named, checks the result and
+tells you what happened.
+
+```
+You speak
+   |  Whisper (speech to text)
+   v
+AGENT (LangGraph + Ollama LLM)      "what does the user want?"
+   |
+   v
+EYES (camera + OpenCV + Ollama VLM) "which pill is in which hole?"
+   |
+   v
+AGENT decides                        unclear? -> asks you.  clear? -> goes on
+   |
+   v
+VLA (smolVLA, trained on your 40 episodes) moves the arm
+   |
+   v
+EYES (VLM) look again -> AGENT checks the result -> robot tells you what happened
+```
+
+Everything runs on your own PC. No API key, no cloud, no cost.
+
+---
+
+## 0. Read this first
+
+### What is finished and what is not
+
+| Part | State |
+|---|---|
+| Understanding sentences, asking back, deciding, explaining | Built and tested (31 automatic tests) |
+| Eyes: OpenCV + VLM, checking the result | Built. Tested on drawn test pictures, **not on your camera** |
+| Recording plan + recording tool | Built. Tested with a stand-in for LeRobot, **not on your arm** |
+| Training and running the VLA | Commands built from the current LeRobot source. **Not run on your PC** |
+| The trained model itself | **Does not exist yet.** You record 40 episodes and train it |
+
+So: this is the complete code. But the robot only moves after you record and
+train. Nobody can promise the success rate before that.
+
+### Who does what
+
+| Part | Its job | Learns from your recordings? |
+|---|---|---|
+| Agent (LLM + LangGraph) | understands you, decides, asks back, replies | no |
+| VLM + OpenCV | finds the pills, their colour, which hole they are in | no |
+| VLA (smolVLA) | the hand: picks a pill from a named hole, drops it in a named bin | **yes** |
+
+So the recordings teach **only the hand**. Colour is never taught.
+
+### The sentence the VLA gets
+
+```
+Pick the pill from the top left hole and place it in bin 2.
+```
+
+- **No colour in it.** You say "pick all the blue pills". The VLM finds them,
+  for example in the top right and bottom left holes. The agent then gives the
+  VLA one sentence per pill, with the hole.
+- **The hole must be in it.** With several pills in the holder, "pick the pill"
+  alone does not tell the VLA which one. It would grab whichever it learned to
+  like. The hole is how the AI guides the hand.
+- **The same sentence in recording and at runtime.** The recording tool and the
+  agent both build it from `vla.prompt` in `config.yaml`. Do not change it after
+  recording.
+
+### What "any pill" really means
+
+- **Any colour: yes.** The hand never sees colour in its sentence. You mix
+  colours while recording so it does not link a hole to a colour.
+- **Any shape or size: no.** The hand learns the grasp for the pills you record
+  with. A much smaller, flat or round pill may slip. Record with the pill size
+  you will use in the demo.
+
+### Do the other pills stay in the holder while recording?
+
+Yes. If only one pill is ever in the holder, the VLA learns "grab the only thing
+there" and ignores the hole in the sentence. The plan (step 9) puts 1 to 4 pills
+in the holder and changes the target hole each time.
+
+### How does the robot know which bin is bin 1?
+
+- You click the bins once in `setup-scene`. The first one you click is bin 1.
+- The VLA learns "bin 1 = that place" from the recordings. So **never swap or
+  move the bins** after recording.
+- A paper "1" and "2" next to the bins helps people and the video. The robot does
+  not need it.
+
+### Things that will bite you if you ignore them
+
+- **White pill on the white holder**: the camera can hardly see it. Test it with
+  `python main.py look` before you promise it in the video.
+- **40 episodes is the minimum** for 4 holes x 2 bins (5 per hole-and-bin pair).
+  If the hand misses a lot, step 13 tells you how to add more without losing
+  the 40 you have.
+- **Do not move** the holder, bins, lamps or cameras between recording and use.
+- **Same camera names** everywhere: `camera1` (overhead), `camera2` (wrist).
+- **Speed**: before every move the VLA model is loaded again. That takes about
+  20 to 40 seconds. It is the safe way with LeRobot today. Plan it into the video.
+
+---
+
+## 1. What you need
+
+| Thing | Notes |
+|---|---|
+| Lab PC with Windows and the NVIDIA GPU | The one you use now |
+| SO-101 follower + leader arm, calibrated | ids `follower` and `leader` |
+| Overhead camera + wrist camera | Fixed, not loose |
+| LeRobot in the conda env `gpu` | Already installed |
+| Microphone + speakers | A USB headset is best |
+| Ollama | Free local AI models |
+
+---
+
+## 2. Install (one time)
+
+Open **Anaconda Prompt**.
+
+### 2.1 Get the project
+
+```
+git clone https://github.com/<your-user>/Intuitive-Robot-Agentic-AI-and-VLA.git E:\Rahul\Intuitive_Robot
+```
+
+### 2.2 LeRobot (exact version this project was built with)
+
+This version (v1) needs **LeRobot 0.6.2, commit `ef88d4e52b9f3a16638e4b73202d619b7606fd41`
+(6 Aug 2026)**, plus a few local changes. LeRobot itself is not in this
+repository; the local changes are in
+`third_party/lerobot-v0.6.2-ef88d4e-local-changes.patch`.
+
+```
+conda activate gpu
+cd E:\Rahul\Intuitive_Robot
+git clone https://github.com/huggingface/lerobot.git lerobot
+cd lerobot
+git checkout ef88d4e52b9f3a16638e4b73202d619b7606fd41
+git apply ..\third_party\lerobot-v0.6.2-ef88d4e-local-changes.patch
+pip install -e ".[smolvla,feetech]"
+cd ..
+```
+
+### 2.3 Python packages (in the same env)
+
+```
+pip install -r requirements.txt
+```
+
+### 2.4 Ollama and the two models
+
+1. Install Ollama from https://ollama.com/download
+2. In a terminal:
+
+```
+ollama pull qwen2.5:7b-instruct
+ollama pull qwen2.5vl:7b
+ollama list
+```
+
+- `qwen2.5:7b-instruct` understands your sentence (LLM).
+- `qwen2.5vl:7b` looks at the camera picture (VLM). About 6 GB download.
+
+### 2.5 The voice
+
+```
+python main.py setup-voice
+```
+
+This downloads a warm American female voice (Kokoro, about 340 MB) into the
+`models` folder. Without it the robot uses the Windows voice "Zira".
+
+To try another voice, change `tts.voice` in `config.yaml`:
+`af_heart` (default), `af_bella`, `af_nicole`, `af_sarah`.
+
+---
+
+## 3. Settings (config.yaml)
+
+Open `config.yaml` with Notepad. Check these parts:
+
+```yaml
+robot:
+  port: COM3        # follower.  Find it with: lerobot-find-port
+  id: follower
+teleop:
+  port: COM4        # leader
+  id: leader
+
+cameras:
+  lerobot: "{ camera1: {type: opencv, index_or_path: 0, ...}, camera2: {type: opencv, index_or_path: 1, ...}}"
+  overhead_index: 0
+```
+
+- `camera1` must be the **overhead** camera, `camera2` the **wrist** camera.
+  Find the numbers with `lerobot-find-cameras opencv`.
+- If you already have a working cameras text (with your crop), paste it into
+  `cameras.lerobot`, but name the cameras `camera1` and `camera2`.
+- `overhead_index` is the same number as camera1. The robot's eyes use it.
+
+---
+
+## 4. Check everything
+
+```
+python main.py check
+```
+
+- `[ OK ]` good. `[TODO]` a later step. `[WARN]` works, but weaker.
+- `[WARN] ... not found in its --help` can be a false alarm. If the real command
+  later fails, send me the output of that command with `--help`.
+
+---
+
+## 5. Test the brain at your desk (no robot needed)
+
+```
+python main.py chat --sim
+```
+
+A pretend table with red, blue, green, black. Type:
+
+```
+put the red pill in bin 2
+pick the blue pill                 (it asks: which bin?)
+two
+put everything except black in bin 1
+what do you see
+why did you do that
+stop
+```
+
+Other pretend tables: `python main.py chat --sim red,red,empty,blue`
+
+With the microphone: `python main.py voice --sim`
+
+Do this first. It shows you how the robot talks and decides before any hardware.
+
+---
+
+## 6. Show the robot where the holes and bins are (one time)
+
+1. Fix the holder and the bins to the table (tape or the magnets).
+2. **Empty the holder.** Move the arm to its rest pose so it does not cover the holder.
+3. Run:
+
+```
+python main.py setup-scene
+```
+
+4. A window shows the camera picture. Click what the green text asks:
+   - the centre of each hole (top left, top right, bottom left, bottom right
+     **as you see them in the picture**)
+   - two opposite corners of bin 1, then of bin 2
+   - right click = undo
+5. Open `data\scene_check.png`. Circles must sit on the holes, boxes on the bins.
+
+If the window does not open, the program tells you how to type the positions.
+
+Do this again whenever the camera, holder or bins moved.
+
+---
+
+## 7. Check the robot's eyes
+
+Put some pills in the holder.
+
+```
+python main.py look
+```
+
+You get a table like this:
+
+```
+hole          result      OpenCV    VLM       difference to empty
+top left      red         red       red       91.2
+top right     empty       -         -         3.1
+```
+
+- Open `data\last_look.png` to see it drawn on the picture.
+- Empty holes should show a small number (under 10). Pills a big one (over 40).
+- If an empty hole is seen as a pill: raise `perception.occupied_diff`.
+- If a pill is seen as empty: lower it.
+- "(unsure)" means OpenCV and the VLM disagree. The robot will ask you first.
+
+Try every colour in every hole once. **Fix the eyes before recording.**
+
+---
+
+## 8. How the table must look (recording AND use)
+
+- Holder, bins, cameras and lamps at the same place. Always.
+- Lamps on. No sunlight change if possible (close the blinds).
+- Nothing else on the table. No hands, cables or phone in the camera picture.
+- One fixed **rest pose** for the arm. Every episode starts and ends there.
+- Bins **empty** at the start of every episode.
+
+---
+
+## 9. Record the 40 episodes
+
+### 9.1 Make the plan
+
+```
+python main.py plan
+```
+
+It prints the balance and writes `data\episode_plan_intuitive_pills.csv`.
+
+- 40 episodes: each hole 10 times, each hole into each bin 5 times.
+- 10 blocks of 4 episodes. Every block picks from every hole once.
+  - **clearing block**: start with 4 pills. Pick one after the other. Do **not**
+    put them back. (The hand learns holders with 4, 3, 2 and 1 pills.)
+  - **restore block**: put the picked pill **back** after each episode.
+    (Same picture, different sentence. This teaches the hand to listen.)
+- The plan suggests a colour for every hole and changes the mix every block.
+  The colour is only for variety. Use any pills you have, just keep mixing.
+
+### 9.2 Record
+
+```
+python main.py record
+```
+
+For every episode the program shows:
+
+```
+================ Episode 1 of 40 ================
+  NEW BLOCK 1 (clearing). Fill the holder like this
+  (colours are only a suggestion - any pills, just keep mixing them):
+      top left      : black
+      top right     : red   <-- TARGET
+      bottom left   : green
+      bottom right  : blue
+  Both bins must be EMPTY. Arm in the rest pose.
+  TASK: pick the pill from the TOP RIGHT hole -> BIN 2
+  Sentence saved with this episode: "Pick the pill from the top right hole and place it in bin 2."
+```
+
+1. Fill the holder like that (all 4 holes in a new block). Empty the bins. Arms in the rest pose.
+2. Press ENTER. Wait until LeRobot says recording started.
+3. With the leader arm: go to the target pill, grasp, lift, move over the bin,
+   release, go back to the rest pose.
+4. Press **RIGHT ARROW** to finish. **LEFT ARROW** records this episode again.
+5. The program asks if the take was clean. Type `b` if it was bad.
+
+You can stop any time (`q`). Run `python main.py record` again and it continues
+where you stopped. `python main.py record --count 10` records 10 and stops.
+
+Each episode starts LeRobot again (about 15 seconds). That is on purpose: every
+episode gets its own sentence. Plan about 1 hour for all 40.
+
+### 9.3 Rules for good episodes
+
+- **Only pick the target hole.** Do not touch the other pills.
+- **Pills always stand the same way** in the hole (upright, fully pushed in).
+- Same style every time: straight down, close fully, short pause, lift, move,
+  short pause above the bin, open, back to rest.
+- Smooth and not too fast. No searching, no second tries. A bad take is `b`.
+- Aim for 12 to 20 seconds per episode.
+
+### 9.4 Progress and bad takes
+
+```
+python main.py status
+python main.py mark-bad 12      # dataset episode 12 was bad after all
+```
+
+Bad episodes are left out of training and come back at the end of the plan.
+
+---
+
+## 10. Train (with the target numbers)
+
+### Why the first model always went to the top left hole
+
+- The model got the target only as words ("top left ... bin 1"). The 8 sentences
+  differ by two or three words, and with 48 episodes smolVLA learned one movement
+  and repeated it. Others report the same: smolVLA trained this way (only its
+  action part) mostly ignores changed instructions (LeRobot issue #4463).
+- It also kept reaching into the empty hole: it relied on the arm position and
+  did not really use the camera. It also had no rule for "the job is done".
+
+### The fix (no new recording needed)
+
+- **Six numbers tell the model the target**, next to the 6 joint values:
+  one number per hole and one per bin, the chosen ones are 1, the rest 0.
+  The model uses the arm-position input strongly, so it cannot ignore these.
+- **The AI still decides.** The VLM finds the pill, the agent chooses the hole
+  and bin, and the runner turns that into the six numbers.
+- **Auto stop**: the arm stops once it has left its start pose and come back.
+- Tested in my workspace with LeRobot from 6 Aug 2026 (your version): a small
+  test model trained with the six numbers chose the right target in 32 of 32
+  checks. This is a test on fake data, not your robot.
+
+### Step 1: add the numbers to your recording (about 1 minute)
+
+```
+python main.py make-target-dataset
+```
+
+- Reads `...\Recorded_Data\intuitive_pills_48` (never changed).
+- Writes `...\Recorded_Data\intuitive_pills_48_target`.
+- It must print **6** episodes for each of the 8 targets.
+
+### Step 2: train
+
+```
+python main.py train --dry-run     # shows the command
+python main.py train
+```
+
+- Uses the local base model in `models\smolvla_base` (download once:
+  `hf download lerobot/smolvla_base --local-dir models\smolvla_base`).
+- 20 000 steps, about 10 hours on the RTX 2080 Ti. Run it overnight.
+- Checkpoints: `outputs\train\smolvla_intuitive_pills_48_target\checkpoints\005000 ... 020000`.
+- Stopped -> `python main.py train --resume`. Out of memory -> `training.batch_size: 8`.
+
+### Step 3: check the model offline (no robot)
+
+```
+python main.py check-model
+python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_target/checkpoints/010000/pretrained_model
+```
+
+- **target accuracy** must be well above 12 % (guessing). Aim for 75 % or more.
+- You can run it on the 5 000-step checkpoint while training continues.
+
+---
+
+## 11. Robot test: the accuracy table
+
+Pills in ALL 4 holes, bins empty, arm in its rest pose, hand near the power switch.
+
+```
+python main.py test-vla
+```
+
+- Runs all 8 hole x bin tests one by one and asks after each what happened.
+- Saves a CSV in `logs\`. That table is your honest success rate for the report.
+- Compare checkpoints: `python main.py test-vla --policy <path to pretrained_model>`.
+- One move only: `python main.py move --hole "top left" --bin 2`.
+- With the camera choosing the hole: `python main.py move --color red --bin 2`.
+
+---
+
+## 12. The full demo
+
+```
+python main.py chat       # typing
+python main.py voice      # speaking
+```
+
+Wait for `[listening - speak now]`, then speak.
+
+### What you can say
+
+| You say | The robot does |
+|---|---|
+| "Pick the red pill and put it in bin 2" | looks, says what it sees, moves, checks, reports |
+| "Pick all the blue pills and put them in bin 2" | finds every blue pill, moves them one by one, checks each |
+| "Put the yellow pill in bin 1" (a colour never recorded) | the VLM finds it, the hand picks it from its hole |
+| "Put the red and the blue pill in bin 1" | moves both, one after the other |
+| "Red in bin 1 and black in bin 2" | two moves, two bins |
+| "Put everything in bin 1" | moves every pill |
+| "Everything except the black one in bin 2" | leaves black |
+| "Pick the blue pill" | asks "Into which bin?" - answer "two" |
+| "Pick the pill" (only one pill there) | takes it. With more pills it asks which |
+| two red pills, "the red pill" | asks which one - answer "the left one" or "both" |
+| "Put the yellow pill in bin 1" (no yellow) | "I do not see a yellow pill. I see red and blue." |
+| "What do you see?" | describes the holder |
+| "Why did you do that?" | explains its last decision |
+| "Never mind" | cancels the open question |
+| "Stop" / "Goodbye" | ends |
+
+### How it stays safe
+
+- Two readers check your sentence (fixed rules + LLM). They disagree -> no move.
+- Two viewers check each hole (OpenCV + VLM). They disagree -> the robot asks you.
+- After every move it looks again (OpenCV + VLM). Pill still there -> it tries
+  once more, then stops and tells you. It never says "done" without looking.
+  Faster but less smart: `agent.verify_with_vlm: false`.
+- Want a question before every move? Set `agent.confirm_before_moving: true`.
+- Emergency: power switch. Ctrl+C stops the program.
+
+### The log (for your thesis)
+
+Every sentence is saved in `logs\session_....jsonl`: what was heard, what both
+readers understood, what the eyes saw, what was decided, the result and the
+time. This is your explainability and evaluation data.
+
+---
+
+## 13. If the arm does not do well
+
+Work through this in order. Change one thing at a time.
+
+1. **Wrong hole picked** -> check `python main.py look` first. If the eyes are
+   right, the hand ignored the hole in the sentence: record 20 more episodes.
+   Set `dataset.episodes: 60` in `config.yaml`, run `python main.py plan --force`
+   (your 40 recorded episodes stay exactly valid), then `record` and `train`
+   again (rename the old `outputs\train\smolvla_intuitive_pills` folder first).
+2. **Right pill, misses by 1-2 cm** -> camera moved, or too few episodes for that
+   hole. Check `scene_check.png`, then record 10 more for that hole.
+3. **Arm does not move at all** -> run `python main.py move ... --dry-run`, copy
+   the command, run it by hand and send me the text it prints.
+4. **Jerky movement** -> add to `vla.extra_args`:
+   `["--inference.type=rtc", "--inference.rtc.execution_horizon=10", "--inference.rtc.max_guidance_weight=10.0"]`
+5. **Try an earlier checkpoint** -> set `vla.policy_path` to e.g.
+   `outputs/train/smolvla_intuitive_pills/checkpoints/010000/pretrained_model`
+
+---
+
+## 14. All commands
+
+| Command | What it does |
+|---|---|
+| `python main.py check` | tests the whole setup |
+| `python main.py setup-voice` | downloads the female voice |
+| `python main.py setup-scene` | mark holes and bins (holder empty!) |
+| `python main.py look` | what the robot sees now (`--no-vlm` = OpenCV only) |
+| `python main.py plan` | create / show the recording plan |
+| `python main.py record` | record the next episodes (`--count 10`) |
+| `python main.py status` | progress |
+| `python main.py mark-bad N` | leave dataset episode N out |
+| `python main.py make-target-dataset` | add the target numbers to the recording |
+| `python main.py train` | train (`--resume`, `--dry-run`) |
+| `python main.py check-model` | offline: does the model follow the target? (`--policy`) |
+| `python main.py test-vla` | robot test of all 8 targets, accuracy table (`--policy`, `--hole`) |
+| `python main.py move --color red --bin 2` | one move without voice (`--hole "top left"`, `--dry-run`) |
+| `python main.py chat` | type to the robot (`--sim` = no robot) |
+| `python main.py voice` | speak to the robot (`--sim` = no robot) |
+| `python -m pytest tests -q` | self-tests |
+
+---
+
+## 15. Problems and fixes
+
+| Problem | Fix |
+|---|---|
+| `Could not start 'lerobot-record'` | `conda activate gpu`. Or put the full path of the .exe in `config.yaml` (`lerobot` section). |
+| `Could not open camera 0` | Another program uses it (close LeRobot, Teams, camera app). Or wrong `overhead_index`. |
+| Follower jumps when recording starts | Wrong `id`, or the leader was not in the same pose as the follower. |
+| Record says the folder already exists | A first try broke. The tool moves it to `datasets\_old`. Run `record` again. |
+| VLM is slow | Normal on the first call (model loads). Faster: `python main.py look --no-vlm` to compare. You can set `vlm.enabled: false`; then only OpenCV is used. |
+| GPU out of memory during a move | Keep `vla.free_gpu_before_move: true`. Set `stt.device: cpu` and `stt.model_size: small`. |
+| Robot hears nothing | Set `audio.input_device` to your microphone number. Lower `audio.min_rms` to `0.005`. |
+| Robot cuts you off | Raise `audio.silence_s` to `1.5`. |
+| "red" is heard as "read" | Already handled. Other slips: speak a bit slower, keep `stt.model_size: medium`. |
+| No sound | Check the Windows output device. Try `tts.engine: pyttsx3`. |
+| Ollama not reachable | `ollama serve`, then `ollama list`. |
+
+---
+
+## 16. Folders
+
+```
+Intuitive_Robot/
+  main.py               start here
+  config.yaml           every setting
+  requirements.txt
+  robot/
+    agent.py            the brain: understand -> look -> decide -> act (LangGraph)
+    language.py         rule reader + LLM prompt + cross-check
+    llm.py              Ollama client (LLM and VLM)
+    perception.py       camera, OpenCV colour check, VLM check, scene setup
+    lerobot_cli.py      record / train / run-the-VLA commands
+    target.py           the six target numbers (which hole, which bin)
+    target_dataset.py   adds those numbers to a recorded dataset
+    vla_runner.py       runs the VLA once with the target numbers + auto stop
+    check_model.py      offline check: does the model follow the target?
+    plan.py             the 40-episode recording plan
+    speech.py           microphone + Whisper, and the voice
+  data/                 scene.json, plan, check pictures
+  datasets/             your recorded episodes
+  outputs/              trained models
+  logs/                 one file per session
+  models/               voice files and models\smolvla_base
+  tests/                self-tests
+```
+
+### Adding another VLA model later
+
+In `config.yaml` under `training.policies` add a new entry with its LeRobot
+arguments, then set `training.policy` to its name. Recording stays the same. A
+later UI only has to change that one setting.
+
+Note: ACT is listed as a baseline, but **ACT cannot read the sentence**. With
+several pills in the holder it cannot know which one you mean. Use it only for
+comparison.
+
+### What is NOT in the GitHub repository
+
+The project has no keys, passwords or accounts. `.gitignore` keeps these out:
+datasets, trained models (`outputs/`), base model and voice files (`models/`),
+session logs (`logs/`), camera pictures (`data/*.png`) and the LeRobot copy
+(`lerobot/`). Get them again like this:
+
+- base model: `hf download lerobot/smolvla_base --local-dir models\smolvla_base`
+- voice: `python main.py setup-voice`
+- scene pictures: `python main.py setup-scene`
+- dataset and trained model: from your own recording / training (not shared)
+
+## License
+
+MIT, see `LICENSE`.

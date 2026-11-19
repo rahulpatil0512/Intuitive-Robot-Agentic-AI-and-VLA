@@ -1,0 +1,56 @@
+# ===================================================================
+#  Never commit these. Not even once (git history keeps everything).
+# ===================================================================
+
+# --- secrets (the project needs none; this is a safety net) ---
+.env
+*.env
+*.key
+*.pem
+*token*
+secrets*
+credentials*
+*credentials*.json
+.huggingface/
+.netrc
+
+# --- big or personal files ---
+datasets/*
+!datasets/.gitkeep
+outputs/*
+!outputs/.gitkeep
+models/*
+!models/.gitkeep
+logs/*
+!logs/.gitkeep
+recordings/*
+!recordings/.gitkeep
+data/*.png
+data/*.jpg
+data/episode_plan_*.csv
+data/recording_progress_*.json
+*.safetensors
+*.onnx
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.parquet
+*.mp4
+*.wav
+
+# --- third-party LeRobot copies (version + commit are written in README.md) ---
+lerobot/
+lerobot_latest/
+
+# --- backups and caches ---
+*.bak_beforemove
+*.bak
+config_old.yaml
+__pycache__/
+.pytest_cache/
+*.pyc
+.ipynb_checkpoints/
+
+# --- keep empty folders ---
+!.gitkeep

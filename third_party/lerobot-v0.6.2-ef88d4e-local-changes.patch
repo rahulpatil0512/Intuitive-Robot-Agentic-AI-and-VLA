@@ -1,0 +1,841 @@
+diff --git a/src/lerobot/common/train_utils.py b/src/lerobot/common/train_utils.py
+index ed3814d4..0580b890 100644
+--- a/src/lerobot/common/train_utils.py
++++ b/src/lerobot/common/train_utils.py
+@@ -113,21 +113,55 @@ def should_save_checkpoint(step: int, save_freq: int, total_steps: int) -> bool:
+     return (save_freq > 0 and step % save_freq == 0) or step == total_steps
+ 
+ 
++# def update_last_checkpoint(checkpoint_dir: Path) -> None:
++#     """Point the `last` symlink in the checkpoints directory at the given checkpoint.
++
++#     Any existing `last` symlink is replaced. The link target is relative to the checkpoints
++#     directory, so the tree stays valid when the run directory is moved.
++
++#     Args:
++#         checkpoint_dir (Path): The checkpoint step directory the `last` link should target.
++#     """
++#     last_checkpoint_dir = checkpoint_dir.parent / LAST_CHECKPOINT_LINK
++#     if last_checkpoint_dir.is_symlink():
++#         last_checkpoint_dir.unlink()
++#     relative_target = checkpoint_dir.relative_to(checkpoint_dir.parent)
++#     last_checkpoint_dir.symlink_to(relative_target)
++
++import shutil
+ def update_last_checkpoint(checkpoint_dir: Path) -> None:
+-    """Point the `last` symlink in the checkpoints directory at the given checkpoint.
++    """Update the 'last' checkpoint on Windows/Linux.
+ 
+-    Any existing `last` symlink is replaced. The link target is relative to the checkpoints
+-    directory, so the tree stays valid when the run directory is moved.
++    On Linux/macOS:
++        Create a symbolic link.
+ 
+-    Args:
+-        checkpoint_dir (Path): The checkpoint step directory the `last` link should target.
++    On Windows (without symlink privileges):
++        Copy the newest checkpoint into a folder named 'last'.
+     """
++
+     last_checkpoint_dir = checkpoint_dir.parent / LAST_CHECKPOINT_LINK
+-    if last_checkpoint_dir.is_symlink():
+-        last_checkpoint_dir.unlink()
++
++    # Remove previous "last"
++    if last_checkpoint_dir.exists() or last_checkpoint_dir.is_symlink():
++        try:
++            if last_checkpoint_dir.is_symlink():
++                last_checkpoint_dir.unlink()
++            elif last_checkpoint_dir.is_dir():
++                shutil.rmtree(last_checkpoint_dir)
++            else:
++                last_checkpoint_dir.unlink()
++        except Exception:
++            pass
++
+     relative_target = checkpoint_dir.relative_to(checkpoint_dir.parent)
+-    last_checkpoint_dir.symlink_to(relative_target)
+ 
++    try:
++        # Linux/macOS (or Windows Developer Mode)
++        last_checkpoint_dir.symlink_to(relative_target)
++
++    except OSError:
++        # Windows fallback: create a real directory copy
++        shutil.copytree(checkpoint_dir, last_checkpoint_dir)
+ 
+ # ---------------------------------------------------------------------------------------------
+ # training_step.json
+diff --git a/src/lerobot/policies/act/modeling_act.py b/src/lerobot/policies/act/modeling_act.py
+index 2298db39..a4e63553 100644
+--- a/src/lerobot/policies/act/modeling_act.py
++++ b/src/lerobot/policies/act/modeling_act.py
+@@ -24,6 +24,8 @@ from collections import deque
+ from collections.abc import Callable
+ from itertools import chain
+ 
++import time
++
+ import einops
+ import numpy as np
+ import torch
+@@ -459,6 +461,9 @@ class ACT(nn.Module):
+                 batch[OBS_STATE].device
+             )
+ 
++        torch.cuda.synchronize()
++        t0 = time.perf_counter()
++        
+         # Prepare transformer encoder inputs.
+         encoder_in_tokens = [self.encoder_latent_input_proj(latent_sample)]
+         encoder_in_pos_embed = list(self.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
+@@ -473,32 +478,71 @@ class ACT(nn.Module):
+             # For a list of images, the H and W may vary but H*W is constant.
+             # NOTE: If modifying this section, verify on MPS devices that
+             # gradients remain stable (no explosions or NaNs).
++            # for img in batch[OBS_IMAGES]:
++            #     cam_features = self.backbone(img)["feature_map"]
++            #     cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
++            #     cam_features = self.encoder_img_feat_input_proj(cam_features)
++
++            #     # Rearrange features to (sequence, batch, dim).
++            #     cam_features = einops.rearrange(cam_features, "b c h w -> (h w) b c")
++            #     cam_pos_embed = einops.rearrange(cam_pos_embed, "b c h w -> (h w) b c")
++
++            #     # Extend immediately instead of accumulating and concatenating
++            #     # Convert to list to extend properly
++            #     encoder_in_tokens.extend(list(cam_features))
++            #     encoder_in_pos_embed.extend(list(cam_pos_embed))
++
++
++            backbone_time = 0
++
+             for img in batch[OBS_IMAGES]:
++
++                torch.cuda.synchronize()
++                t = time.perf_counter()
++
+                 cam_features = self.backbone(img)["feature_map"]
++
++                torch.cuda.synchronize()
++                backbone_time += time.perf_counter() - t
++
+                 cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
+                 cam_features = self.encoder_img_feat_input_proj(cam_features)
+ 
+-                # Rearrange features to (sequence, batch, dim).
+                 cam_features = einops.rearrange(cam_features, "b c h w -> (h w) b c")
+                 cam_pos_embed = einops.rearrange(cam_pos_embed, "b c h w -> (h w) b c")
+ 
+-                # Extend immediately instead of accumulating and concatenating
+-                # Convert to list to extend properly
+                 encoder_in_tokens.extend(list(cam_features))
+                 encoder_in_pos_embed.extend(list(cam_pos_embed))
+ 
++
++
++
+         # Stack all tokens along the sequence dimension.
+         encoder_in_tokens = torch.stack(encoder_in_tokens, axis=0)
+         encoder_in_pos_embed = torch.stack(encoder_in_pos_embed, axis=0)
+ 
++
++        torch.cuda.synchronize()
++        t = time.perf_counter() 
++
+         # Forward pass through the transformer modules.
+         encoder_out = self.encoder(encoder_in_tokens, pos_embed=encoder_in_pos_embed)
+         # TODO(rcadene, alexander-soare): remove call to `device` ; precompute and use buffer
++        
++        torch.cuda.synchronize()
++        encoder_time = time.perf_counter() - t
++        
++        
++        
+         decoder_in = torch.zeros(
+             (self.config.chunk_size, batch_size, self.config.dim_model),
+             dtype=encoder_in_pos_embed.dtype,
+             device=encoder_in_pos_embed.device,
+         )
++
++        torch.cuda.synchronize()
++        t = time.perf_counter()
++
+         decoder_out = self.decoder(
+             decoder_in,
+             encoder_out,
+@@ -506,11 +550,33 @@ class ACT(nn.Module):
+             decoder_pos_embed=self.decoder_pos_embed.weight.unsqueeze(1),
+         )
+ 
++
++        torch.cuda.synchronize()
++        decoder_time = time.perf_counter() - t
++
+         # Move back to (B, S, C).
+         decoder_out = decoder_out.transpose(0, 1)
+ 
++        torch.cuda.synchronize()
++        t = time.perf_counter()
++
+         actions = self.action_head(decoder_out)
+ 
++        torch.cuda.synchronize()
++        head_time = time.perf_counter() - t
++
++
++        total = backbone_time + encoder_time + decoder_time + head_time
++
++        print(
++            f"Backbone: {backbone_time*1000:.2f} ms | "
++            f"Encoder: {encoder_time*1000:.2f} ms | "
++            f"Decoder: {decoder_time*1000:.2f} ms | "
++            f"Head: {head_time*1000:.2f} ms | "
++            f"Total: {total*1000:.2f} ms"
++        )
++
++
+         return actions, (mu, log_sigma_x2)
+ 
+ 
+diff --git a/src/lerobot/rollout/inference/sync.py b/src/lerobot/rollout/inference/sync.py
+index 2bb05b6a..b2d06247 100644
+--- a/src/lerobot/rollout/inference/sync.py
++++ b/src/lerobot/rollout/inference/sync.py
+@@ -19,7 +19,7 @@ from __future__ import annotations
+ import logging
+ from contextlib import nullcontext
+ from copy import copy
+-
++import time
+ import torch
+ 
+ from lerobot.policies.pretrained import PreTrainedPolicy
+@@ -73,6 +73,10 @@ class SyncInferenceEngine(InferenceEngine):
+         self._task = task
+         self._device = torch.device(device or "cpu")
+         self._robot_type = robot_type
++        # print("=" * 60)
++        # print("Inference Engine Device :", self._device)
++        # print("Policy Device           :", next(self._policy.parameters()).device)
++        # print("=" * 60)
+         logger.info(
+             "SyncInferenceEngine initialized (device=%s, action_keys=%d)",
+             self._device,
+@@ -94,29 +98,166 @@ class SyncInferenceEngine(InferenceEngine):
+         self._preprocessor.reset()
+         self._postprocessor.reset()
+ 
++    # def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
++    #     """Run the full inference pipeline on ``obs_frame`` and return an action tensor."""
++    #     if obs_frame is None:
++    #         return None
++    #     # Shallow copy is intentional: the caller (`send_next_action`) builds
++    #     # ``obs_frame`` fresh per tick via ``build_dataset_frame``, so the
++    #     # tensor/array values are not shared with any other reader.
++    #     observation = copy(obs_frame)
++    #     autocast_ctx = (
++    #         torch.autocast(device_type=self._device.type)
++    #         if self._device.type == "cuda" and self._policy.config.use_amp
++    #         else nullcontext()
++    #     )
++    #     with torch.inference_mode(), autocast_ctx:
++    #         observation = prepare_observation_for_inference(
++    #             observation, self._device, self._task, self._robot_type
++    #         )
++    #         observation = self._preprocessor(observation)
++    #         action = self._policy.select_action(observation)
++    #         action = self._postprocessor(action)
++    #     action_tensor = action.squeeze(0).cpu()
++
++    #     # Reorder to match dataset action ordering so the caller can treat
++    #     # the returned tensor uniformly across backends.
++    #     action_dict = make_robot_action(action_tensor, self._dataset_features)
++    #     return torch.tensor([action_dict[k] for k in self._ordered_action_keys])
++
++    # def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
++    #     if obs_frame is None:
++    #         return None
++
++    #     observation = copy(obs_frame)
++
++    #     autocast_ctx = (
++    #         torch.autocast(device_type=self._device.type)
++    #         if self._device.type == "cuda" and self._policy.config.use_amp
++    #         else nullcontext()
++    #     )
++
++    #     with torch.inference_mode(), autocast_ctx:
++
++    #         t = time.perf_counter()
++    #         observation = prepare_observation_for_inference(
++    #             observation,
++    #             self._device,
++    #             self._task,
++    #             self._robot_type,
++    #         )
++    #         # print(f"prepare_observation_for_inference: {(time.perf_counter()-t)*1000:.2f} ms", end=" | ")
++
++    #         t = time.perf_counter()
++    #         observation = self._preprocessor(observation)
++    #         # print(f"preprocessor: {(time.perf_counter()-t)*1000:.2f} ms", end=" | ")
++
++    #         t = time.perf_counter()
++    #         action = self._policy.select_action(observation)
++
++    #         if self._device.type == "cuda":
++    #             torch.cuda.synchronize()
++
++    #         # print(f"policy.select_action: {(time.perf_counter()-t)*1000:.2f} ms", end=" | ")
++
++    #         t = time.perf_counter()
++    #         action = self._postprocessor(action)
++    #         # print(f"postprocessor: {(time.perf_counter()-t)*1000:.2f} ms", end=" | ")
++
++    #     t = time.perf_counter()
++    #     action_tensor = action.squeeze(0).cpu()
++
++    #     if self._device.type == "cuda":
++    #         torch.cuda.synchronize()
++
++    #     # print(f"squeeze+cpu: {(time.perf_counter()-t)*1000:.2f} ms", end=" | ")
++
++    #     t = time.perf_counter()
++    #     action_dict = make_robot_action(action_tensor, self._dataset_features)
++    #     result = torch.tensor([action_dict[k] for k in self._ordered_action_keys])
++
++    #     # print(f"make_robot_action: {(time.perf_counter()-t)*1000:.2f} ms")
++
++    #     return result
++
++
++
+     def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
+         """Run the full inference pipeline on ``obs_frame`` and return an action tensor."""
++
+         if obs_frame is None:
+             return None
+-        # Shallow copy is intentional: the caller (`send_next_action`) builds
+-        # ``obs_frame`` fresh per tick via ``build_dataset_frame``, so the
+-        # tensor/array values are not shared with any other reader.
++
+         observation = copy(obs_frame)
++
+         autocast_ctx = (
+             torch.autocast(device_type=self._device.type)
+             if self._device.type == "cuda" and self._policy.config.use_amp
+             else nullcontext()
+         )
++
++        timings = {}
++
+         with torch.inference_mode(), autocast_ctx:
++
++            t0 = time.perf_counter()
+             observation = prepare_observation_for_inference(
+-                observation, self._device, self._task, self._robot_type
++                observation,
++                self._device,
++                self._task,
++                self._robot_type,
+             )
++            timings["prepare"] = (time.perf_counter() - t0) * 1000
++
++            t0 = time.perf_counter()
+             observation = self._preprocessor(observation)
++            timings["preprocessor"] = (time.perf_counter() - t0) * 1000
++
++            t0 = time.perf_counter()
+             action = self._policy.select_action(observation)
++
++            # print(
++            #     "action min",
++            #     action.min().item(),
++            #     "max",
++            #     action.max().item(),
++            #     "mean",
++            #     action.mean().item(),
++            # )
++            # print(action)
++
++            if self._device.type == "cuda":
++                torch.cuda.synchronize()
++
++            timings["policy"] = (time.perf_counter() - t0) * 1000
++
++            t0 = time.perf_counter()
+             action = self._postprocessor(action)
++            timings["postprocessor"] = (time.perf_counter() - t0) * 1000
++
++        t0 = time.perf_counter()
+         action_tensor = action.squeeze(0).cpu()
+ 
+-        # Reorder to match dataset action ordering so the caller can treat
+-        # the returned tensor uniformly across backends.
++        if self._device.type == "cuda":
++            torch.cuda.synchronize()
++
++        timings["cpu_copy"] = (time.perf_counter() - t0) * 1000
++
++        t0 = time.perf_counter()
+         action_dict = make_robot_action(action_tensor, self._dataset_features)
+-        return torch.tensor([action_dict[k] for k in self._ordered_action_keys])
++        result = torch.tensor([action_dict[k] for k in self._ordered_action_keys])
++        timings["robot_action"] = (time.perf_counter() - t0) * 1000
++
++    # Print ONLY if something is unexpectedly slow.
++        if (
++            timings["policy"] > 50
++            or timings["cpu_copy"] > 50
++            or timings["preprocessor"] > 20
++            or timings["postprocessor"] > 20
++        ):
++            print(
++                "[SLOW] "
++                + " | ".join(f"{k}={v:.1f} ms" for k, v in timings.items())
++            )
++
++        return result
+\ No newline at end of file
+diff --git a/src/lerobot/rollout/strategies/base.py b/src/lerobot/rollout/strategies/base.py
+index e47b6520..b9cec889 100644
+--- a/src/lerobot/rollout/strategies/base.py
++++ b/src/lerobot/rollout/strategies/base.py
+@@ -39,6 +39,123 @@ class BaseStrategy(RolloutStrategy):
+         self._init_engine(ctx)
+         logger.info("Base strategy ready")
+ 
++    # def run(self, ctx: RolloutContext) -> None:
++    #     """Run the autonomous control loop until shutdown or duration expires."""
++    #     engine = self._engine
++    #     cfg = ctx.runtime.cfg
++    #     robot = ctx.hardware.robot_wrapper
++    #     interpolator = self._interpolator
++
++    #     control_interval = interpolator.get_control_interval(cfg.fps)
++
++    #     start_time = time.perf_counter()
++    #     engine.resume()
++    #     logger.info("Base strategy control loop started")
++
++    #     # while not ctx.runtime.shutdown_event.is_set():
++    #     #     loop_start = time.perf_counter()
++
++    #     #     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
++    #     #         logger.info("Duration limit reached (%.0fs)", cfg.duration)
++    #     #         break
++
++    #     #     obs = robot.get_observation()
++    #     #     obs_processed = self._process_observation_and_notify(ctx.processors, obs)
++
++    #     #     if self._handle_warmup(cfg.use_torch_compile, loop_start, control_interval):
++    #     #         continue
++
++    #     #     action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
++    #     #     self._log_telemetry(obs_processed, action_dict, ctx.runtime)
++
++    #     #     dt = time.perf_counter() - loop_start
++    #     #     if (sleep_t := control_interval - dt) > 0:
++    #     #         precise_sleep(sleep_t)
++    #     #     else:
++    #     #         logger.warning(
++    #     #             f"Record loop is running slower ({1 / dt:.1f} Hz) than the target FPS ({cfg.fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
++    #     #         )
++
++
++    #     # while not ctx.runtime.shutdown_event.is_set():
++    #     #     loop_start = time.perf_counter()
++
++    #     #     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
++    #     #         logger.info("Duration limit reached (%.0fs)", cfg.duration)
++    #     #         break
++
++    #     #     # -------------------------------
++    #     #     t0 = time.perf_counter()
++    #     #     obs = robot.get_observation()
++    #     #     t_robot = (time.perf_counter() - t0) * 1000
++
++    #     #     # -------------------------------
++    #     #     t0 = time.perf_counter()
++    #     #     obs_processed = self._process_observation_and_notify(ctx.processors, obs)
++    #     #     t_preprocess = (time.perf_counter() - t0) * 1000
++
++    #     #     if self._handle_warmup(cfg.use_torch_compile, loop_start, control_interval):
++    #     #         continue
++
++    #     #     # -------------------------------
++    #     #     t0 = time.perf_counter()
++    #     #     action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
++    #     #     t_inference = (time.perf_counter() - t0) * 1000
++
++    #     #     # -------------------------------
++    #     #     t0 = time.perf_counter()
++    #     #     self._log_telemetry(obs_processed, action_dict, ctx.runtime)
++    #     #     t_log = (time.perf_counter() - t0) * 1000
++
++    #     #     dt = time.perf_counter() - loop_start
++    #     #     total_ms = dt * 1000
++
++    #     #     print(
++    #     #         f"Robot={t_robot:.1f} ms | "
++    #     #         f"Preprocess={t_preprocess:.1f} ms | "
++    #     #         f"Inference={t_inference:.1f} ms | "
++    #     #         f"Log={t_log:.1f} ms | "
++    #     #         f"Total={total_ms:.1f} ms | "
++    #     #         f"FPS={1/dt:.2f}"
++    #     #     )
++
++    #     #     if (sleep_t := control_interval - dt) > 0:
++    #     #         precise_sleep(sleep_t)
++    #     #     else:
++    #     #         logger.warning(
++    #     #         f"Record loop is running slower ({1 / dt:.1f} Hz) than the target FPS ({cfg.fps} Hz)."
++    #     #     )
++
++    #     last_print = time.perf_counter()
++
++    #     while not ctx.runtime.shutdown_event.is_set():
++    #         loop_start = time.perf_counter()
++
++    #         if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
++    #             logger.info("Duration limit reached (%.0fs)", cfg.duration)
++    #             break
++
++    #         obs = robot.get_observation()
++    #         obs_processed = self._process_observation_and_notify(ctx.processors, obs)
++
++    #         if self._handle_warmup(cfg.use_torch_compile, loop_start, control_interval):
++    #             continue
++
++    #         action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
++    #         self._log_telemetry(obs_processed, action_dict, ctx.runtime)
++
++    #         dt = time.perf_counter() - loop_start
++    #         if (sleep_t := control_interval - dt) > 0:
++    #             precise_sleep(sleep_t)
++    #         else:
++    #             logger.warning(
++    #                 f"Record loop is running slower ({1 / dt:.1f} Hz) than the target FPS ({cfg.fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
++    #         )
++
++
++
++
++
+     def run(self, ctx: RolloutContext) -> None:
+         """Run the autonomous control loop until shutdown or duration expires."""
+         engine = self._engine
+@@ -52,6 +169,8 @@ class BaseStrategy(RolloutStrategy):
+         engine.resume()
+         logger.info("Base strategy control loop started")
+ 
++        last_print = time.perf_counter()
++
+         while not ctx.runtime.shutdown_event.is_set():
+             loop_start = time.perf_counter()
+ 
+@@ -59,22 +178,72 @@ class BaseStrategy(RolloutStrategy):
+                 logger.info("Duration limit reached (%.0fs)", cfg.duration)
+                 break
+ 
++        # --------------------------------------------------
++        # Robot observation
++        # --------------------------------------------------
++            t0 = time.perf_counter()
+             obs = robot.get_observation()
++            t_robot = (time.perf_counter() - t0) * 1000
++
++        # --------------------------------------------------
++        # Observation preprocessing
++        # --------------------------------------------------
++            t0 = time.perf_counter()
+             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
++            t_pre = (time.perf_counter() - t0) * 1000
+ 
+             if self._handle_warmup(cfg.use_torch_compile, loop_start, control_interval):
+                 continue
+ 
+-            action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
++        # --------------------------------------------------
++        # Policy inference + action dispatch
++        # --------------------------------------------------
++            t0 = time.perf_counter()
++            action_dict = send_next_action(
++                obs_processed,
++                obs,
++                ctx,
++                interpolator,
++            )
++            t_action = (time.perf_counter() - t0) * 1000
++
++        # --------------------------------------------------
++        # Visualization / telemetry
++        # --------------------------------------------------
++            t0 = time.perf_counter()
+             self._log_telemetry(obs_processed, action_dict, ctx.runtime)
++            t_log = (time.perf_counter() - t0) * 1000
+ 
+             dt = time.perf_counter() - loop_start
++
++        # Print once every second
++            if time.perf_counter() - last_print >= 1.0:
++                print(
++                    f"Robot={t_robot:.1f} ms | "
++                    f"Pre={t_pre:.1f} ms | "
++                    f"Action={t_action:.1f} ms | "
++                    f"Log={t_log:.1f} ms | "
++                    f"Total={dt*1000:.1f} ms | "
++                    f"FPS={1/dt:.1f}"
++                )
++                last_print = time.perf_counter()
++
+             if (sleep_t := control_interval - dt) > 0:
+                 precise_sleep(sleep_t)
+             else:
+-                logger.warning(
+-                    f"Record loop is running slower ({1 / dt:.1f} Hz) than the target FPS ({cfg.fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
+-                )
++                # logger.warning(
++                #     f"Record loop is running slower ({1/dt:.1f} Hz) than the target FPS ({cfg.fps} Hz). "
++                #     "Dataset frames might be dropped and robot control might be unstable. "
++                #     "Common causes are: "
++                #     "1) Camera FPS not keeping up "
++                #     "2) Policy inference taking too long "
++                #     "3) CPU starvation"
++                # )
++                pass
++
++
++
++
+ 
+     def teardown(self, ctx: RolloutContext) -> None:
+         """Disconnect hardware and stop inference."""
+diff --git a/src/lerobot/rollout/strategies/core.py b/src/lerobot/rollout/strategies/core.py
+index 460ad12e..76aa612e 100644
+--- a/src/lerobot/rollout/strategies/core.py
++++ b/src/lerobot/rollout/strategies/core.py
+@@ -267,6 +267,166 @@ def estimate_max_episode_seconds(
+ # ---------------------------------------------------------------------------
+ 
+ 
++# def send_next_action(
++#     obs_processed: dict,
++#     obs_raw: dict,
++#     ctx: RolloutContext,
++#     interpolator: ActionInterpolator,
++# ) -> dict | None:
++#     """Dispatch the next action to the robot.
++
++#     Pulls the next action tensor from the inference engine, feeds the
++#     interpolator, and sends the interpolated action through the
++#     ``robot_action_processor`` to the robot.  Works identically for
++#     sync and async backends — the rollout strategy never needs to branch.
++
++#     Returns the action dict that was sent, or ``None`` if no action was
++#     ready (e.g. empty async queue, interpolator not yet primed).
++#     """
++#     engine = ctx.policy.inference
++#     features = ctx.data.dataset_features
++#     ordered_keys = ctx.data.ordered_action_keys
++
++#     if interpolator.needs_new_action():
++#         obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
++#         action_tensor = engine.get_action(obs_frame)
++#         if action_tensor is not None:
++#             interpolator.add(action_tensor.cpu())
++
++#     interp = interpolator.get()
++#     if interp is None:
++#         return None
++
++#     if len(interp) != len(ordered_keys):
++#         raise ValueError(f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})")
++#     action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
++#     processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
++#     ctx.hardware.robot_wrapper.send_action(processed)
++#     return action_dict
++
++
++
++# def send_next_action(
++#     obs_processed: dict,
++#     obs_raw: dict,
++#     ctx: RolloutContext,
++#     interpolator: ActionInterpolator,
++# ) -> dict | None:
++#     """Dispatch the next action to the robot with detailed timing."""
++
++#     engine = ctx.policy.inference
++#     features = ctx.data.dataset_features
++#     ordered_keys = ctx.data.ordered_action_keys
++
++#     timings = {}
++
++#     # ------------------------------------------------------------------
++#     # Get new policy action (only when needed)
++#     # ------------------------------------------------------------------
++#     if interpolator.needs_new_action():
++
++#         t0 = time.perf_counter()
++
++#         obs_frame = build_dataset_frame(
++#             features,
++#             obs_processed,
++#             prefix=OBS_STR,
++#         )
++
++#         t1 = time.perf_counter()
++
++#         action_tensor = engine.get_action(obs_frame)
++
++#         t2 = time.perf_counter()
++
++#         if action_tensor is not None:
++#             action_cpu = action_tensor.cpu()
++
++#         t3 = time.perf_counter()
++
++#         if action_tensor is not None:
++#             interpolator.add(action_cpu)
++
++#         t4 = time.perf_counter()
++
++#         timings["build_dataset_frame"] = (t1 - t0) * 1000
++#         timings["engine.get_action"] = (t2 - t1) * 1000
++#         timings["tensor.cpu"] = (t3 - t2) * 1000
++#         timings["interpolator.add"] = (t4 - t3) * 1000
++
++#     # ------------------------------------------------------------------
++#     # Interpolation
++#     # ------------------------------------------------------------------
++#     t5 = time.perf_counter()
++
++#     interp = interpolator.get()
++
++#     t6 = time.perf_counter()
++
++#     timings["interpolator.get"] = (t6 - t5) * 1000
++
++#     if interp is None:
++#         print(timings)
++#         return None
++
++#     # ------------------------------------------------------------------
++#     # Tensor -> dict conversion
++#     # ------------------------------------------------------------------
++#     t7 = time.perf_counter()
++
++#     if len(interp) != len(ordered_keys):
++#         raise ValueError(
++#             f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})"
++#         )
++
++#     action_dict = {
++#         k: interp[i].item()
++#         for i, k in enumerate(ordered_keys)
++#     }
++
++#     t8 = time.perf_counter()
++
++#     timings["build_action_dict"] = (t8 - t7) * 1000
++
++#     # ------------------------------------------------------------------
++#     # Robot action processing
++#     # ------------------------------------------------------------------
++#     t9 = time.perf_counter()
++
++#     processed = ctx.processors.robot_action_processor(
++#         (action_dict, obs_raw)
++#     )
++
++#     t10 = time.perf_counter()
++
++#     timings["robot_action_processor"] = (t10 - t9) * 1000
++
++#     # ------------------------------------------------------------------
++#     # Send to robot
++#     # ------------------------------------------------------------------
++#     t11 = time.perf_counter()
++
++#     ctx.hardware.robot_wrapper.send_action(processed)
++
++#     t12 = time.perf_counter()
++
++#     timings["robot.send_action"] = (t12 - t11) * 1000
++
++#     # ------------------------------------------------------------------
++#     # Print timings
++#     # ------------------------------------------------------------------
++#     print(
++#         " | ".join(
++#             f"{k}: {v:.2f} ms"
++#             for k, v in timings.items()
++#         )
++#     )
++
++#     return action_dict
++
++
++
++
+ def send_next_action(
+     obs_processed: dict,
+     obs_raw: dict,
+@@ -277,29 +437,45 @@ def send_next_action(
+ 
+     Pulls the next action tensor from the inference engine, feeds the
+     interpolator, and sends the interpolated action through the
+-    ``robot_action_processor`` to the robot.  Works identically for
+-    sync and async backends — the rollout strategy never needs to branch.
+-
+-    Returns the action dict that was sent, or ``None`` if no action was
+-    ready (e.g. empty async queue, interpolator not yet primed).
++    ``robot_action_processor`` to the robot. Works identically for
++    sync and async backends.
+     """
++
+     engine = ctx.policy.inference
+     features = ctx.data.dataset_features
+     ordered_keys = ctx.data.ordered_action_keys
+ 
+     if interpolator.needs_new_action():
+-        obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
++        obs_frame = build_dataset_frame(
++            features,
++            obs_processed,
++            prefix=OBS_STR,
++        )
++
+         action_tensor = engine.get_action(obs_frame)
++
+         if action_tensor is not None:
+             interpolator.add(action_tensor.cpu())
+ 
+     interp = interpolator.get()
++
+     if interp is None:
+         return None
+ 
+     if len(interp) != len(ordered_keys):
+-        raise ValueError(f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})")
+-    action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
+-    processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
++        raise ValueError(
++            f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})"
++        )
++
++    action_dict = {
++        k: interp[i].item()
++        for i, k in enumerate(ordered_keys)
++    }
++
++    processed = ctx.processors.robot_action_processor(
++        (action_dict, obs_raw)
++    )
++
+     ctx.hardware.robot_wrapper.send_action(processed)
+-    return action_dict
++
++    return action_dict
+\ No newline at end of file

@@ -1,0 +1,496 @@
+"""Intuitive Robot - talk to a robot arm that sorts pills by colour.
+
+  SETUP
+    python main.py check              test the whole setup
+    python main.py setup-voice        download the female voice (one time)
+    python main.py setup-scene        mark holes and bins in the camera picture (one time)
+    python main.py look               show what the robot sees right now
+
+  DATA AND TRAINING
+    python main.py plan               create and show the recording plan
+    python main.py record             record the next episodes of the plan
+    python main.py status             recording progress
+    python main.py mark-bad 12        do not train on dataset episode 12 (it is re-recorded)
+    python main.py make-target-dataset  add the target hole/bin numbers to the recording
+    python main.py train              train the VLA   (--resume to continue, --dry-run to print)
+    python main.py check-labels       offline: does every episode's movement fit its target?
+    python main.py check-model        offline: does the model follow the target? (no robot)
+    python main.py test-vla           run all 8 hole/bin tests and write the accuracy table
+
+  USE
+    python main.py move --color red --bin 2     one pick-and-place, no voice
+    python main.py chat               type to the robot      (add --sim to test without robot)
+    python main.py voice              speak to the robot     (add --sim to test without robot)
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from robot.config import load_config, resolve  # noqa: E402
+from robot.lerobot_cli import Arm, LeRobot, run, show, unknown_flags  # noqa: E402
+from robot.llm import Ollama  # noqa: E402
+from robot.plan import PlanStore, balance_report, scene_text  # noqa: E402
+
+SAFETY = ("Before the arm moves: table clear, bins empty, arm in its rest pose, "
+          "one hand near the power switch.")
+
+
+def make_models(cfg):
+    llm = Ollama(cfg["llm"])
+    vlm = Ollama(cfg["vlm"], base_url=cfg["llm"].get("base_url"))
+    return llm, vlm
+
+
+# ------------------------------------------------------------------ setup ---
+def cmd_check(cfg) -> int:
+    print("\n--- Intuitive Robot: setup check ---")
+    lr = LeRobot(cfg)
+    fake_policy = resolve("outputs") / "x"
+    for label, cmd in (("lerobot-record ", lr.record_cmd("test", resume=False)),
+                       ("lerobot-train  ", lr.train_cmd()),
+                       ("lerobot-rollout", [str(cfg["lerobot"].get("rollout_executable", "lerobot-rollout"))]
+                        + lr.rollout_args("test", lr.find_policy() or fake_policy))):
+        unknown = unknown_flags(cmd)
+        if unknown is None:
+            print(f"  [FAIL] {label}: could not be started. Run 'conda activate gpu' first, "
+                  "or put the full path in config.yaml.")
+        elif unknown:
+            print(f"  [WARN] {label}: not found in its --help: {unknown}")
+            print(f"         Can be a false alarm. If the real command fails, send me the output "
+                  f"of '{cmd[0]} --help'.")
+        else:
+            print(f"  [ OK ] {label}: found, all options known")
+    llm, vlm = make_models(cfg)
+    for label, model in (("LLM (understands you)", llm), ("VLM (looks at the table)", vlm)):
+        st = model.status()
+        print(f"  [{' OK ' if st == 'ok' else 'WARN'}] {label} {model.model}: {st}")
+    try:
+        import cv2
+        print(f"  [ OK ] OpenCV {cv2.__version__}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [FAIL] OpenCV missing ({exc}). It comes with LeRobot - use the same conda env.")
+    from robot.perception import Eyes
+    eyes = Eyes(cfg)
+    print(f"  [{' OK ' if eyes.ready else 'TODO'}] Scene setup (holes and bins): "
+          + ("done" if eyes.ready else "run  python main.py setup-scene"))
+    try:
+        import langgraph  # noqa: F401
+        print("  [ OK ] LangGraph installed")
+    except Exception:  # noqa: BLE001
+        print("  [WARN] LangGraph not installed - the agent runs the same steps without it")
+    try:
+        import sounddevice as sd
+        n_in = sum(1 for d in sd.query_devices() if d["max_input_channels"] > 0)
+        print(f"  [{' OK ' if n_in else 'WARN'}] Microphones found: {n_in}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [WARN] sounddevice not usable ({exc}) - only 'chat' will work")
+    try:
+        import faster_whisper  # noqa: F401
+        print("  [ OK ] faster-whisper installed")
+    except Exception:  # noqa: BLE001
+        print("  [WARN] faster-whisper not installed - only 'chat' will work")
+    from robot.speech import Voice
+    engine = Voice(cfg).load()
+    print(f"  [{' OK ' if engine == 'kokoro' else 'WARN'}] Voice: {engine}"
+          + ("" if engine == "kokoro" else "   (for the nice female voice: python main.py setup-voice)"))
+    store = PlanStore(cfg)
+    if store.exists():
+        print(f"  [ OK ] Recording: {len(store.done_ids())} of {len(store.load())} episodes done, "
+              f"{lr.total_episodes()} in the dataset")
+    else:
+        print("  [TODO] Recording plan: run  python main.py plan")
+    policy = lr.find_policy()
+    print(f"  [{' OK ' if policy else 'TODO'}] Trained model: {policy or 'none yet (python main.py train)'}\n")
+    return 0
+
+
+def cmd_setup_scene(cfg, image, points=None) -> int:
+    from robot.perception import setup_scene
+    print("\nThe pill holder must be EMPTY now, and the arm must not cover it.")
+    print("A window opens. Click what the green text asks for:")
+    print("  1. the centre of each hole   2. two opposite corners of each bin\n")
+    input("Press ENTER when the holder is empty... ")
+    pts = None
+    if points:
+        pts = [tuple(int(v) for v in pair.split(",")) for pair in points.split()]
+    eyes = setup_scene(cfg, image, pts)
+    print(f"Saved: {eyes.map.path}")
+    print(f"Open this picture and check that circles and boxes sit right:\n  {eyes.out_dir / 'scene_check.png'}")
+    return 0
+
+
+def cmd_look(cfg, image, no_vlm) -> int:
+    from robot.perception import Eyes
+    _, vlm = make_models(cfg)
+    eyes = Eyes(cfg, None if no_vlm else vlm)
+    scene = eyes.look(use_vlm=not no_vlm, source=image)
+    print(f"\n  {'hole':<14}{'result':<12}{'OpenCV':<10}{'VLM':<10}{'difference to empty'}")
+    for h in scene.holes:
+        result = (h.color or "?") + (" (unsure)" if h.uncertain else "") if h.occupied else "empty"
+        print(f"  {h.name:<14}{result:<12}{str(h.cv_color or '-'):<10}"
+              f"{str(h.vlm_color or '-'):<10}{h.diff:.1f}")
+    print(f"\n  VLM used: {'yes' if scene.used_vlm else 'no'}")
+    print(f"  Robot would say: {scene.describe()}")
+    print(f"  Picture with the result: {eyes.out_dir / 'last_look.png'}\n")
+    return 0
+
+
+# --------------------------------------------------------- data + training ---
+def cmd_plan(cfg, force) -> int:
+    store = PlanStore(cfg)
+    if store.exists() and not force:
+        plan = store.load()
+        print(f"\nPlan already exists: {store.plan_file}   (--force makes a new one)")
+    else:
+        if store.exists() and store.done_ids():
+            from robot.plan import make_plan
+            old, new = store.load(), make_plan(cfg)
+            same_start = len(new) >= len(old) and all(
+                o["prompt"] == n["prompt"] and o["layout"] == __import__("json").loads(n["layout"])
+                for o, n in zip(old, new))
+            if not same_start:
+                print("You already recorded episodes with the old plan, and the new plan would "
+                      "change them.\nOnly raise dataset.episodes (keep seed, colours and prompt).")
+                return 1
+            print(f"Plan extended from {len(old)} to {len(new)} episodes. Recorded ones stay valid.")
+        plan = store.create()
+        print(f"\nPlan written: {store.plan_file}")
+    print(balance_report(plan))
+    prev = None
+    for row in plan[:8]:
+        print(f"\nEpisode {row['id']}")
+        print(scene_text(row, prev))
+        prev = row
+    print("\n... (open the CSV file to see all episodes)\n")
+    return 0
+
+
+def cmd_status(cfg) -> int:
+    store, lr = PlanStore(cfg), LeRobot(cfg)
+    if not store.exists():
+        print("No plan yet. Run:  python main.py plan")
+        return 1
+    plan = store.load()
+    print(f"\n  planned episodes       : {len(plan)}")
+    print(f"  recorded and good      : {len(store.done_ids())}")
+    print(f"  marked bad             : {store.bad_episodes() or 'none'}")
+    print(f"  episodes in the dataset: {lr.total_episodes()}   ({lr.root})")
+    print(f"  trained model          : {lr.find_policy() or 'none yet'}\n")
+    return 0
+
+
+def cmd_record(cfg, count) -> int:
+    store, lr = PlanStore(cfg), LeRobot(cfg)
+    if not store.exists():
+        store.create()
+        print(f"Plan created: {store.plan_file}")
+    plan, todo = store.load(), store.todo()
+    if not todo:
+        print("Every planned episode is recorded. Next:  python main.py train")
+        return 0
+    print(f"\n{len(todo)} episodes to record. Keys while recording:")
+    print("  RIGHT ARROW = finish this episode     LEFT ARROW = record it again     ESC = stop")
+    by_id = {r["id"]: r for r in plan}
+    done = 0
+    for row in todo:
+        if count and done >= count:
+            break
+        prev = by_id.get(row["id"] - 1)
+        print(f"\n================ Episode {row['id']} of {len(plan)} ================")
+        print(scene_text(row, prev if prev and prev["id"] in store.done_ids() else None))
+        answer = input("ENTER = record   s = skip for now   q = quit : ").strip().lower()
+        if answer == "q":
+            break
+        if answer == "s":
+            continue
+        if lr.record(row["prompt"]):
+            store.add_take(row["id"], lr.total_episodes() - 1)
+            done += 1
+            print(f"Saved as dataset episode {lr.total_episodes() - 1}.")
+            if input("Was it a clean take? ENTER = yes   b = bad, record it again later : "
+                     ).strip().lower() == "b":
+                store.mark_bad(lr.total_episodes() - 1)
+                print("Marked bad. It is not used for training and comes back at the end.")
+        else:
+            print("No episode was saved (stopped or error). You can try it again.")
+            if input("ENTER = continue   q = quit : ").strip().lower() == "q":
+                break
+    return cmd_status(cfg)
+
+
+def cmd_train(cfg, resume, dry) -> int:
+    store, lr = PlanStore(cfg), LeRobot(cfg)
+    bad = store.bad_episodes() if store.exists() else []
+    episodes = store.good_episodes() if bad else None
+    skip = sorted(int(e) for e in (cfg["training"].get("exclude_episodes") or []))
+    if skip:
+        total = lr.total_episodes()
+        if total == 0:
+            print("[ERROR] Dataset not found or empty:", lr.root)
+            return 1
+        keep = [e for e in (episodes if episodes is not None else range(total)) if e not in skip]
+        print(f"Leaving out episodes {skip}: training on {len(keep)} of {total} episodes.")
+        episodes = keep
+    cmd = lr.train_cmd(resume=resume, episodes=episodes)
+    print("\n" + show(cmd) + "\n")
+    if dry:
+        return 0
+    if lr.total_episodes() == 0:
+        print("[ERROR] The dataset is empty. Record first:  python main.py record")
+        return 1
+    if not resume and lr.out_dir.exists():
+        print(f"[ERROR] {lr.out_dir} already exists.\n"
+              "  Continue that training:  python main.py train --resume\n"
+              "  Or start again: rename or delete that folder first.")
+        return 1
+    print(f"Training on {len(episodes) if episodes else lr.total_episodes()} episodes. "
+          "This takes hours. Ctrl+C stops it; --resume continues later.")
+    return run(cmd)
+
+
+# -------------------------------------------------------------------- use ---
+def build_agent(cfg, voice, sim):
+    from robot.agent import Agent, SimArm, SimEyes
+    llm, vlm = make_models(cfg)
+    for label, model in (("LLM", llm), ("VLM", vlm)):
+        st = model.status()
+        if st != "ok":
+            print(f"NOTE: {label} {st}. The robot still works with its fixed rules"
+                  + (" and OpenCV." if label == "VLM" else "."))
+            model.enabled = False
+    if sim is not None:
+        colors = [c.strip() for c in sim.split(",")]
+        holes = list(cfg["scene"]["holes"])
+        layout = {h: (colors[i] if i < len(colors) and colors[i] not in ("empty", "-") else "")
+                  for i, h in enumerate(holes)}
+        eyes = SimEyes(layout)
+        arm = SimArm(eyes)
+        print(f"SIMULATION - no camera, no arm. Pretend table: {layout}")
+    else:
+        from robot.perception import Eyes
+        eyes = Eyes(cfg, vlm)
+        if not eyes.ready:
+            raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
+
+        def free_gpu() -> None:
+            if cfg["vla"].get("free_gpu_before_move", True):
+                llm.unload()
+                vlm.unload()
+        arm = Arm(cfg, before_move=free_gpu)
+    agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"))
+    print(f"Agent engine: {agent.engine}")
+    return agent
+
+
+def cmd_dialog(cfg, voice_mode, sim) -> int:
+    from robot.speech import Ears, Silent, Voice
+    if voice_mode:
+        voice = Voice(cfg)
+        print(f"Voice engine: {voice.load()}")
+        ears = Ears(cfg, hint="Pick the red pill and put it in bin 2. Blue pill, green pill, "
+                              "black pill, white pill, yellow pill. Bin 1, bin 2.")
+        print("Loading Whisper...")
+        ears.load()
+    else:
+        voice, ears = Silent(), None
+    agent = build_agent(cfg, voice, sim)
+    print(SAFETY)
+    agent.greet()
+    while True:
+        try:
+            if ears is not None:
+                print("\n[listening - speak now]")
+                text = ears.listen()
+                if not text:
+                    continue
+                print(f"you  > {text}")
+            else:
+                text = input("\nyou  > ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            voice.say("Goodbye.")
+            return 0
+        if not agent.handle(text):
+            return 0
+
+
+def cmd_move(cfg, color, bin_, hole, dry) -> int:
+    lr = LeRobot(cfg)
+    arm = Arm(cfg, lr)
+    if hole is None and color is None:
+        print("[ERROR] Give --color (the camera finds the pill) or --hole (no camera).")
+        return 1
+    if hole is None:
+        from robot.perception import Eyes
+        _, vlm = make_models(cfg)
+        scene = Eyes(cfg, vlm).look()
+        print(scene.describe())
+        match = [h for h in scene.occupied() if h.color == color]
+        if len(match) != 1:
+            print(f"[ERROR] Found {len(match)} {color} pills. Use --hole \"top left\" to choose.")
+            return 1
+        hole = match[0].name
+    prompt = arm.prompt(color, hole, bin_)
+    print(f"Sentence for the VLA: {prompt}")
+    policy = (lr.find_policy() or resolve("outputs") / "NO_MODEL_YET") if dry else None
+    cmd = lr.rollout_cmd(prompt, policy, hole=hole, bin_=bin_)
+    print("\n" + show(cmd) + "\n")
+    if dry:
+        return 0
+    print(SAFETY)
+    input("Press ENTER to move the arm... ")
+    return run(cmd)
+
+
+def cmd_make_target_dataset(cfg, src) -> int:
+    from robot.target_dataset import main_from_config
+    ds = cfg["dataset"]
+    if not src:
+        src = f"{str(ds['dir']).rstrip('/')}/{ds.get('recorded_name', 'intuitive_pills_48')}"
+    return main_from_config(cfg, src, dst=f"{str(ds['dir']).rstrip('/')}/{ds['name']}",
+                            repo_id=f"{ds.get('repo_prefix', 'local')}/{ds['name']}")
+
+
+def cmd_test_vla(cfg, policy, only_hole) -> int:
+    """Run every hole x bin once and write down what happened (the accuracy table)."""
+    import csv
+    import time as _time
+    if policy:
+        cfg["vla"]["policy_path"] = policy
+    lr = LeRobot(cfg)
+    arm = Arm(cfg, lr)
+    model = lr.find_policy()
+    if model is None:
+        print("[ERROR] No trained model found.")
+        return 1
+    holes = [only_hole] if only_hole else list(cfg["scene"]["holes"])
+    pairs = [(h, b) for h in holes for b in range(1, int(cfg["scene"]["bins"]) + 1)]
+    print(f"\nModel: {model}\n{len(pairs)} tests. Before each: pills in ALL holes, bins empty, "
+          "arm in its rest pose.\n")
+    out = resolve("logs") / f"vla_test_{model.parent.name}_{_time.strftime('%Y%m%d_%H%M%S')}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for n, (hole, bin_) in enumerate(pairs, 1):
+        print(f"--- Test {n} of {len(pairs)}:  {hole.upper()} hole -> BIN {bin_} ---")
+        if input("ENTER = run   s = skip   q = quit : ").strip().lower() in ("q", "s"):
+            if rows and input("Quit now? [y/N] ").strip().lower() == "y":
+                break
+            continue
+        t0 = _time.time()
+        code = run(lr.rollout_cmd(arm.prompt(None, hole, bin_), hole=hole, bin_=bin_))
+        secs = round(_time.time() - t0, 1)
+        print("What happened?  1 = correct hole AND bin   2 = correct hole, missed the pill")
+        answer = input("               3 = wrong hole           4 = wrong bin          : ").strip()
+        result = {"1": "success", "2": "missed_grasp", "3": "wrong_hole", "4": "wrong_bin"}.get(answer, "other")
+        rows.append({"hole": hole, "bin": bin_, "result": result, "seconds": secs, "exit_code": code})
+        with open(out, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    ok = sum(r["result"] == "success" for r in rows)
+    print(f"\nResult: {ok} of {len(rows)} successful ({100 * ok / max(1, len(rows)):.0f} %)")
+    for r in rows:
+        print(f"  {r['hole']:<13} -> bin {r['bin']}   {r['result']}")
+    print(f"Saved: {out}\n")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Intuitive Robot", epilog=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=None, help="path to another config.yaml")
+    sub = ap.add_subparsers(dest="cmd")
+    for name in ("check", "setup-voice", "status"):
+        sub.add_parser(name)
+    for name in ("setup-scene", "look"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--image", default=None, help="use a saved picture instead of the camera")
+        if name == "look":
+            sp.add_argument("--no-vlm", action="store_true", help="OpenCV only")
+        else:
+            sp.add_argument("--points", default=None,
+                            help='type the positions instead of clicking: "x,y x,y ..."')
+    sub.add_parser("plan").add_argument("--force", action="store_true")
+    sub.add_parser("record").add_argument("--count", type=int, default=0,
+                                          help="stop after this many episodes")
+    sub.add_parser("mark-bad").add_argument("episode", type=int)
+    sp = sub.add_parser("make-target-dataset")
+    sp.add_argument("--src", default="", help="recorded dataset folder (default from config.yaml)")
+    sub.add_parser("check-labels")
+    sp = sub.add_parser("check-model")
+    sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
+    sp.add_argument("--episodes", type=int, default=16)
+    sp = sub.add_parser("test-vla")
+    sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
+    sp.add_argument("--hole", default="", help="test only this hole")
+    sp = sub.add_parser("train")
+    sp.add_argument("--resume", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sp = sub.add_parser("move")
+    sp.add_argument("--color", default=None)
+    sp.add_argument("--bin", type=int, required=True)
+    sp.add_argument("--hole", default=None, help='e.g. "top left". Empty = find it by camera')
+    sp.add_argument("--dry-run", action="store_true")
+    for name in ("chat", "voice"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--sim", nargs="?", const="red,blue,green,black", default=None,
+                        help="test without robot. Optional colours per hole, e.g. red,blue,empty,black")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
+    cfg = load_config(args.config)
+    try:
+        if args.cmd == "check":
+            return cmd_check(cfg)
+        if args.cmd == "setup-voice":
+            from robot.speech import download_voice
+            return 0 if download_voice(cfg) else 1
+        if args.cmd == "setup-scene":
+            return cmd_setup_scene(cfg, args.image, args.points)
+        if args.cmd == "look":
+            return cmd_look(cfg, args.image, args.no_vlm)
+        if args.cmd == "plan":
+            return cmd_plan(cfg, args.force)
+        if args.cmd == "status":
+            return cmd_status(cfg)
+        if args.cmd == "record":
+            return cmd_record(cfg, args.count)
+        if args.cmd == "mark-bad":
+            ok = PlanStore(cfg).mark_bad(args.episode)
+            print("Marked bad." if ok else "No recorded episode with that number.")
+            return 0 if ok else 1
+        if args.cmd == "train":
+            return cmd_train(cfg, args.resume, args.dry_run)
+        if args.cmd == "move":
+            return cmd_move(cfg, args.color.lower() if args.color else None, args.bin, args.hole,
+                            args.dry_run)
+        if args.cmd == "make-target-dataset":
+            return cmd_make_target_dataset(cfg, args.src)
+        if args.cmd == "check-labels":
+            from robot.check_labels import main_from_config as check_labels
+            return check_labels(cfg)
+        if args.cmd == "check-model":
+            from robot.check_model import main_from_config as check_model
+            return check_model(cfg, args.policy, args.episodes)
+        if args.cmd == "test-vla":
+            return cmd_test_vla(cfg, args.policy, args.hole)
+        if args.cmd == "chat":
+            return cmd_dialog(cfg, False, args.sim)
+        if args.cmd == "voice":
+            return cmd_dialog(cfg, True, args.sim)
+        ap.print_help()
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        print(f"[ERROR] {exc}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

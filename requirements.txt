@@ -1,0 +1,18 @@
+# Install INSIDE the conda env that already has LeRobot:
+#     conda activate gpu
+#     pip install -r requirements.txt
+#
+# LeRobot itself (and OpenCV, PyTorch, NumPy that come with it) is NOT listed
+# here on purpose, so this file cannot break your working LeRobot install.
+
+pyyaml>=6.0
+requests>=2.31
+langgraph>=0.2            # the agent graph (the code also runs without it)
+
+# speech
+sounddevice>=0.4.6        # microphone + speakers
+faster-whisper>=1.0.0     # speech to text
+kokoro-onnx>=0.4.0        # the female voice (needs: python main.py setup-voice)
+pyttsx3>=2.90             # backup voice (Windows built-in)
+
+pytest>=7.0               # only for: python -m pytest tests -q
