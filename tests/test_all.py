@@ -286,7 +286,8 @@ def test_commands(project, tmp_path):
     assert ro[ro.index("--bin") + 1] == "2"
     rest = ro[ro.index("--") + 1:]
     assert rest[0] == "--strategy.type=base" and "--task=Pick the pill" in rest
-    assert "--duration=45" in rest and any(a.startswith("--policy.path=") for a in rest)
+    assert f"--duration={project['vla'].get('duration_s', 45)}" in rest
+    assert any(a.startswith("--policy.path=") for a in rest)
     with pytest.raises(ValueError):
         lr.rollout_cmd("x")                        # target mode needs hole and bin
     project["vla"]["target_conditioning"] = False
@@ -298,6 +299,20 @@ def test_commands(project, tmp_path):
     assert arm.ready() is None
     assert arm.prompt("red", "top left", 2) == "Pick the pill from the top left hole and place it in bin 2."
     assert arm.prompt("lavender", "bottom right", 1) == "Pick the pill from the bottom right hole and place it in bin 1."
+
+
+def test_compat_args_wandb_to_trackio(monkeypatch):
+    import robot.lerobot_cli as cli
+    args = ["--steps=10", "--wandb.enable=false", "--wandb.project=x"]
+    # LeRobot 0.7: knows trackio, not wandb -> translated, unknown keys dropped
+    monkeypatch.setitem(cli._HELP_CACHE, "fake-new|", "--trackio.enable bool  --steps int")
+    assert cli.compat_args("fake-new", args) == ["--steps=10", "--trackio.enable=false"]
+    # LeRobot 0.6.2: knows wandb -> unchanged (v1 behaviour)
+    monkeypatch.setitem(cli._HELP_CACHE, "fake-old|", "--wandb.enable bool  --wandb.project str")
+    assert cli.compat_args("fake-old", args) == args
+    # program not found -> unchanged
+    monkeypatch.setitem(cli._HELP_CACHE, "fake-none|", None)
+    assert cli.compat_args("fake-none", args) == args
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as fake program")

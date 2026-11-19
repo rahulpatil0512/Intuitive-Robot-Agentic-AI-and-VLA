@@ -46,14 +46,53 @@ def _known(text: Optional[str], flag: str) -> bool:
     return bool(text) and bool(re.search(re.escape(flag) + r"(?![\w.])", text))
 
 
+def _policy_type(cmd: List[str]) -> Optional[str]:
+    """The policy type ('smolvla', 'act', ...) of a --policy.path=<folder> in the command."""
+    for a in cmd[1:]:
+        if a.startswith("--policy.path="):
+            cfg_file = resolve(a.split("=", 1)[1]) / "config.json"
+            try:
+                return str(json.loads(cfg_file.read_text(encoding="utf-8")).get("type") or "") or None
+            except (OSError, ValueError):
+                return None
+    return None
+
+
 def unknown_flags(cmd: List[str]) -> Optional[List[str]]:
     """Flags of this command the installed program does not list. None = cannot start."""
-    types = [a for a in cmd[1:] if re.match(r"--(robot|teleop|strategy)\.type=", a)]
+    types = [a for a in cmd[1:] if re.match(r"--(robot|teleop|strategy|policy)\.type=", a)]
+    ptype = _policy_type(cmd)
+    if ptype and not any(t.startswith("--policy.type=") for t in types):
+        types.append(f"--policy.type={ptype}")      # --help then lists the policy's options
     text = help_text(cmd[0], types)
     if text is None:
         return None
     return [f for f in (a.split("=", 1)[0] for a in cmd[1:] if a.startswith("--"))
-            if not _known(text, f)]
+            if f != "--policy.path" and not _known(text, f)]
+
+
+def compat_args(exe: str, args: List[str]) -> List[str]:
+    """Adapt options to the installed LeRobot version.
+
+    LeRobot 0.7 replaced Weights & Biases (--wandb.*) with trackio (--trackio.*).
+    Only translated when the installed program knows --trackio.enable and not
+    --wandb.enable, so the old env (LeRobot 0.6.2) keeps exactly the v1 command.
+    """
+    if not any(a.startswith("--wandb.") for a in args):
+        return list(args)
+    text = help_text(exe)
+    if not (_known(text, "--trackio.enable") and not _known(text, "--wandb.enable")):
+        return list(args)
+    out = []
+    for a in args:
+        if a.startswith("--wandb."):
+            key, _, val = a.partition("=")
+            new = "--trackio." + key[len("--wandb."):]
+            if not _known(text, new):
+                continue                            # no trackio equivalent: drop it
+            a = f"{new}={val}" if val else new
+        out.append(a)
+    return out
 
 
 def run(cmd: List[str]) -> int:
@@ -170,7 +209,7 @@ class LeRobot:
         rename = str(self.tr.get("rename_map") or "").strip()
         if rename:
             cmd.append(f"--rename_map={rename}")
-        return cmd + [str(a) for a in (self.tr.get("extra_args") or [])]
+        return compat_args(exe, cmd + [str(a) for a in (self.tr.get("extra_args") or [])])
 
     @staticmethod
     def _last_checkpoint(out_dir: Path) -> Optional[Path]:
