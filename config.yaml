@@ -100,7 +100,7 @@ vla:
     open_above: 10     # gripper opened = 10 above its rest value (about 2.6)
     closed_below: 8.5  # gripper closed again
     pill_above: 3.0    # closed but still 3 above rest = a pill is in it (about 9 with pill, 3 without)
-    release_rise: 3.0  # release = gripper opens 3 above its value while carrying
+    release_rise: 2.0  # release = gripper opens 2 above its value while carrying (real arm: only ~2.5)
     rest_gripper: 2.6  # ABSOLUTE gripper value at rest. Not the connect pose: with the torque
                        # off the real gripper reads ~12 there (robot test 2026-11-24)
     far: 50            # degrees: the arm really went out to the board (holes are 100+ away)
@@ -112,7 +112,12 @@ runtime:
   mode: auto              # auto | persistent | subprocess (= v1: one lerobot-rollout per pick)
   inference: rtc          # rtc = next chunk is computed while the arm moves | sync
   rtc:
-    execution_horizon: 10
+    # How far a new action chunk is pulled toward the plan of the previous one.
+    # Must be clearly LARGER than the inference delay in actions (5 flow steps: ~14,
+    # 10 steps: ~24): those first actions are thrown away (already executed time). With
+    # LeRobot's default 10 nothing the arm actually ran was guided, so every chunk was an
+    # independent new guess: jitter at rest and "start, then cancel" (robot test 2026-11-24).
+    execution_horizon: 30
     max_guidance_weight: 10.0
   queue_threshold: 30
   # If the next action chunk is late, the arm HOLDS its position for up to this long

@@ -46,10 +46,11 @@ class PhaseConfig:
     open_above: float = 10.0     # gripper opened = above rest value + this
     closed_below: float = 8.5    # gripper closed = below rest value + this
     pill_above: float = 3.0      # closed but above rest value + this = a pill is in it
-    release_rise: float = 3.0    # release = gripper opens this much above its carry value
+    release_rise: float = 2.0    # release = gripper opens this much above its carry value (real arm: ~2.5)
     rest_gripper: Optional[float] = 2.6   # ABSOLUTE gripper value at rest (None = first sample)
     far: float = 50.0            # degrees: the arm really went out to the board (holes are ~100+ away)
     still_deg: float = 1.5       # moved less than this (every joint) = standing still
+    grasp_settle_s: float = 0.3  # gripper must stay closed this long to count as a grasp
 
     @classmethod
     def from_dict(cls, d: Optional[Dict]) -> "PhaseConfig":
@@ -94,6 +95,11 @@ class PhaseTracker:
         # "Far out and back home = done" shortcut. Off when switching at the release: there the
         # new tracker starts over the bin and the arm's way home would count as a finished pick.
         self.came_home_done = True
+        self.regrasps = 0                # the gripper closed on nothing and the policy tried again
+        self._empty_seen = False
+        self._closing_since: Optional[float] = None
+        self._closing_info: tuple = (0.0, 0.0)
+        self._closing_vals: List[float] = []
         self.rest_since: Optional[float] = None   # since when the arm is within `leave` of rest
         self.left_rest_at: Optional[float] = None
         self._motion_ref: Optional[List[float]] = None
@@ -149,15 +155,35 @@ class PhaseTracker:
                     self.need_close_first = False
             elif g > c.open_above:
                 self.gripper_opened = True
+                self._closing_since = None
             elif self.gripper_opened and g < c.closed_below:
-                self._go("GRASP", now, away, gripper)
+                # Count it only when the gripper STAYS closed (a short dip while it moves is no grasp).
+                if self._closing_since is None:
+                    self._closing_since, self._closing_info, self._closing_vals = now, (away, gripper), []
+                self._closing_vals.append(g)
+                if now - self._closing_since >= c.grasp_settle_s:
+                    t_close = self._closing_since
+                    self._closing_since = None
+                    self._go("GRASP", t_close, *self._closing_info)
+                    self.last_change = now
+                    self.carry_grip = list(self._closing_vals)   # how far it closed = pill or not
+            else:
+                self._closing_since = None
         elif p == "GRASP":
             self._go("CARRY", now, away, gripper)
         elif p == "CARRY":
             level = self._carry_level()
             self.carry_grip.append(g)
             if g > c.open_above or (level is not None and g > level + c.release_rise):
-                self._go("RELEASE", now, away, gripper)
+                if level is not None and level <= c.pill_above:
+                    # It closed on nothing (empty grasp) and opens again: a new try, not a release.
+                    self.regrasps += 1
+                    self.carry_grip = []
+                    self._empty_seen = True
+                    self.gripper_opened = g > c.open_above
+                    self._go("REACH", now, away, gripper, label="REGRASP")
+                else:
+                    self._go("RELEASE", now, away, gripper)
             elif away <= c.back:
                 # Back home without a visible release (e.g. it never opened over the bin).
                 self.release_missing = True
@@ -174,11 +200,11 @@ class PhaseTracker:
                 self.close_since = None
         return self.phase
 
-    def _go(self, phase: str, now: float, away: float, gripper: float) -> None:
+    def _go(self, phase: str, now: float, away: float, gripper: float, label: Optional[str] = None) -> None:
         self.phase = phase
         self.last_change = now
         t0 = now if self.t0 is None else self.t0
-        self.events.append(PhaseEvent(phase, round(now - t0, 3), round(away, 1), round(gripper, 1)))
+        self.events.append(PhaseEvent(label or phase, round(now - t0, 3), round(away, 1), round(gripper, 1)))
 
     # ------------------------------------------------------------ output --
     @property
@@ -211,7 +237,9 @@ class PhaseTracker:
     def pill_held(self) -> Optional[bool]:
         """After CARRY started: was something in the gripper? None = cannot tell yet."""
         level = self._carry_level()
-        return None if level is None else level > self.cfg.pill_above
+        if level is None:
+            return False if self._empty_seen else None     # its last closing was on nothing
+        return level > self.cfg.pill_above
 
     def reached(self, phase: str) -> bool:
         return PHASES.index(self.phase) >= PHASES.index(phase)
@@ -219,7 +247,8 @@ class PhaseTracker:
     def summary(self) -> Dict:
         return {"phase": self.phase, "events": [e.__dict__ for e in self.events],
                 "max_away": round(self.max_away, 1), "pill_held": self.pill_held(),
-                "release_missing": self.release_missing, "grasp_missing": self.grasp_missing}
+                "release_missing": self.release_missing, "grasp_missing": self.grasp_missing,
+                "regrasps": self.regrasps}
 
 
 def split_observation(obs: Dict[str, float]) -> tuple:

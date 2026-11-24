@@ -120,8 +120,23 @@ def test_phase_tracker_small_hop_is_not_done():
     assert not tr.done and not tr.went_far and tr.at_rest_for(48 * 0.05) > 1.0
 
 
+def test_phase_tracker_empty_grasp_then_retry():
+    """Robot test 2026-11-24, step 2: closed on nothing (11 -> 2.6), opened again, then held the pill."""
+    seq = [(0, G_REST)] * 3 + [(a, G_REST) for a in range(0, 121, 20)]
+    seq += [(120, 21.0)] * 4 + [(120, 2.6)] * 10                 # empty grasp
+    seq += [(120, 20.0)] * 4 + [(120, 9.1)] * 10                 # second try: pill
+    seq += [(60, 9.1)] * 5 + [(60, 12.0)] * 3                    # small real release (~12)
+    seq += [(a, 2.6) for a in range(60, -1, -20)] + [(0, G_REST)] * 30
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))
+    for i, (away, g) in enumerate(seq):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    names = [e.phase for e in tr.events]
+    assert names == ["REACH", "GRASP", "CARRY", "REGRASP", "GRASP", "CARRY", "RELEASE", "RETURN", "DONE"]
+    assert tr.regrasps == 1 and tr.pill_held() is True and not tr.release_missing
+
+
 def test_phase_tracker_need_close_first():
-    tr = PhaseTracker(PhaseConfig(), rest_joints=REST, rest_gripper=G_REST)
+    tr = PhaseTracker(PhaseConfig(grasp_settle_s=0.0), rest_joints=REST, rest_gripper=G_REST)
     tr.need_close_first = True
     tr.update(joints_at(90), 16.0, now=0)               # still open from the last release
     tr.update(joints_at(90), 16.0, now=0.1)
@@ -221,7 +236,7 @@ class ScriptedArm(threading.Thread):
 @pytest.fixture()
 def fake_rt(tmp_path):
     cfg = load_config()
-    cfg["vla"]["phases"] = {"hold_s": 0.05}
+    cfg["vla"]["phases"] = {"hold_s": 0.05, "grasp_settle_s": 0.03}   # fast fake arm (~15 ms per sample)
     cfg["runtime"] = {"stall_leave_s": 0.4, "stall_retries": 1, "watchdog_s": 10, "stall_still_s": 0.5,
                       "return_limit_s": 0.6, "move_limit_s": 3.0, "switch_point": "rest", "trace": True}
     events = []

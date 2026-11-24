@@ -513,7 +513,8 @@ def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen)
     ns = ((cfg.get("runtime") or {}).get("policy_overrides") or {}).get("num_steps")
     print(f"\nPlan: {len(steps)} pick-and-places, switch point '{switch}', "
           f"flow steps: {ns or 'as trained (10)'}"
-          f"{' (config.yaml runtime.policy_overrides)' if ns else ''}:")
+          f"{' (config.yaml runtime.policy_overrides)' if ns else ''}, RTC horizon: "
+          f"{((cfg.get('runtime') or {}).get('rtc') or {}).get('execution_horizon', 30)}:")
     for n, (h, b) in enumerate(steps, 1):
         print(f"  {n}. {h} hole -> bin {b}")
     if not mock and not ask_arm_moves("Put a pill in each of these holes. Bins empty."):
@@ -677,6 +678,8 @@ def main() -> int:
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
     sp.add_argument("--frozen", action="store_true", help="mock test: motors ignore commands (stall test)")
     sp.add_argument("--num-steps", type=int, default=0, help="flow-matching steps (0 = config / as trained)")
+    sp.add_argument("--rtc-horizon", type=int, default=0,
+                    help="RTC execution_horizon, how strongly a new chunk follows the last plan (0 = config)")
     sp = sub.add_parser("make-mock-frames")
     sp.add_argument("--episode", type=int, default=0)
     sp.add_argument("--seconds", type=float, default=8)
@@ -709,6 +712,8 @@ def main() -> int:
                 cfg.setdefault("runtime", {}).setdefault("policy_overrides", {})
                 cfg["runtime"]["policy_overrides"] = {**(cfg["runtime"]["policy_overrides"] or {}),
                                                       "num_steps": args.num_steps}
+            if args.rtc_horizon:
+                cfg.setdefault("runtime", {}).setdefault("rtc", {})["execution_horizon"] = args.rtc_horizon
             return cmd_runtime_test(cfg, args.mock, args.steps, args.switch, args.estop_after,
                                     args.policy or None, args.frozen)
         if args.cmd == "make-mock-frames":

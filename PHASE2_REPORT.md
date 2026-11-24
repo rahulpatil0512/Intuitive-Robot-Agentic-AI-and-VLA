@@ -28,7 +28,37 @@ Tests after the fix: robot_v2 **54 passed, 1 skipped**; env gpu 52 passed, 3 ski
 New tests replay exactly the failures above (torque-off gripper value, missed grasp + "came home",
 arm frozen out on the board, endless retries).
 
-### Short re-test, please (about 10 minutes)
+## Update after robot test 2 (24 Nov 2026, 15:53, with the 30 Hz traces)
+
+| Step | Result | What the trace shows |
+|---|---|---|
+| 1 top left | `done`, pill held | Waited 25.8 s at rest (one restart at 20 s), then a clean pick. |
+| 2 top right | `done` | **Five empty grasps** (gripper closed to ~2.6 = nothing in it), held the pill at 26 s, released over bin 2, home. The fix worked: no trip back to an emptied hole. |
+| 3 bottom left | `stalled` | Never left rest in 60 s (3 x 20 s). This was the "shaking for more than a minute". |
+
+**Why it waits and shakes at rest.** In the traces the command (`cmd_shoulder_lift`) starts a lift
+again and again (4 -> 12 -> 23 degrees), the arm rises a few degrees, then the NEXT action chunk
+(0.5 s later) pulls it back to rest. Each new chunk throws away its first ~14 actions (the time it
+was computing). LeRobot's RTC only makes a new chunk follow the previous plan for `execution_horizon`
+actions, default **10**, so nothing the arm actually ran was guided: every chunk was an independent new
+guess, "stay" or "go", and a started lift was cancelled by the next "stay". (The model also learned
+to wait ~8.6 s at rest; that part is fixed by trimmed training data in Phase 5.)
+
+**Changes:**
+- RTC `execution_horizon` **10 -> 30** (`config.yaml runtime.rtc`): a new chunk now follows the old plan
+  past the thrown-away part, so a started lift should continue. This could only be checked in the code
+  and with the mock (its camera is a looped video, so the mock cannot judge it). **Your test decides.**
+  New option to compare: `--rtc-horizon 10` (old) or `--rtc-horizon 30`.
+- Phase tracker, checked by replaying your 3 traces:
+  - a grasp counts only if the gripper **stays closed 0.3 s** (short dips while moving are ignored);
+  - **empty grasp, then a new try** is now recognised (`REGRASP`), and "pill held" follows the last grasp.
+    Step 2 replays as 5 empty grasps, a real grasp at 26 s, release at 33.5 s;
+  - release threshold 3 -> 2: your gripper opens only to ~12 over the bin (it was told 14), step 1's
+    release is now seen.
+  - `phase-check` on the 48 recordings: still 48/48.
+- Tests: robot_v2 55 passed, 1 skipped; env gpu 53 passed, 3 skipped.
+
+### Re-test, please (about 10 minutes)
 
 ```
 conda activate robot_v2
@@ -37,14 +67,12 @@ cd E:\Rahul\Intuitive_Robot
 
 A. Pills in TOP LEFT, TOP RIGHT, BOTTOM LEFT, bins empty, arm at rest:
    `python main.py runtime-test --steps "top left:1, top right:2, bottom left:1"`
-   The header must say `flow steps: 5`. Expected: three steps, each `done` (or `stuck`/`timeout` with a note),
-   **never** a second trip to an emptied hole, and **step 3 runs even if step 2 failed**.
-   GRASP should now show a gripper value around 9 to 11 (closed on the pill), RELEASE ~13 or more.
-B. Optional: the same three again, to see how often each hole works.
+   The header must say `flow steps: 5 ..., RTC horizon: 30`. Watch: how long it waits/shakes before
+   each lift, and whether a started lift continues or sinks back.
+B. Only if A looks worse than before: put the pills back and run the same with `--rtc-horizon 10`.
 
-Send me: the console output, `logs\runtime_test_*.json`, `logs\runtime_*.log` and the new
-`logs\trace_*.csv` files. Tell me again how long it shook at rest and if anything looked odd.
-
+Send me: console output, `logs\runtime_test_*.json`, `logs\runtime_*.log`, `logs\trace_*.csv`,
+and the waiting seconds you saw.
 ## What I did
 
 - **One persistent runtime** (`robot/runtime.py`). The VLA is loaded and the arm connected **once**.

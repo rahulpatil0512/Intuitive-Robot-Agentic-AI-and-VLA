@@ -260,7 +260,7 @@ class VLARuntime:
         if kind == "rtc":
             rtc = dict(self.rc.get("rtc") or {})
             inference = RTCInferenceConfig(
-                rtc=RTCConfig(execution_horizon=int(rtc.get("execution_horizon", 10)),
+                rtc=RTCConfig(execution_horizon=int(rtc.get("execution_horizon", 30)),
                               max_guidance_weight=float(rtc.get("max_guidance_weight", 10.0))),
                 queue_threshold=int(self.rc.get("queue_threshold", 30)),
                 action_starvation_grace_s=float(self.rc.get("starvation_grace_s", 3.0)))
@@ -550,7 +550,10 @@ class VLARuntime:
             if tracker.done:
                 res.outcome = "done"
                 if tracker.grasp_missing:
-                    res.note = "came back home, but no grasp was seen on the gripper (pill maybe not taken)"
+                    res.note = ("came back home, but no grasp was seen on the gripper (pill maybe not taken)"
+                                + (f"; {tracker.regrasps} empty grasp(s)" if tracker.regrasps else ""))
+                elif tracker.regrasps:
+                    res.note = f"{tracker.regrasps} empty grasp(s) before it held the pill"
                 if not (has_next and switch == "release"):
                     self._end_segment()          # hold at rest; next move starts a fresh segment
                 break
