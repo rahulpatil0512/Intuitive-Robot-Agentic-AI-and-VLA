@@ -54,7 +54,8 @@ The same `python main.py ...` commands work in both envs. The env decides the ve
 |---|---|---|
 | Emergency stop key | **Esc** (any window): the arm stops at once and **holds** its position (torque stays on, it does not fall). Then the program refuses to move until you let it drive home. | `estop_key` |
 | Power switch | Always the real emergency stop. | - |
-| Stall detector | The arm did not leave rest, or no progress for a while: the policy is restarted with a fresh state (no reload, no movement home), at most `stall_retries` times, then it stops and tells you. If the pill was already released, it drives home slowly instead (a restart could reach into the empty hole again). | `stall_leave_s` (20), `stall_phase_s` (25), `stall_retries` (2) |
+| Stall detector | **While the arm never went out to the board:** still at rest after `stall_leave_s` → the policy is restarted with a fresh state (no reload), at most `stall_retries` times. **Once the arm went out** it is never restarted with the same target (in the first robot test that sent it into the hole it had just emptied). Instead: standing still for `stall_still_s`, or not done `move_limit_s` after leaving rest, or not back home `return_limit_s` after the release → it drives home slowly, reports the step as stuck/timeout and goes on with the next pill. | `stall_leave_s` (20), `stall_retries` (2), `stall_still_s` (15), `move_limit_s` (90), `return_limit_s` (25) |
+| Move finished | Back in the rest pose for 1 s after the arm went far out (50°+). The gripper phases are shown but are not needed to finish a move. | `vla.phases` |
 | Watchdog | A very long hard limit for ONE pick-and-place (180 s). It is not a timer you should ever reach: it only exists in case everything else fails (for example the arm keeps moving without finishing). It stops the arm (holds). | `watchdog_s` |
 
 Why `stall_leave_s` is 20 s and not 5 s: the recorded episodes start with about 9 s of

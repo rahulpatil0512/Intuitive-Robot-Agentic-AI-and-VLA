@@ -2,7 +2,48 @@
 
 Everything here was built and tested **without moving the arm** (a pretend "mock" arm
 with the real policy on the GPU). The real-arm test is yours, see "Your robot test".
-Env `gpu` and `lerobot\` were not touched (tests there: 46 passed, 3 skipped, v1 commands unchanged).
+Env `gpu` and `lerobot\` were not touched (tests there: 52 passed, 3 skipped, v1 commands unchanged).
+
+## Update after robot test 1 (24 Nov 2026, afternoon)
+
+Rahul ran tests 1 to 6 on the arm. What was seen, what the logs say, and what I changed:
+
+| What you saw | Cause (from the logs) | Fix |
+|---|---|---|
+| Step 2 picked + placed the top-right pill, then went **back to the empty top-right hole**; bottom left never ran (`stalled`). | **Bug.** The phase tracker took its gripper "rest" value from the pose at connect. That pose is read with the **torque off**: the real gripper reads ~12 there, not 2.6. Every gripper threshold was ~10 too high, so GRASP/CARRY/RELEASE were seen at wrong moments or never. The stall detector then thought "no progress" and **restarted the policy with the same target** → into the emptied hole. After 2 restarts it gave up and stopped the whole sequence. | Gripper reference is now **absolute (2.6, from the recordings)**. A move is finished when the arm went far out (50°+) and is back at rest for 1 s, even if a gripper phase was missed. **The policy is never restarted once the arm went out.** Standing still 15 s / not done 90 s after leaving rest → slow trip home, step reported as `stuck`/`timeout`, **next pill still runs**. |
+| Step 1 ended with "back home by smooth return" although the arm was still working (multiple attempts). | Same bug: the tracker thought it was already in RETURN and cut the move after 25 s. | Same fix. |
+| Shaking 7 to 8 s at rest before it lifts, "trying hard but cannot". | Mostly the **learned wait**: the recordings stand still 8.6 s (median) before moving, the model copies it, and its rest-pose actions jitter. With 10 flow steps it got worse: the next action chunk (~0.8 s) arrived only ~70 ms before the arm ran out of actions, so the arm often **held ~0.7 s, then jerked on** (logs: "RTC actions exhausted ... fresh actions after 0.7 s"). | **5 flow steps are now the default** (0.47 s per chunk, plenty of margin, no "exhausted" in any 5-step log). The wait itself is fixed by training on trimmed data in **Phase 5** (your training command). |
+| After lifting, it moves "a little faster than usual". | Expected: v2 plays the actions at the recorded speed without pauses. v1 stopped the arm for every new chunk (stop-and-go), so v1 looked slower. | None needed. Tell me if it feels unsafe; a speed limit can be added. |
+| Several tries to pick the top-right pill. | Model accuracy (offline check: 81 to 88 %). Not a runtime bug. | Phase 5 (trimmed data, more training). |
+| 2 to 3 fast up/down movements in a few seconds (test 5). | The wait/start mix of the model, plus the restarts of the bug above (each restart = a fresh start). | Restarts after going out are gone; 5 steps make chunks steadier. If you still see it, the new traces will show it. |
+| Test 6 (5 flow steps) felt smoother. | Matches the logs (no starvation). | Default is now 5 (`config.yaml runtime.policy_overrides`). Back to 10: set it to `{}`. |
+| Emergency stop (Esc) + "ENTER = drive home". | Worked. | - |
+| First connect asked about the calibration file; you pressed ENTER. | LeRobot 0.7 found other values in the motors than in `so_follower\follower.json` (the file from 6 Oct, the one the 48 recordings were made with). ENTER wrote that file's values back into the motors. Why they differed: I cannot tell from the logs. | Nothing to do. **If v1 (env `gpu`) now asks the same question, tell me**: then the two LeRobot versions store the motor values differently. |
+
+New: every move writes a **30 Hz trace** (`logs\trace_*.csv`: joints, gripper, the command sent, phase).
+With these I can tune the thresholds on real data instead of the recordings.
+
+Tests after the fix: robot_v2 **54 passed, 1 skipped**; env gpu 52 passed, 3 skipped; phase-check on the
+48 recordings still **48/48**; mock run 3 of 3 done, turnaround 469 ms, 0 starved ticks.
+New tests replay exactly the failures above (torque-off gripper value, missed grasp + "came home",
+arm frozen out on the board, endless retries).
+
+### Short re-test, please (about 10 minutes)
+
+```
+conda activate robot_v2
+cd E:\Rahul\Intuitive_Robot
+```
+
+A. Pills in TOP LEFT, TOP RIGHT, BOTTOM LEFT, bins empty, arm at rest:
+   `python main.py runtime-test --steps "top left:1, top right:2, bottom left:1"`
+   The header must say `flow steps: 5`. Expected: three steps, each `done` (or `stuck`/`timeout` with a note),
+   **never** a second trip to an emptied hole, and **step 3 runs even if step 2 failed**.
+   GRASP should now show a gripper value around 9 to 11 (closed on the pill), RELEASE ~13 or more.
+B. Optional: the same three again, to see how often each hole works.
+
+Send me: the console output, `logs\runtime_test_*.json`, `logs\runtime_*.log` and the new
+`logs\trace_*.csv` files. Tell me again how long it shook at rest and if anything looked odd.
 
 ## What I did
 
@@ -167,17 +208,18 @@ smooth or stop-and-go, anything odd).
 
 ## Open problems and risks
 
-1. **Not yet run on the real arm.** The first connect uses LeRobot 0.7's new motor driver. If it fails,
-   send me the output. v1 in env `gpu` still works unchanged.
-2. **The model waits about 9 s at rest** before it moves (learned from the recordings). Expected until Phase 5.
-3. **Decision for you: flow steps 10 or 5.** 5 is faster (469 vs 800 ms) and did not run out of actions
-   under load, offline accuracy the same. Your test 6 decides. Default stays 10 (as trained) until you say.
+1. **The fixes after robot test 1 are tested on the desk (mock + replayed failures), not yet on the arm.**
+   Please run the short re-test above.
+2. **The model waits ~8 s at rest and jitters there** (learned from the recordings). Fix in Phase 5 (trimmed data, retraining).
+3. **Flow steps: 5 is now the default** (your test 6 + the logs). `{}` in `runtime.policy_overrides` = back to 10.
+3a. Gripper thresholds are still the ones measured on the recordings (now on the right absolute scale).
+   The new traces will show whether the real arm needs other values.
 4. **GPU 0 is nearly full** (10.2 of 11.3 GB) with screens + LLM + Whisper. More programs on the screen
    could push it over. Fallback: Whisper `small` or on CPU (Phase 4 measures this).
 5. **Whisper slows the VLA by 62 % when in the same program**, so it goes into its own process in Phase 4.
 6. The VLM said "pill: true, white" for my test crop of an **empty** hole. Wrong; Phase 3 checks the crop and prompt.
 7. In the mock tests the policy never walks fully home (the mock plays a looped video), so "drive home smoothly"
-   always finished the move. On the real arm the policy should walk home itself; the logs will show which.
+   always finished the move. On the real arm it walked home itself (robot test 1: `DONE` at 30 to 43 s).
 8. Switch point `release` (no trip home between pills) is built and unit-tested but not tried: Phase 5.
 9. Only 2 of 4 GPUs work (Windows code 43 on 2 cards). Still needs hands-on checking.
 10. The spoken "stop" comes in Phase 4 (now: Esc key and power switch).

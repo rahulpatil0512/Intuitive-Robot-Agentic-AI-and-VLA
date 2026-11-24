@@ -17,6 +17,15 @@ about 16 over the bin, and closes to about 3 at rest. So a gripper that
 closes to about 3 after the grasp holds NO pill: `pill_held` tells you that.
 
 Joint units are LeRobot's (degrees for the arm, 0..100 for the gripper).
+
+Robot test 2026-11-24 taught two things:
+  * The gripper reference must be ABSOLUTE (`rest_gripper`, 2.6 measured on the
+    recordings). The pose captured at connect is taken with the torque OFF, and
+    there the gripper reads about 12, not 2.6. Using it shifted every gripper
+    threshold by ~10 and made the phases wrong on the real arm.
+  * "Done" must not depend on seeing every gripper phase. If the arm went far
+    out (`far` degrees) and is back in the rest pose for `hold_s`, the move is
+    finished, even if a gripper phase was missed.
 """
 from __future__ import annotations
 
@@ -38,11 +47,18 @@ class PhaseConfig:
     closed_below: float = 8.5    # gripper closed = below rest value + this
     pill_above: float = 3.0      # closed but above rest value + this = a pill is in it
     release_rise: float = 3.0    # release = gripper opens this much above its carry value
+    rest_gripper: Optional[float] = 2.6   # ABSOLUTE gripper value at rest (None = first sample)
+    far: float = 50.0            # degrees: the arm really went out to the board (holes are ~100+ away)
+    still_deg: float = 1.5       # moved less than this (every joint) = standing still
 
     @classmethod
     def from_dict(cls, d: Optional[Dict]) -> "PhaseConfig":
         d = dict(d or {})
-        return cls(**{k: float(v) for k, v in d.items() if k in cls.__dataclass_fields__})
+        out = {}
+        for k, v in d.items():
+            if k in cls.__dataclass_fields__:
+                out[k] = None if v is None else float(v)
+        return cls(**out)
 
 
 @dataclass
@@ -61,6 +77,8 @@ class PhaseTracker:
     rest_gripper: Optional[float] = None
 
     def __post_init__(self) -> None:
+        if self.rest_gripper is None and self.cfg.rest_gripper is not None:
+            self.rest_gripper = float(self.cfg.rest_gripper)
         self.phase = "REST"
         self.events: List[PhaseEvent] = []
         self.t0: Optional[float] = None
@@ -72,6 +90,14 @@ class PhaseTracker:
         self.last_away = 0.0
         self.last_gripper = 0.0
         self.release_missing = False
+        self.grasp_missing = False       # came home from far away without a visible grasp
+        # "Far out and back home = done" shortcut. Off when switching at the release: there the
+        # new tracker starts over the bin and the arm's way home would count as a finished pick.
+        self.came_home_done = True
+        self.rest_since: Optional[float] = None   # since when the arm is within `leave` of rest
+        self.left_rest_at: Optional[float] = None
+        self._motion_ref: Optional[List[float]] = None
+        self.last_motion: Optional[float] = None
         # Continuous mode: the next pick starts with the gripper still open from the
         # release, so an opening only counts after the gripper was closed once.
         self.need_close_first = False
@@ -97,9 +123,25 @@ class PhaseTracker:
         self.last_away, self.last_gripper = away, float(gripper)
         self.max_away = max(self.max_away, away)
         c = self.cfg
+        # motion: remember when any joint last moved more than still_deg
+        js = [float(j) for j in joints] + [float(gripper)]
+        if self._motion_ref is None or max(abs(a - b) for a, b in zip(js, self._motion_ref)) > c.still_deg:
+            self._motion_ref, self.last_motion = js, now
+        if away <= c.leave:
+            self.rest_since = self.rest_since if self.rest_since is not None else now
+        else:
+            self.rest_since = None
         p = self.phase
 
-        if p == "REST" and away > c.leave:
+        if p in ("REACH", "GRASP", "CARRY") and self.came_home_done and self.went_far and away <= c.back:
+            # Back home from far away although a gripper phase was not seen: finished.
+            if p == "REACH":
+                self.grasp_missing = True
+            else:
+                self.release_missing = True
+            self._go("RETURN", now, away, gripper)
+        elif p == "REST" and away > c.leave:
+            self.left_rest_at = now
             self._go("REACH", now, away, gripper)
         elif p == "REACH":
             if self.need_close_first:
@@ -147,6 +189,21 @@ class PhaseTracker:
     def left_rest(self) -> bool:
         return self.phase != "REST"
 
+    @property
+    def went_far(self) -> bool:
+        """The arm went out to the board (it may have touched a pill)."""
+        return self.max_away >= self.cfg.far
+
+    def still_for(self, now: Optional[float] = None) -> float:
+        """Seconds since any joint moved more than still_deg."""
+        now = time.monotonic() if now is None else now
+        return 0.0 if self.last_motion is None else now - self.last_motion
+
+    def at_rest_for(self, now: Optional[float] = None) -> float:
+        """Seconds the arm has been within `leave` degrees of rest (0 = it is away now)."""
+        now = time.monotonic() if now is None else now
+        return 0.0 if self.rest_since is None else now - self.rest_since
+
     def seconds_in_phase(self, now: Optional[float] = None) -> float:
         now = time.monotonic() if now is None else now
         return 0.0 if self.last_change is None else now - self.last_change
@@ -162,7 +219,7 @@ class PhaseTracker:
     def summary(self) -> Dict:
         return {"phase": self.phase, "events": [e.__dict__ for e in self.events],
                 "max_away": round(self.max_away, 1), "pill_held": self.pill_held(),
-                "release_missing": self.release_missing}
+                "release_missing": self.release_missing, "grasp_missing": self.grasp_missing}
 
 
 def split_observation(obs: Dict[str, float]) -> tuple:

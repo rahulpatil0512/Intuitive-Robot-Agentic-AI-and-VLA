@@ -20,8 +20,13 @@ How a move works (LeRobot's RolloutController, see docs/source/inference.mdx):
      still over the bin (experimental, see config.yaml runtime.switch_point).
 
 Safety, all in config.yaml (runtime section):
-  * stall detector: no progress for N s -> restart the policy state (no reload,
-    no movement home), up to K times, then stop and report "stalled".
+  * stall detector (changed after the robot test of 2026-11-24):
+      - the arm never left its rest pose for N s -> restart the policy state (no
+        reload), up to K times. Only while the arm never went out to the board,
+        so a restart can never send it into an already emptied hole.
+      - once the arm went out, NO restart with the same target any more:
+        standing still for N s, or a pick taking longer than move_limit_s, or not
+        finishing the way back -> smooth return home, report it, next pill.
   * watchdog: a hard upper limit per move (default 180 s). Only for safety.
   * emergency stop: estop() from a key press or the word "stop" -> the run
     segment ends at once and the arm HOLDS its position (torque stays on, so
@@ -109,13 +114,15 @@ def camera_configs(cfg: Dict[str, Any]) -> Dict[str, Any]:
 class MoveResult:
     hole: str
     bin: int
-    outcome: str = "unknown"      # done | estop | stalled | watchdog | needs_home | error
+    outcome: str = "unknown"      # done | estop | stalled | stuck | timeout | watchdog | needs_home | error
     seconds: float = 0.0
     first_motion_s: Optional[float] = None   # start -> arm left rest
     restarts: int = 0
     pill_held: Optional[bool] = None
     events: List[Dict[str, Any]] = field(default_factory=list)
     note: str = ""
+    max_away: float = 0.0
+    trace: str = ""
 
     @property
     def ok(self) -> bool:
@@ -202,6 +209,9 @@ class VLARuntime:
         self.state: Dict[str, Any] = {"state": "not loaded", "step": 0, "of": 0, "phase": "", "target": ""}
         self.history: List[MoveResult] = []
         self.tap: Optional[_LogTap] = None
+        self._trace: Optional[List[List[Any]]] = None
+        self._trace_t0 = 0.0
+        self.run_stamp = time.strftime("%Y%m%d_%H%M%S")
 
     # ------------------------------------------------------------- events --
     def _emit(self, kind: str, **data: Any) -> None:
@@ -305,7 +315,10 @@ class VLARuntime:
         init = self.ctx.hardware.initial_position or {}
         if init:
             self.rest_joints = [float(init[f"{j}.pos"]) for j in JOINTS]
-            self.rest_gripper = float(init["gripper.pos"])
+        # NOT the gripper of the connect pose: it is read with the torque off and is
+        # ~12 on the real arm instead of 2.6 (robot test 2026-11-24). Use the
+        # absolute value measured on the recordings.
+        self.rest_gripper = self.phase_cfg.rest_gripper
 
         self.strategy = create_strategy(rcfg.strategy)
         self.strategy.setup(self.ctx)
@@ -368,7 +381,31 @@ class VLARuntime:
         if tr is None:
             return
         joints = [float(obs[f"{j}.pos"]) for j in JOINTS]
-        tr.update(joints, float(obs["gripper.pos"]), now)
+        g = float(obs["gripper.pos"])
+        tr.update(joints, g, now)
+        trace = self._trace
+        if trace is not None and len(trace) < 30 * 600:
+            act = getattr(self.robot, "last_action", None) or {}
+            trace.append([round(now - self._trace_t0, 3), *[round(j, 2) for j in joints], round(g, 2),
+                          *[round(float(act.get(f"{j}.pos", float("nan"))), 2) for j in JOINTS + ["gripper"]],
+                          tr.phase, round(tr.last_away, 1)])
+
+    def _save_trace(self, step: int, hole: str, bin_: int) -> Optional[Path]:
+        """30 Hz record of one move (joints, gripper, commanded action, phase) for later tuning."""
+        trace, self._trace = self._trace, None
+        if not trace or not self.rc.get("trace", True):
+            return None
+        try:
+            import csv
+            f = self.log_dir / f"trace_{self.run_stamp}_step{step}_{hole.replace(' ', '_')}_bin{bin_}.csv"
+            with open(f, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["t", *JOINTS, "gripper", *[f"cmd_{j}" for j in JOINTS + ["gripper"]], "phase", "away"])
+                w.writerows(trace)
+            return f
+        except Exception:  # noqa: BLE001
+            log.exception("could not save the trace")
+            return None
 
     # ------------------------------------------------------ segment control --
     def _wait(self, cond: Callable[[], bool], timeout: float) -> bool:
@@ -429,8 +466,13 @@ class VLARuntime:
             self.history.append(res)
             if on_step:
                 on_step(i, res)
-            if res.outcome not in ("done", "switched"):
-                break
+            if res.outcome in ("done", "switched"):
+                continue
+            # A failed pick that ended safely at home: say so and go on with the next pill.
+            if (res.outcome in ("stalled", "stuck", "timeout") and not self.needs_home
+                    and not self._estop.is_set() and self.rc.get("continue_after_failed_step", True)):
+                continue
+            break
         self._end_segment()
         self._tracker = None
         if self._estop.is_set():
@@ -452,17 +494,22 @@ class VLARuntime:
             res.outcome, res.note = "error", problem
             return res
         stall_leave = float(rc.get("stall_leave_s", 20))
-        stall_phase = float(rc.get("stall_phase_s", 25))
         retries = int(rc.get("stall_retries", 2))
+        still_s = float(rc.get("stall_still_s", 15))
+        return_limit = float(rc.get("return_limit_s", 25))
+        move_limit = float(rc.get("move_limit_s", 90))
         watchdog = float(rc.get("watchdog_s", 180))
 
         continuing = self._tracker is not None and switch == "release" and self.controller.running
         tracker = PhaseTracker(self.phase_cfg, rest_joints=self.rest_joints, rest_gripper=self.rest_gripper)
         if continuing:
             tracker.need_close_first = True       # the gripper is still open from the release
+            tracker.came_home_done = False
         self.robot.set_target(hole, bin_)
         self.controller.set_task(self.prompt(hole, bin_))
         with self._lock:
+            self._trace_t0 = time.monotonic()
+            self._trace = [] if rc.get("trace", True) else None
             self._tracker = tracker
         self.state.update(state="moving", step=i + 1, of=n, phase=tracker.phase, target=f"{hole} -> bin {bin_}")
         t0 = time.monotonic()
@@ -471,6 +518,15 @@ class VLARuntime:
             return res
         self._emit("move_started", step=i + 1, of=n, hole=hole, bin=bin_, continuing=continuing)
         seg_start, seen = t0, 0
+
+        def give_up(outcome: str, note: str) -> None:
+            """The arm went out but does not finish: smooth return home, never the same target again."""
+            self._emit(outcome, step=i + 1, phase=tracker.phase, note=note)
+            ok = self._home_inline()
+            res.outcome = outcome if ok else "needs_home"
+            res.note = note + ("" if ok else "; the trip home failed")
+            self.needs_home = not ok
+
         while True:
             time.sleep(0.02)
             now = time.monotonic()
@@ -493,6 +549,8 @@ class VLARuntime:
                 break
             if tracker.done:
                 res.outcome = "done"
+                if tracker.grasp_missing:
+                    res.note = "came back home, but no grasp was seen on the gripper (pill maybe not taken)"
                 if not (has_next and switch == "release"):
                     self._end_segment()          # hold at rest; next move starts a fresh segment
                 break
@@ -505,36 +563,54 @@ class VLARuntime:
                 self.needs_home = tracker.left_rest
                 self._emit("watchdog", step=i + 1, seconds=round(now - t0, 1))
                 break
-            stalled = ((not tracker.left_rest and now - seg_start > stall_leave)
-                       or (tracker.left_rest and tracker.seconds_in_phase(now) > stall_phase))
-            if stalled and tracker.phase in ("RELEASE", "RETURN"):
+            away = tracker.last_away
+            if tracker.phase in ("RELEASE", "RETURN") and (
+                    tracker.seconds_in_phase(now) > return_limit
+                    or (tracker.last_away > self.phase_cfg.back and tracker.still_for(now) > still_s)):
                 # The pill is already let go. Restarting the policy with the same target could
-                # send the arm into the now empty hole again (seen in v1). The job is done:
-                # bring the arm home smoothly instead.
+                # send the arm into the now empty hole again. Bring it home smoothly instead.
                 self._emit("finish_home", step=i + 1, phase=tracker.phase)
                 ok = self._home_inline()
                 res.outcome = "done" if ok else "needs_home"
                 res.note = "back home by smooth return (the policy did not finish the way back)"
                 self.needs_home = not ok
                 break
-            if stalled:
-                if res.restarts >= retries:
-                    self._end_segment()
-                    res.outcome = "stalled"
-                    res.note = (f"did not leave rest after {res.restarts} restarts" if not tracker.left_rest
-                                else f"stuck in phase {tracker.phase}")
-                    self.needs_home = tracker.left_rest
-                    self._emit("stalled", step=i + 1, phase=tracker.phase, restarts=res.restarts)
+            if tracker.went_far:
+                if away > self.phase_cfg.back and tracker.still_for(now) > still_s:
+                    give_up("stuck", f"arm stood still for {still_s:.0f} s away from rest "
+                                     f"(phase {tracker.phase})")
                     break
-                res.restarts += 1
-                self._emit("restart", step=i + 1, phase=tracker.phase, restart=res.restarts)
+                if tracker.left_rest_at is not None and now - tracker.left_rest_at > move_limit:
+                    give_up("timeout", f"pick not finished {move_limit:.0f} s after leaving rest "
+                                       f"(phase {tracker.phase})")
+                    break
+                continue
+            # The arm never went out to the board: a restart cannot hit an emptied hole.
+            if away > self.phase_cfg.leave:
+                if tracker.still_for(now) > still_s:
+                    give_up("stuck", f"arm stood still for {still_s:.0f} s near rest")
+                    break
+                continue
+            if now - max(seg_start, now - tracker.at_rest_for(now)) <= stall_leave:
+                continue
+            if res.restarts >= retries:
                 self._end_segment()
-                self._start_segment()            # fresh policy state, same target, no reload
-                seg_start = time.monotonic()
-                tracker.last_change = seg_start
+                res.outcome = "stalled"
+                res.note = f"did not start after {res.restarts} restarts"
+                self.needs_home = False
+                self._emit("stalled", step=i + 1, phase=tracker.phase, restarts=res.restarts)
+                break
+            res.restarts += 1
+            self._emit("restart", step=i + 1, phase=tracker.phase, restart=res.restarts)
+            self._end_segment()
+            self._start_segment()            # fresh policy state, same target, no reload
+            seg_start = time.monotonic()
         res.seconds = round(time.monotonic() - t0, 2)
         res.pill_held = tracker.pill_held()
         res.events = [e.__dict__ for e in tracker.events]
+        res.max_away = round(tracker.max_away, 1)
+        tf = self._save_trace(i + 1, hole, bin_)
+        res.trace = str(tf) if tf else ""
         self._emit("move_done", step=i + 1, of=n, hole=hole, bin=bin_, outcome=res.outcome,
                    seconds=res.seconds, pill_held=res.pill_held, restarts=res.restarts)
         return res

@@ -76,6 +76,50 @@ def test_phase_tracker_no_release_still_finishes():
     assert tr.done and tr.release_missing
 
 
+def real_arm_trajectory(gripper_open=21.0, pill=9.9, release=13.0):
+    """Like the robot test 2026-11-24: first sample = torque-off connect pose (gripper ~12)."""
+    seq = [(0, 12.4)] * 3 + [(0, G_REST)] * 5            # torque on: the gripper closes to 2.6
+    seq += [(a, G_REST) for a in range(0, 120, 20)]
+    seq += [(120, gripper_open)] * 4 + [(120, pill)] * 8
+    seq += [(90, release)] * 3 + [(60, 3.0)] * 2
+    seq += [(a, 3.0) for a in range(60, -1, -20)] + [(0, G_REST)] * 30
+    return seq
+
+
+def test_phase_tracker_absolute_rest_gripper_real_arm():
+    """Regression 2026-11-24: rest gripper from the torque-off pose (12) broke every phase."""
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))               # rest_gripper from config = 2.6
+    for i, (away, g) in enumerate(real_arm_trajectory()):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert [e.phase for e in tr.events] == ["REACH", "GRASP", "CARRY", "RELEASE", "RETURN", "DONE"]
+    assert tr.events[1].gripper == 9.9                       # GRASP when it closed ON the pill
+    assert tr.pill_held() is True
+    # the old behaviour (reference = connect pose, 12.4) gets it wrong:
+    old = PhaseTracker(PhaseConfig(hold_s=0.2, rest_gripper=None), rest_gripper=12.4)
+    for i, (away, g) in enumerate(real_arm_trajectory()):
+        old.update(joints_at(away), g, now=i * 0.05)
+    assert old.pill_held() is not True
+
+
+def test_phase_tracker_came_home_without_visible_grasp():
+    """The gripper never crossed the 'opened' line, but the arm went out and came home: done."""
+    seq = [(0, G_REST)] * 3 + [(a, G_REST) for a in range(0, 121, 20)] + [(120, 11.0)] * 10
+    seq += [(a, 5.0) for a in range(120, -1, -20)] + [(0, G_REST)] * 30
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))
+    for i, (away, g) in enumerate(seq):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert tr.done and tr.grasp_missing
+
+
+def test_phase_tracker_small_hop_is_not_done():
+    """Lifting a little and sinking back (the waiting 'shake') is NOT a finished move."""
+    seq = [(0, G_REST)] * 3 + [(20, G_REST)] * 5 + [(0, G_REST)] * 40
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))
+    for i, (away, g) in enumerate(seq):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert not tr.done and not tr.went_far and tr.at_rest_for(48 * 0.05) > 1.0
+
+
 def test_phase_tracker_need_close_first():
     tr = PhaseTracker(PhaseConfig(), rest_joints=REST, rest_gripper=G_REST)
     tr.need_close_first = True
@@ -178,8 +222,8 @@ class ScriptedArm(threading.Thread):
 def fake_rt(tmp_path):
     cfg = load_config()
     cfg["vla"]["phases"] = {"hold_s": 0.05}
-    cfg["runtime"] = {"stall_leave_s": 0.4, "stall_phase_s": 0.6, "stall_retries": 1, "watchdog_s": 10,
-                      "switch_point": "rest"}
+    cfg["runtime"] = {"stall_leave_s": 0.4, "stall_retries": 1, "watchdog_s": 10, "stall_still_s": 0.5,
+                      "return_limit_s": 0.6, "move_limit_s": 3.0, "switch_point": "rest", "trace": True}
     events = []
     rt = VLARuntime(cfg, mock=True, on_event=lambda k, d: events.append(k), log_dir=tmp_path)
     rt.controller = FakeController(rt)
@@ -229,6 +273,45 @@ def test_runtime_stall_after_release_goes_home_not_restart(fake_rt):
     r = fake_rt.move("top left", 1)
     arm.halt.set()
     assert r.outcome == "done" and "finish_home" in fake_rt.events and r.restarts == 0
+
+
+def test_runtime_never_restarts_after_going_out(fake_rt):
+    """Regression 2026-11-24: the gripper phases were missed, the stall detector restarted the
+    SAME target and the arm reached into the emptied hole. Now: came home = done, next pill."""
+    step2 = [(0, G_REST)] * 3 + [(a, G_REST) for a in range(0, 121, 20)] + [(120, 11.0)] * 15
+    step2 += [(a, 5.0) for a in range(120, -1, -20)] + [(0, G_REST)] * 60
+    arm = ScriptedArm(fake_rt, [trajectory(), step2, trajectory()])
+    arm.start()
+    res = fake_rt.run_steps([("top left", 1), ("top right", 2), ("bottom left", 1)])
+    arm.halt.set()
+    assert [r.outcome for r in res] == ["done", "done", "done"]
+    assert "no grasp was seen" in res[1].note
+    assert sum(r.restarts for r in res) == 0 and fake_rt.controller.starts == 3
+    assert fake_rt.robot.targets[-1] == ("bottom left", 1)
+    assert all(Path(r.trace).is_file() for r in res)         # 30 Hz traces written
+
+
+def test_runtime_stuck_out_goes_home_and_continues(fake_rt):
+    """Arm freezes out on the board (not released): smooth home, 'stuck', the next pill still runs."""
+    frozen = [(0, G_REST)] * 3 + [(a, G_REST) for a in range(0, 121, 20)] + [(120, 25.0)] * 100000
+    arm = ScriptedArm(fake_rt, [frozen, trajectory()])
+    arm.start()
+    res = fake_rt.run_steps([("top left", 1), ("top right", 2)])
+    arm.halt.set()
+    assert [r.outcome for r in res] == ["stuck", "done"]
+    assert res[0].restarts == 0 and "stuck" in fake_rt.events and "home" in fake_rt.events
+    assert fake_rt.controller.starts == 2 and not fake_rt.needs_home
+
+
+def test_runtime_move_limit(fake_rt):
+    """Keeps moving out there for too long (e.g. trying again and again): home, 'timeout'."""
+    busy = [(0, G_REST)] * 3 + [(a, G_REST) for a in range(0, 121, 20)]
+    busy += [(100 + (k % 2) * 20, 25.0) for k in range(100000)]
+    arm = ScriptedArm(fake_rt, [busy])
+    arm.start()
+    r = fake_rt.move("top right", 2)
+    arm.halt.set()
+    assert r.outcome == "timeout" and r.restarts == 0 and not fake_rt.needs_home
 
 
 def test_runtime_switch_at_release(fake_rt):

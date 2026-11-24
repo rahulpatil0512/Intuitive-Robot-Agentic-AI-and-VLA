@@ -101,6 +101,10 @@ vla:
     closed_below: 8.5  # gripper closed again
     pill_above: 3.0    # closed but still 3 above rest = a pill is in it (about 9 with pill, 3 without)
     release_rise: 3.0  # release = gripper opens 3 above its value while carrying
+    rest_gripper: 2.6  # ABSOLUTE gripper value at rest. Not the connect pose: with the torque
+                       # off the real gripper reads ~12 there (robot test 2026-11-24)
+    far: 50            # degrees: the arm really went out to the board (holes are 100+ away)
+    still_deg: 1.5     # every joint moved less than this = the arm stands still
 
 # ------------------------------------------- persistent runtime (env robot_v2) --
 # Used with LeRobot 0.7+ (env robot_v2). Env gpu (LeRobot 0.6.2) keeps the v1 way.
@@ -122,16 +126,28 @@ runtime:
   # (safe, like the training data). release = right after it let go of the pill over the
   # bin (faster, but the model never saw that in training: test it first, Phase 5).
   switch_point: rest
-  # Stall detector. The current model waits about 9 s at rest before it moves (it learned
-  # that from the recordings), so stall_leave_s must stay well above 9 until Phase 5.
-  stall_leave_s: 20       # not left the rest pose after this -> restart the policy (no reload)
-  stall_phase_s: 25       # no new phase for this long -> restart the policy
-  stall_retries: 2        # restarts per move, then stop and say so
+  # Stall detector (changed after the robot test 2026-11-24). The current model waits
+  # about 9 s at rest before it moves (it learned that from the recordings), so
+  # stall_leave_s must stay well above 9 until Phase 5.
+  # A restart is ONLY allowed while the arm never went out to the board ("far").
+  # Once it went out, the same target is never started again (that sent the arm back
+  # into an emptied hole); instead it goes home smoothly and the next pill follows.
+  stall_leave_s: 20       # still at rest after this -> restart the policy (no reload)
+  stall_retries: 2        # such restarts per move, then report "stalled"
+  stall_still_s: 15       # arm away from rest and not moving for this long -> home, "stuck"
+  return_limit_s: 25      # pill released but not back home after this -> smooth return home
+  move_limit_s: 90        # pick not finished this long after leaving rest -> home, "timeout"
+  continue_after_failed_step: true   # after stuck/timeout/stalled (arm safely home): next pill
   watchdog_s: 180         # SAFETY ONLY: hard stop if one move takes longer than this
+  trace: true             # 30 Hz record of each move -> logs/trace_*.csv (for tuning)
   estop_key: esc          # this key stops the arm at once (it holds its position)
   health_log_s: 5         # LeRobot health line (loop Hz, latency) into logs/runtime_*.log
   return_home_on_exit: true
-  policy_overrides: {}    # e.g. {num_steps: 5} (Phase 5 speed tests)
+  # 5 flow-matching steps instead of the trained 10: chunk in ~0.47 s instead of ~0.8 s.
+  # With 10 steps the next chunk arrived only ~70 ms before the arm ran out of actions,
+  # so it often waited ~0.7 s (stop-and-go). Robot test 2026-11-24: 5 felt smoother.
+  # Offline target accuracy: 10 steps 81 %, 5 steps 88 %. {} = as trained (10).
+  policy_overrides: {num_steps: 5}
   mock: false             # true = no arm, pretend motors (python main.py runtime-test --mock)
   mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
 

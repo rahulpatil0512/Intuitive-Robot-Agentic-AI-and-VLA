@@ -94,6 +94,7 @@ class SO101Target(SOFollower):
         self._listeners: List[Callable[[Dict[str, Any], float], None]] = []
         self._last_obs: Optional[Dict[str, Any]] = None
         self._last_obs_time = 0.0
+        self.last_action: Optional[Dict[str, Any]] = None   # last command sent to the motors (for traces)
         self.target_label = ""
 
     # ----------------------------------------------------------- features --
@@ -171,6 +172,7 @@ class SO101Target(SOFollower):
 
     def send_action(self, action: Dict[str, Any]) -> Dict[str, Any]:  # type: ignore[override]
         clean = {k: v for k, v in action.items() if not k.startswith(TARGET_PREFIX)}
+        self.last_action = clean
         return self._write_action(clean)
 
 

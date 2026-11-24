@@ -82,7 +82,8 @@ def make_runtime(cfg, mock=False, policy=None, quiet=False):
         elif kind == "move_done":
             print(f"   [arm] step {d['step']}: {d['outcome']} in {d['seconds']} s"
                   f"   pill in gripper: {d['pill_held']}   restarts: {d['restarts']}")
-        elif kind in ("restart", "stalled", "watchdog", "estop", "home", "finish_home", "recover"):
+        elif kind in ("restart", "stalled", "stuck", "timeout", "watchdog", "estop", "home", "finish_home",
+                      "recover"):
             print(f"   [arm] {kind.upper()}: { {k: v for k, v in d.items() if k != 'time'} }")
 
     dev = plan(cfg)["devices"]["vla"] if cfg.get("gpus") else "cuda"
@@ -511,7 +512,8 @@ def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen)
         cfg.setdefault("runtime", {})["mock_frozen"] = True
     ns = ((cfg.get("runtime") or {}).get("policy_overrides") or {}).get("num_steps")
     print(f"\nPlan: {len(steps)} pick-and-places, switch point '{switch}', "
-          f"flow steps: {ns or 'as trained (10)'}:")
+          f"flow steps: {ns or 'as trained (10)'}"
+          f"{' (config.yaml runtime.policy_overrides)' if ns else ''}:")
     for n, (h, b) in enumerate(steps, 1):
         print(f"  {n}. {h} hole -> bin {b}")
     if not mock and not ask_arm_moves("Put a pill in each of these holes. Bins empty."):
@@ -539,7 +541,12 @@ def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen)
         fm = "-" if r.first_motion_s is None else f"{r.first_motion_s:.1f} s"
         print(f"  {n:<5}{r.hole + ' -> bin ' + str(r.bin):<26}{r.outcome:<12}{r.seconds:>6.1f}s{fm:>12}"
               f"{r.restarts:>10}  {r.pill_held}")
+        if r.note:
+            print(f"       note: {r.note}")
+    traces = [r.trace for r in results if getattr(r, "trace", "")]
     print(f"\n  all steps: {total} s, model loaded once (no reload between pills)")
+    if traces:
+        print(f"  30 Hz traces of each move (please send them): logs\\trace_{rt.run_stamp}_*.csv")
     print(f"  control loop: {health['loop_hz']} Hz (30 = on time)   policy turnaround: "
           f"{health['turnaround_ms']} ms (worst {health['turnaround_worst_ms']})   starved ticks: "
           f"{health['starved_ticks']}")
