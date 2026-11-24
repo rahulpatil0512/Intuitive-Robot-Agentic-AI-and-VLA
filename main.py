@@ -5,6 +5,7 @@
     python main.py setup-voice        download the female voice (one time)
     python main.py setup-scene        mark holes and bins in the camera picture (one time)
     python main.py look               show what the robot sees right now
+    python main.py live               live camera window + detection + spoken scene changes (no arm)
 
   DATA AND TRAINING
     python main.py plan               create and show the recording plan
@@ -21,6 +22,7 @@
     python main.py move --color red --bin 2     one pick-and-place, no voice
     python main.py chat               type to the robot      (add --sim to test without robot)
     python main.py voice              speak to the robot     (add --sim to test without robot)
+                                      (v2 and --sim: with the live window; --no-live = without)
 
   V2 RUNTIME (conda env robot_v2, LeRobot 0.7: model loaded ONCE, no reload between pills)
     python main.py runtime-test --mock          whole runtime at the desk, no arm
@@ -66,8 +68,17 @@ def persistent(cfg) -> bool:
         raise
 
 
-def make_runtime(cfg, mock=False, policy=None, quiet=False):
-    """Load the v2 runtime once: policy + arm (or mock) + warm-up. Prints what takes how long."""
+def config_mock(cfg) -> bool:
+    return bool((cfg.get("runtime") or {}).get("mock", False))
+
+
+def make_runtime(cfg, mock=None, policy=None, quiet=False):
+    """Load the v2 runtime once: policy + arm (or mock) + warm-up. Prints what takes how long.
+
+    mock=None: as in config.yaml (runtime.mock). (Before Phase 3 the default was False, which
+    silently ignored runtime.mock: true and connected the REAL arm.)
+    """
+    mock = config_mock(cfg) if mock is None else bool(mock)
     from robot.gpu_plan import plan
     from robot.runtime import VLARuntime
 
@@ -178,6 +189,16 @@ def cmd_check(cfg) -> int:
         print(f"  [ OK ] OpenCV {cv2.__version__}")
     except Exception as exc:  # noqa: BLE001
         print(f"  [FAIL] OpenCV missing ({exc}). It comes with LeRobot - use the same conda env.")
+    try:
+        import cv2
+        gui = "OpenCV" if "GUI" in cv2.getBuildInformation() and "NONE" not in \
+            cv2.getBuildInformation().split("GUI:")[-1].split("\n")[0] else ""
+        if not gui:
+            import tkinter  # noqa: F401
+            gui = "Tk (this OpenCV has no windows)"
+        print(f"  [ OK ] Live window: {gui}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [WARN] Live window not possible ({exc}); detection and speech still work")
     from robot.perception import Eyes
     eyes = Eyes(cfg)
     print(f"  [{' OK ' if eyes.ready else 'TODO'}] Scene setup (holes and bins): "
@@ -358,9 +379,72 @@ def cmd_train(cfg, resume, dry) -> int:
 
 
 # -------------------------------------------------------------------- use ---
-def build_agent(cfg, voice, sim):
-    from robot.agent import Agent, SimArm, SimEyes
+def attach_live(cfg, agent, eyes, frames, busy, status, ears=None):
+    """Phase 3: continuous detection + spoken scene changes + live window. Returns closers."""
+    from robot.live import Announcer, LivePerception, LiveView, live_cfg
+    lc = live_cfg(cfg)
     closers = []
+    live = LivePerception(eyes, frames, cfg, busy=busy).start()
+    closers.append(live.stop)
+    eyes.live = live                       # the agent now always uses the live scene
+
+    def can_speak() -> bool:               # never while busy, moving or while you talk
+        return not agent.busy and not busy() and not (ears is not None and ears.active)
+
+    def said(text: str) -> None:
+        agent.last_said = text
+
+    ann = Announcer(cfg, live, agent.voice, can_speak=can_speak, on_said=said, log_event=agent.log_event)
+    closers.insert(0, ann.start().stop)
+    if lc["window"]:
+        view = LiveView(cfg, frames, eyes, live, status=status,
+                        chat=lambda: (agent.last_heard, agent.last_said)).start()
+        closers.insert(0, view.stop)
+    print(f"Live eyes: detection {lc['detect_hz']} Hz, a hole changes after {lc['stable_frames']} equal "
+          f"frames; window {'on (w = wrist camera, q = close window)' if lc['window'] else 'off'}; "
+          f"spoken scene changes {'on' if lc['announce'] else 'off'}.")
+    return closers
+
+
+def warm_models(llm, vlm) -> None:
+    """Load the LLM and the VLM into their GPUs in the background (first VLM answer: 36 s cold).
+    Phase 4 makes this permanent (keep_alive) and measures it."""
+    import threading
+
+    def run() -> None:
+        import cv2
+        import numpy as np
+        png = cv2.imencode(".png", np.full((64, 64, 3), 200, np.uint8))[1].tobytes()
+        for model, args in ((vlm, ("Reply {}", "Reply {}", [png])), (llm, ("Reply {}", "Reply {}"))):
+            if getattr(model, "enabled", False):
+                model.chat_json(*args)
+    threading.Thread(target=run, name="warm-models", daemon=True).start()
+
+
+def sim_command(table, text: str, holes) -> str:
+    """chat --sim only: change the pretend table, e.g. '!put red top left', '!take top left'."""
+    words = text[1:].strip().lower().split()
+    if not words:
+        return "Commands: !put <colour> <hole>   !take <hole>   !table"
+    hole = " ".join(words[2:] if words[0] == "put" else words[1:])
+    if words[0] == "put" and len(words) >= 3 and hole in holes:
+        table.put(words[1], hole)
+        return f"(pretend table: {words[1]} pill put into the {hole} hole)"
+    if words[0] == "take" and hole in holes:
+        table.take(hole)
+        return f"(pretend table: the {hole} hole is empty now)"
+    if words[0] == "table":
+        return f"(pretend table: {table.layout}, bins {table.bins})"
+    return "Commands: !put <colour> <hole>   !take <hole>   !table"
+
+
+def build_agent(cfg, voice, sim, ears=None, live_on=True):
+    from robot.agent import Agent, SimArm, SimEyes
+    from robot.live import live_cfg
+    closers = []
+    live_on = bool(live_on and live_cfg(cfg)["enabled"])
+    live_parts = None                      # (eyes, frames, busy, status) for attach_live
+    sim_table = None
     if sim is None and cfg.get("_v2"):
         from robot.gpu_plan import OllamaServers
         servers = OllamaServers(cfg)
@@ -378,22 +462,41 @@ def build_agent(cfg, voice, sim):
         holes = list(cfg["scene"]["holes"])
         layout = {h: (colors[i] if i < len(colors) and colors[i] not in ("empty", "-") else "")
                   for i, h in enumerate(holes)}
-        eyes = SimEyes(layout)
-        arm = SimArm(eyes)
-        print(f"SIMULATION - no camera, no arm. Pretend table: {layout}")
+        if live_on:
+            # the pretend table is DRAWN as a camera picture, so the real detection code runs
+            from robot.live import SimTable
+            from robot.perception import Eyes
+            table = sim_table = SimTable(holes, layout)
+            eyes = Eyes(cfg, vlm, frame_source=table.render, scene_map=table.scene_map(cfg),
+                        reference=table.reference())
+            arm = SimArm(table, move_s=float(live_cfg(cfg)["sim_move_s"]))
+            live_parts = (eyes, table, arm.busy, arm.status)
+            print(f"SIMULATION - no camera, no arm. Pretend table: {layout}\n"
+                  "  Change it while you chat:  !put red top left   !take top left   !table")
+        else:
+            eyes = SimEyes(layout)
+            arm = SimArm(eyes)
+            print(f"SIMULATION - no camera, no arm. Pretend table: {layout}")
     elif cfg.get("_v2") and persistent(cfg):
         # v2: load the VLA ONCE now (before the greeting); the robot owns the cameras.
         from robot.estop import KeyStop
         from robot.perception import Eyes
         from robot.runtime import PersistentArm
-        if not ask_arm_moves("The arm moves only when you ask the robot to move a pill."):
+        if config_mock(cfg):
+            print("MOCK ARM (config.yaml runtime.mock: true): no motors are used.")
+        elif not ask_arm_moves("The arm moves only when you ask the robot to move a pill."):
             raise RuntimeError("Not started: the arm needs your OK.")
+        warm_models(llm, vlm)                     # while the VLA loads
         rt = make_runtime(cfg)
         closers.insert(0, rt.close)
         eyes = Eyes(cfg, vlm, frame_source=overhead_frame(cfg, rt))
         if not eyes.ready:
             raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
         arm = PersistentArm(cfg, rt)
+        if live_on:
+            from robot.live import RobotFrames
+            live_parts = (eyes, RobotFrames(cfg, rt),
+                          lambda: rt.state.get("state") in ("moving", "estop", "needs_home"), rt.status)
         key = str((cfg.get("runtime") or {}).get("estop_key", "esc"))
         ks = KeyStop(key, rt.estop)
         why = ks.start()
@@ -411,24 +514,31 @@ def build_agent(cfg, voice, sim):
                 llm.unload()
                 vlm.unload()
         arm = Arm(cfg, before_move=free_gpu)
+        if live_on:
+            print("NOTE: the live window needs the v2 runtime (env robot_v2): here every pick is its own "
+                  "LeRobot program that must open the cameras itself.")
     agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"))
+    if live_parts is not None:
+        closers[:0] = attach_live(cfg, agent, *live_parts, ears=ears)
+    agent.sim_table = sim_table
     agent.closers = closers
     print(f"Agent engine: {agent.engine}")
     return agent
 
 
-def cmd_dialog(cfg, voice_mode, sim) -> int:
+def cmd_dialog(cfg, voice_mode, sim, live_on=True) -> int:
     from robot.speech import Ears, Silent, Voice
     if voice_mode:
         voice = Voice(cfg)
         print(f"Voice engine: {voice.load()}")
         ears = Ears(cfg, hint="Pick the red pill and put it in bin 2. Blue pill, green pill, "
-                              "black pill, white pill, yellow pill. Bin 1, bin 2.")
+                              "black pill, white pill, yellow pill. Bin 1, bin 2.",
+                    mute=voice.is_talking)           # do not take the robot's own voice as a sentence
         print("Loading Whisper...")
         ears.load()
     else:
         voice, ears = Silent(), None
-    agent = build_agent(cfg, voice, sim)
+    agent = build_agent(cfg, voice, sim, ears=ears, live_on=live_on)
     try:
         print(SAFETY)
         agent.greet()
@@ -446,6 +556,9 @@ def cmd_dialog(cfg, voice_mode, sim) -> int:
                 print()
                 voice.say("Goodbye.")
                 return 0
+            if text.startswith("!") and getattr(agent, "sim_table", None) is not None:
+                print(sim_command(agent.sim_table, text, list(cfg["scene"]["holes"])))
+                continue
             if not agent.handle(text):
                 return 0
     finally:
@@ -454,6 +567,79 @@ def cmd_dialog(cfg, voice_mode, sim) -> int:
                 close()
             except Exception as exc:  # noqa: BLE001
                 print(f"[WARN] while closing: {exc}")
+
+
+def cmd_live(cfg, sim, quiet, window, wrist) -> int:
+    """Live window + continuous detection + spoken scene changes. No arm, no LLM.
+
+    The cameras are opened ONCE here (one reader thread per camera). Do not run it at the
+    same time as chat/voice/runtime-test: those own the cameras through the robot.
+    """
+    import time
+
+    from robot.live import Announcer, CameraFrames, LivePerception, LiveView, SimTable, live_cfg
+    from robot.perception import Eyes
+    from robot.speech import Silent, Voice
+    holes = list(cfg["scene"]["holes"])
+    cfg.setdefault("live", {})
+    cfg["live"] = {**(cfg.get("live") or {}), "wrist": bool(wrist or live_cfg(cfg)["wrist"])}
+    table = None
+    if sim is not None:
+        colors = [c.strip() for c in sim.split(",")]
+        table = SimTable(holes, {h: (colors[i] if i < len(colors) and colors[i] not in ("empty", "-") else "")
+                                 for i, h in enumerate(holes)})
+        frames = table
+        eyes = Eyes(cfg, scene_map=table.scene_map(cfg), reference=table.reference())
+    else:
+        eyes = Eyes(cfg)
+        if not eyes.ready:
+            raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
+        cam = cfg["cameras"]
+        idx = {"overhead": int(cam.get("overhead_index", 0))}
+        if cfg["live"]["wrist"]:
+            idx["wrist"] = int(cam.get("wrist_index", 1))
+        frames = CameraFrames(idx, int(cam.get("width", 640)), int(cam.get("height", 480))).start()
+    voice = Silent() if quiet else Voice(cfg)
+    print(f"Voice engine: {voice.load()}")
+    live = LivePerception(eyes, frames, cfg).start()
+    eyes.live = live
+    live.add_listener(lambda ev: print(f"   [eyes] {ev.text()}"))
+    last = {"said": ""}
+    ann = Announcer(cfg, live, voice, on_said=lambda s: last.update(said=s)).start()
+    view = None
+    if window:
+        view = LiveView(cfg, frames, eyes, live, chat=lambda: ("", last["said"])).start()
+    try:
+        time.sleep(1.5)
+        for kind, err in getattr(frames, "errors", {}).items():
+            print(f"[ERROR] {kind} camera: {err}")
+        print("\n" + live.scene(timeout=5.0).describe())
+        if table is not None:
+            print("Change the pretend table:  !put red top left   !take top left   (ENTER alone = quit)")
+            while True:
+                text = input("table> ").strip()
+                if not text:
+                    break
+                print(sim_command(table, text if text.startswith("!") else "!" + text, holes))
+        else:
+            print("Put pills in or take them out: the robot tells you what changed.\n"
+                  "Close: q in the window, or Ctrl+C here.")
+            while view is None or not view.closed.is_set():
+                time.sleep(0.2)
+    except (KeyboardInterrupt, EOFError):
+        print()
+    finally:
+        if view is not None:
+            view.stop()
+        ann.stop()
+        live.stop()
+        if hasattr(frames, "stop"):
+            frames.stop()
+    st = live.status()
+    print(f"Detection ran at {st['fps']} Hz. Scene events: {len(live.events)}. Spoken: {len(ann.said)}."
+          + (f" Window pictures shown: {view.shown}." if view is not None else "")
+          + (f" Window error: {view.error}" if view is not None and view.error else ""))
+    return 0
 
 
 def cmd_move(cfg, color, bin_, hole, dry) -> int:
@@ -517,6 +703,7 @@ def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen)
           f"{((cfg.get('runtime') or {}).get('rtc') or {}).get('execution_horizon', 30)}:")
     for n, (h, b) in enumerate(steps, 1):
         print(f"  {n}. {h} hole -> bin {b}")
+    mock = bool(mock or config_mock(cfg))
     if not mock and not ask_arm_moves("Put a pill in each of these holes. Bins empty."):
         print("Stopped. The arm did not move.")
         return 0
@@ -695,6 +882,13 @@ def main() -> int:
         sp = sub.add_parser(name)
         sp.add_argument("--sim", nargs="?", const="red,blue,green,black", default=None,
                         help="test without robot. Optional colours per hole, e.g. red,blue,empty,black")
+        sp.add_argument("--no-live", action="store_true", help="no live window / live detection")
+    sp = sub.add_parser("live", help="live camera window + detection + spoken scene changes (no arm)")
+    sp.add_argument("--sim", nargs="?", const="red,,,blue", default=None,
+                    help="pretend table instead of the camera, e.g. red,,,blue")
+    sp.add_argument("--quiet", action="store_true", help="print the scene changes instead of speaking")
+    sp.add_argument("--no-window", action="store_true", help="no window (detection + speech only)")
+    sp.add_argument("--wrist", action="store_true", help="also show the wrist camera")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
@@ -761,9 +955,11 @@ def main() -> int:
         if args.cmd == "test-vla":
             return cmd_test_vla(cfg, args.policy, args.hole)
         if args.cmd == "chat":
-            return cmd_dialog(cfg, False, args.sim)
+            return cmd_dialog(cfg, False, args.sim, not args.no_live)
         if args.cmd == "voice":
-            return cmd_dialog(cfg, True, args.sim)
+            return cmd_dialog(cfg, True, args.sim, not args.no_live)
+        if args.cmd == "live":
+            return cmd_live(cfg, args.sim, args.quiet, not args.no_window, args.wrist)
         ap.print_help()
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
         print(f"[ERROR] {exc}")

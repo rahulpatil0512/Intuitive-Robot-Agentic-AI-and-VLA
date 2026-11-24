@@ -1,12 +1,13 @@
 """The robot's eyes: overhead camera -> which pill is in which hole.
 
-Two independent "viewers" check every hole:
-  1. OpenCV: compares the hole with a stored picture of the EMPTY holder and
-     measures the colour. Fast and always the same.
-  2. The VLM (vision-language model in Ollama): looks at a close-up of the hole
-     and names what it sees. Knows colours OpenCV has no rule for.
-If they disagree, the hole is marked "uncertain" and the agent asks the user
-before the arm moves.
+Two "viewers", each with its own job (measured in Phase 3, PHASE3_REPORT.md):
+  1. OpenCV decides EMPTY or PILL: it compares the hole with a stored picture of
+     the empty holder (a pill: difference ~90, empty: ~0 to 2) and measures the
+     colour. Fast (a few ms) and always the same. Runs on every live frame.
+  2. The VLM (vision-language model in Ollama) only NAMES THE COLOUR of a pill
+     that OpenCV found, when OpenCV is unsure (white or grey pill on the white
+     holder) or when the user asks "what do you see?". It never decides whether
+     a hole is empty: on our tiny hole crops it reported pills in an EMPTY holder.
 """
 from __future__ import annotations
 
@@ -22,11 +23,15 @@ from robot.language import canon_color
 
 log = logging.getLogger(__name__)
 
-VLM_SYSTEM = ("You look at a close-up photo taken from above. It shows ONE round hole of a white "
-              "plastic pill holder. A pill is a coloured cylinder standing in the hole. "
-              "Reply with ONE JSON object and nothing else: "
-              '{"pill": true or false, "color": "<one simple colour word, or none>"}')
-VLM_USER = "Is there a pill in the hole? If yes, what colour is the pill?"
+# The VLM gets ONE picture: left half = the hole when it was empty (reference),
+# right half = the same hole now. It is told that a pill IS there (OpenCV found it)
+# and only names its colour. (Phase 3 test: colours 4 of 4 right with this picture.)
+VLM_SYSTEM = ("You look at one picture made of two close-up photos taken from above of the SAME round "
+              "hole in a white plastic pill holder. LEFT half: the hole when it was empty. RIGHT half: "
+              "the same hole now, with a pill standing in it (a small cylinder, it may lean to one side). "
+              "Name the colour of the pill in the RIGHT half. Reply with ONE JSON object and nothing else: "
+              '{"color": "<one simple colour word>"}')
+VLM_USER = "What colour is the pill in the right half?"
 
 
 # ------------------------------------------------------------------ data ---
@@ -122,6 +127,20 @@ class SceneMap:
         self.empty: Dict[str, List[float]] = {}     # name -> mean BGR of the empty hole
         self.empty_image = self.path.with_name("scene_empty.png")
 
+    @classmethod
+    def from_points(cls, cfg: Dict[str, Any], holes: Dict[str, List[int]],
+                    bins: Dict[int, List[int]]) -> "SceneMap":
+        """A map that lives only in memory (the simulated table)."""
+        m = cls(cfg)
+        m.holes = {k: [int(v[0]), int(v[1])] for k, v in holes.items()}
+        m.bins = {int(k): [int(c) for c in v] for k, v in bins.items()}
+        return m
+
+    def centre(self) -> Tuple[int, int]:
+        """Middle of the holder (between the holes): used to notice a hand or the arm over it."""
+        pts = list(self.holes.values())
+        return (int(sum(p[0] for p in pts) / len(pts)), int(sum(p[1] for p in pts) / len(pts)))
+
     def load(self) -> bool:
         if not self.path.exists():
             return False
@@ -137,12 +156,15 @@ class SceneMap:
             {"holes": self.holes, "bins": {str(k): v for k, v in self.bins.items()},
              "empty": self.empty}, indent=2), encoding="utf-8")
 
-    def radius(self) -> int:
+    def spacing(self) -> float:
+        """Distance between the two closest holes, in pixels."""
         pts = list(self.holes.values())
         dists = [((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
                  for i, a in enumerate(pts) for b in pts[i + 1:]]
-        spacing = min(dists) if dists else 80.0
-        return max(4, int(spacing * float(self.cfg["perception"].get("hole_radius_factor", 0.16))))
+        return min(dists) if dists else 80.0
+
+    def radius(self) -> int:
+        return max(4, int(self.spacing() * float(self.cfg["perception"].get("hole_radius_factor", 0.16))))
 
 
 # ---------------------------------------------------------------- camera ---
@@ -178,37 +200,84 @@ def grab_frame(cfg: Dict[str, Any], source: Any = None):
 
 
 # ------------------------------------------------------------------ eyes ---
+PALE = ("white", "grey")
+
+
 class Eyes:
-    def __init__(self, cfg: Dict[str, Any], vlm: Any = None, frame_source: Any = None) -> None:
+    def __init__(self, cfg: Dict[str, Any], vlm: Any = None, frame_source: Any = None,
+                 scene_map: Optional[SceneMap] = None, reference: Any = None) -> None:
         """frame_source: optional function returning the newest BGR overhead picture.
 
         Used by the v2 runtime: the robot owns the cameras (only one program may
         open a camera on Windows), so the eyes take its pictures instead of
         opening camera 0 themselves.
+        scene_map / reference: an in-memory map and empty-holder picture (simulated table).
         """
         self.cfg, self.vlm = cfg, vlm
         self.frame_source = frame_source
-        self.map = SceneMap(cfg)
-        self.ready = self.map.load()
+        if scene_map is None:
+            self.map = SceneMap(cfg)
+            self.ready = self.map.load()
+        else:
+            self.map, self.ready = scene_map, bool(scene_map.holes)
         self.out_dir = self.map.path.parent
+        self._ref = reference
+        self._ref_loaded = reference is not None
+        self._masks: Dict[Tuple[str, Tuple[int, int]], Any] = {}
+        self.live = None            # robot.live.LivePerception, when the live view runs
 
     # -- helpers --
-    def _disc(self, img, name: str):
+    def _mask(self, shape, key: str, x: int, y: int, r: int):
+        """Pixel indices of a disc (cached per picture size: the live loop measures 10x per second)."""
         import numpy as np
-        x, y = self.map.holes[name]
-        r = self.map.radius()
-        h, w = img.shape[:2]
-        yy, xx = np.ogrid[:h, :w]
-        return img[(xx - x) ** 2 + (yy - y) ** 2 <= r * r]
+        k = (key, (int(shape[0]), int(shape[1])))
+        if k not in self._masks:
+            h, w = shape[:2]
+            yy, xx = np.ogrid[:h, :w]
+            self._masks[k] = np.nonzero((xx - x) ** 2 + (yy - y) ** 2 <= r * r)
+        return self._masks[k]
 
-    def _crop_png(self, img, name: str) -> bytes:
+    def _disc(self, img, name: str):
+        x, y = self.map.holes[name]
+        return img[self._mask(img.shape, name, x, y, self.map.radius())]
+
+    def reference(self):
+        """The picture of the EMPTY holder (loaded once)."""
+        if not self._ref_loaded:
+            import cv2
+            self._ref = cv2.imread(str(self.map.empty_image)) if self.map.empty_image.exists() else None
+            self._ref_loaded = True
+        return self._ref
+
+    def _crop(self, img, name: str, size: int = 224):
         import cv2
         x, y = self.map.holes[name]
-        half = int(self.map.radius() * 2.4)
+        half = max(8, int(self.map.spacing() * 0.8))   # the hole + some holder around it
         h, w = img.shape[:2]
         crop = img[max(0, y - half):min(h, y + half), max(0, x - half):min(w, x + half)]
-        crop = cv2.resize(crop, (336, 336), interpolation=cv2.INTER_CUBIC)
-        return cv2.imencode(".png", crop)[1].tobytes()
+        return cv2.resize(crop, (size, size), interpolation=cv2.INTER_CUBIC)
+
+    def _vlm_png(self, img, name: str) -> bytes:
+        """Left: the empty hole (reference). Right: the hole now."""
+        import cv2
+        import numpy as np
+        now = self._crop(img, name)
+        ref = self.reference()
+        left = self._crop(ref, name) if ref is not None and ref.shape == img.shape else np.full_like(now, 255)
+        both = np.hstack([left, np.zeros((now.shape[0], 8, 3), np.uint8), now])
+        return cv2.imencode(".png", both)[1].tobytes()
+
+    def vlm_ok(self) -> bool:
+        return bool(self.vlm is not None and getattr(self.vlm, "enabled", False))
+
+    def vlm_color(self, img, name: str) -> Optional[str]:
+        """Ask the VLM for the colour of the pill in this hole (None = no usable answer)."""
+        if not self.vlm_ok():
+            return None
+        answer = self.vlm.chat_json(VLM_SYSTEM, VLM_USER, [self._vlm_png(img, name)])
+        if not isinstance(answer, dict):
+            return None
+        return canon_color(answer.get("color"))
 
     def learn_empty(self, img) -> None:
         """Remember how every hole looks when it is empty."""
@@ -218,69 +287,82 @@ class Eyes:
             self.map.empty[name] = [float(c) for c in px.mean(axis=0)]
         cv2.imwrite(str(self.map.empty_image), img)
         self.map.save()
+        self._ref, self._ref_loaded = img.copy(), True
         self.ready = True
 
-    # -- main --
-    def look(self, use_vlm: bool = True, source: Any = None, save_as: str = "last_look.png") -> Scene:
-        if not self.ready:
-            raise RuntimeError("The scene is not set up yet. Run:  python main.py setup-scene")
-        import cv2
+    # -- measuring (OpenCV only, fast) --
+    def measure(self, img) -> Tuple[List[Hole], Dict[int, Dict[str, int]], float]:
+        """OpenCV on one picture: holes (empty / colour), coloured pixels per bin, and how
+        different the MIDDLE of the holder is from the empty picture (large = something covers it)."""
         import numpy as np
-        if source is None and self.frame_source is not None:
-            img = self.frame_source()
-        else:
-            img = grab_frame(self.cfg, source)
         thr = float(self.cfg["perception"].get("occupied_diff", 22))
-        ref = cv2.imread(str(self.map.empty_image)) if self.map.empty_image.exists() else None
+        ref = self.reference()
         if ref is not None and ref.shape != img.shape:
             ref = None
-        scene = Scene()
-        vlm_ok = bool(use_vlm and self.vlm is not None and getattr(self.vlm, "enabled", False))
+        holes: List[Hole] = []
         for name in self.map.holes:
             px = self._disc(img, name)
             if ref is not None:
-                diff = float(np.abs(px.astype(int) - self._disc(ref, name).astype(int)).mean())
+                diff = float(np.abs(px.astype(np.int16) - self._disc(ref, name).astype(np.int16)).mean())
             elif name in self.map.empty:
                 diff = float(np.abs(px.mean(axis=0) - np.array(self.map.empty[name])).mean())
             else:
                 diff = -1.0
             cv_color, share = dominant(classify_pixels(px))
             if diff >= 0:
-                cv_occ = diff > thr
+                occ = diff > thr
             else:                               # no reference: coloured or black = pill
-                cv_occ = cv_color not in ("white", "grey") and share > 0.35
-            hole = Hole(name=name, occupied=cv_occ, cv_color=cv_color if cv_occ else None, diff=diff)
+                occ = cv_color not in PALE and share > 0.35
+            hole = Hole(name=name, occupied=occ, cv_color=cv_color if occ else None, diff=diff)
             hole.color = hole.cv_color
-            if cv_occ and cv_color in ("white", "grey"):
-                hole.uncertain = True           # pale pill on a white holder: not reliable
-
-            answer = self.vlm.chat_json(VLM_SYSTEM, VLM_USER, [self._crop_png(img, name)]) if vlm_ok else None
-            if isinstance(answer, dict):
-                scene.used_vlm = True
-                v_occ = bool(answer.get("pill"))
-                v_color = canon_color(answer.get("color")) if v_occ else None
-                hole.vlm_color = v_color
-                if v_occ != cv_occ:
-                    # Occupied or not: trust the measurement when it is clear, else flag it.
-                    clear = diff >= 0 and (diff > 1.6 * thr or diff < 0.5 * thr)
-                    hole.occupied = cv_occ if clear else (cv_occ or v_occ)
-                    hole.uncertain = not clear
-                    if hole.occupied and not hole.color:
-                        hole.color = v_color
-                elif v_occ:
-                    if v_color and v_color != cv_color:
-                        strong = cv_color not in ("white", "grey", "black") and share > 0.5
-                        hole.color = cv_color if strong else v_color
-                        hole.uncertain = True
-                    else:
-                        hole.uncertain = False
-            scene.holes.append(hole)
-
+            hole.uncertain = bool(occ and cv_color in PALE)   # pale pill on a white holder
+            holes.append(hole)
+        bins: Dict[int, Dict[str, int]] = {}
         for number, (x1, y1, x2, y2) in self.map.bins.items():
             box = img[min(y1, y2):max(y1, y2), min(x1, x2):max(x1, x2)].reshape(-1, 3)
-            scene.bins[number] = {k: v for k, v in classify_pixels(box).items()
-                                  if k not in ("black", "white", "grey")}
-        if save_as:
+            bins[number] = {k: v for k, v in classify_pixels(box).items() if k not in ("black", "white", "grey")}
+        cover = 0.0
+        if ref is not None and self.map.holes:
+            cx, cy = self.map.centre()
+            idx = self._mask(img.shape, "_centre", cx, cy, self.map.radius())
+            cover = float(np.abs(img[idx].astype(np.int16) - ref[idx].astype(np.int16)).mean())
+        return holes, bins, cover
+
+    # -- main --
+    def look(self, use_vlm: bool = True, source: Any = None, save_as: str = "last_look.png",
+             fresh_after: Optional[float] = None, vlm_all: bool = False) -> Scene:
+        """The scene now. With the live view running: the live (smoothed) scene, no new photo.
+
+        use_vlm : the VLM names the colour of pills OpenCV is unsure about.
+        vlm_all : the VLM names the colour of EVERY pill ("what do you see?").
+        fresh_after : (live only) wait for a scene made of pictures newer than this
+                      time.monotonic() value, e.g. right after a move.
+        """
+        if not self.ready:
+            raise RuntimeError("The scene is not set up yet. Run:  python main.py setup-scene")
+        import cv2
+        live = self.live if source is None else None
+        if live is not None:
+            scene = live.scene(fresh_after=fresh_after)
+            img = live.last_frame()
+            save_as = ""
+        else:
+            if source is None and self.frame_source is not None:
+                img = self.frame_source()
+            else:
+                img = grab_frame(self.cfg, source)
+            holes, bins, _ = self.measure(img)
+            scene = Scene(holes=holes, bins=bins)
+        if use_vlm and img is not None and self.vlm_ok():
+            for hole in scene.occupied():
+                if not (vlm_all or hole.uncertain or not hole.color):
+                    continue
+                color = self.vlm_color(img, hole.name)
+                scene.used_vlm = True
+                hole.vlm_color = color
+                if color and (hole.uncertain or not hole.color):
+                    hole.color, hole.uncertain = color, False
+        if save_as and img is not None:
             try:
                 cv2.imwrite(str(self.out_dir / save_as), self.annotate(img, scene))
             except Exception as exc:  # noqa: BLE001

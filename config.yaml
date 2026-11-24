@@ -32,6 +32,7 @@ cameras:
   lerobot: "{ camera1: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, camera2: {type: opencv, index_or_path: 1, width: 640, height: 480, fps: 30}}"
   # The overhead camera number for the robot's own "eyes" (VLM + OpenCV).
   overhead_index: 0
+  wrist_index: 1          # only for "python main.py live --wrist" (no robot running)
   width: 640
   height: 480
 
@@ -192,6 +193,26 @@ perception:
   occupied_diff: 22           # how different a hole must look from "empty"
   hole_radius_factor: 0.16    # size of the checked circle (x hole distance)
   bin_min_pixels: 60
+
+# ------------------------------------------------- live eyes (Phase 3) --
+# Live window + OpenCV on every camera picture + spoken scene changes.
+# Runs with the v2 runtime (chat/voice in env robot_v2), with chat --sim, and alone:
+# python main.py live. The pictures come from ONE camera owner (the robot), never a 2nd opening.
+live:
+  enabled: true
+  window: true            # false = detection and announcements only, no window
+  window_backend: auto    # auto = OpenCV window if possible, else Tk (env robot_v2 has a window-less OpenCV)
+  view_fps: 15            # window refresh
+  detect_hz: 10           # OpenCV checks per second (about 1 ms each)
+  stable_frames: 8        # a hole changes only after 8 equal checks in a row (0.8 s): no flicker
+  color_share: 0.7        # a colour change needs 70 % of those checks
+  cover_diff: 30          # middle of the holder this different from "empty" = hand or arm over it: pause
+  after_move_quiet_s: 3   # changes this soon after the arm moved were made by the robot: not announced
+  announce: true          # say scene changes ("I can see a red pill in the top left hole now")
+  announce_delay_s: 1.5   # wait until the table is calm this long, then one sentence for everything
+  wrist: false            # also show the wrist camera (key w in the window toggles it)
+  zoom: 3                 # holder close-up in the window (0 = off)
+  sim_move_s: 3           # chat --sim: how long a pretend move takes
 
 # ------------------------------------------------------------------ speech --
 stt:

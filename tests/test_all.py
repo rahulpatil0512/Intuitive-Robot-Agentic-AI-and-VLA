@@ -395,7 +395,7 @@ def draw_table(pills):
     cv2.rectangle(img, (80, 150), (240, 310), (240, 240, 235), -1)
     centres = [(110, 180), (210, 180), (110, 280), (210, 280)]
     bgr = {"red": (40, 40, 220), "blue": (200, 90, 30), "green": (60, 170, 50),
-           "black": (25, 25, 25), "yellow": (40, 210, 230)}
+           "black": (25, 25, 25), "yellow": (40, 210, 230), "white": (250, 250, 250)}
     for (x, y), pill in zip(centres, pills):
         cv2.circle(img, (x, y), 16, (205, 208, 200), -1)          # empty hole shadow
         if pill:
@@ -429,18 +429,27 @@ def test_perception_opencv_only(eyes_setup):
     assert "red pill in the top left hole" in scene.describe()
 
 
-def test_perception_vlm_agrees_disagrees_and_bin_check(eyes_setup):
+def test_perception_vlm_only_names_colours_and_bin_check(eyes_setup):
+    """Phase 3 rule: OpenCV decides empty/pill; the VLM only names the colour of a pill
+    OpenCV is unsure about (pale pill on the white holder), or of every pill on request."""
     from robot.perception import Eyes
     cfg, tmp = eyes_setup
-    img, _ = draw_table(["red", None, "yellow", "green"])
+    img, _ = draw_table(["red", None, "white", "green"])
     cv2.imwrite(str(tmp / "now.png"), img)
-    vlm = FakeLLM([{"pill": True, "color": "red"}, {"pill": False, "color": "none"},
-                   {"pill": True, "color": "yellow"}, {"pill": True, "color": "blue"}])
+    vlm = FakeLLM([{"color": "yellow"}])                 # asked ONCE: only the pale pill
     eyes = Eyes(cfg, vlm)
     before = eyes.look(source=str(tmp / "now.png"))
-    assert before.used_vlm
+    assert before.used_vlm and not vlm.answers
     assert before.summary() == {"top left": "red", "top right": "empty",
-                                "bottom left": "yellow", "bottom right": "green?"}
+                                "bottom left": "yellow", "bottom right": "green"}
+    # "what do you see?": every pill is named, but the VLM can neither add a pill to an
+    # empty hole nor overrule a clear OpenCV colour (it once saw pills in an EMPTY holder)
+    vlm.answers = [{"color": "blue"}, {"color": "pink"}, {"color": "blue"}]
+    allv = eyes.look(source=str(tmp / "now.png"), vlm_all=True)
+    assert not vlm.answers
+    assert allv.summary() == {"top left": "red", "top right": "empty",
+                              "bottom left": "pink", "bottom right": "green"}
+    assert allv.hole("top left").vlm_color == "blue"
     after_img, _ = draw_table([None, None, "yellow", "green"])
     cv2.circle(after_img, (480, 210), 14, (40, 40, 220), -1)      # red pill now lies in bin 1
     cv2.imwrite(str(tmp / "after.png"), after_img)

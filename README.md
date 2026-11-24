@@ -11,7 +11,7 @@ You speak
 AGENT (LangGraph + Ollama LLM)      "what does the user want?"
    |
    v
-EYES (camera + OpenCV + Ollama VLM) "which pill is in which hole?"
+EYES (live camera + OpenCV, 10x/s)  "which pill is in which hole?"  (VLM names unclear colours)
    |
    v
 AGENT decides                        unclear? -> asks you.  clear? -> goes on
@@ -20,7 +20,7 @@ AGENT decides                        unclear? -> asks you.  clear? -> goes on
 VLA (smolVLA, trained on your 40 episodes) moves the arm
    |
    v
-EYES (VLM) look again -> AGENT checks the result -> robot tells you what happened
+EYES look again -> AGENT checks the result -> robot tells you what happened
 ```
 
 Everything runs on your own PC. No API key, no cloud, no cost.
@@ -29,12 +29,13 @@ Everything runs on your own PC. No API key, no cloud, no cost.
 
 ## Two versions on this PC
 
-| | v1 (tag `v1-working`) | v2 (in progress, Phase 2 of 6 done) |
+| | v1 (tag `v1-working`) | v2 (in progress, Phase 3 of 6 built) |
 |---|---|---|
 | conda env | `gpu` | `robot_v2` |
 | LeRobot | 0.6.2 in `lerobot\` | 0.7.0 in `lerobot_latest\` |
 | VLA per pick | new process, model loaded again (20-40 s) | loaded **once** at start, no reload between pills |
 | target numbers | patched into LeRobot | robot plugin `so101_target` (`plugins\so101_target`) |
+| eyes | one photo per question ("Let me take a look") | **live**: camera window, detection on every frame, tells you when pills change |
 
 The same `python main.py ...` commands work in both envs. The env decides the version.
 
@@ -72,7 +73,31 @@ python main.py runtime-test --mock           # whole runtime at the desk, NO arm
 python main.py runtime-test --steps "top left:1, top right:2, bottom left:1"   # on the arm
 python main.py phase-check                   # phase detection on the 48 recordings
 python main.py gpu-report                    # memory and speed of every model
+python main.py live                          # live window + detection + spoken changes, NO arm
+python main.py chat --sim                    # agent + live window on a pretend table, NO arm
 ```
+
+### v2 live eyes (Phase 3)
+
+When `chat` or `voice` runs in env `robot_v2` (and with `chat --sim`), a window opens:
+
+- **left:** the overhead camera, hole circles (green = empty, pill colour = pill), bin boxes;
+- **right:** a close-up of the holder (the holes are small in the full picture); key **w** adds the wrist camera;
+- **top:** what the arm does (state, step, phase, target) and whether the eyes watch or pause;
+- **bottom:** the last sentence it heard and the last one it said. Key **q** closes only the window.
+
+How it decides (all settings in `config.yaml`, section `live`):
+
+| What | How |
+|---|---|
+| Empty or pill? | OpenCV compares each hole with the picture of the EMPTY holder (`setup-scene`), 10 times per second (about 1 ms each). |
+| No flicker | A hole changes only after 8 equal checks in a row (`stable_frames`, 0.8 s). |
+| Arm or hand over the holder | Detection pauses while the arm moves, and while the middle of the holder looks different from "empty" (`cover_diff`). |
+| Telling you | "I can see a red pill in the top left hole now." It waits until the table is calm (`announce_delay_s`), says everything in one sentence, never while it is busy, moving or hearing you. What the robot did itself (right after a move) is not announced. |
+| The VLM | Only names the colour of a pill OpenCV found but is unsure about (white or grey pill on the white holder), and every colour when you ask "what do you see?". It **never** decides whether a hole is empty: in the Phase 3 test it reported four pills in an empty holder. |
+| Camera owner | The robot opens the cameras once; everything else reads its pictures (Windows allows only one opener). `python main.py live` is the one owner when no robot runs, so do not run it together with `chat`/`voice`. |
+
+In `chat --sim` you can change the pretend table while chatting: `!put red top left`, `!take top left`, `!table`.
 
 ---
 
@@ -107,7 +132,7 @@ So the recordings teach **only the hand**. Colour is never taught.
 Pick the pill from the top left hole and place it in bin 2.
 ```
 
-- **No colour in it.** You say "pick all the blue pills". The VLM finds them,
+- **No colour in it.** You say "pick all the blue pills". The eyes find them,
   for example in the top right and bottom left holes. The agent then gives the
   VLA one sentence per pill, with the hole.
 - **The hole must be in it.** With several pills in the holder, "pick the pill"
@@ -334,7 +359,8 @@ top right     empty       -         -         3.1
 - Empty holes should show a small number (under 10). Pills a big one (over 40).
 - If an empty hole is seen as a pill: raise `perception.occupied_diff`.
 - If a pill is seen as empty: lower it.
-- "(unsure)" means OpenCV and the VLM disagree. The robot will ask you first.
+- "(unsure)" means OpenCV found a pill but is not sure about its colour (white or grey on the
+  white holder). The VLM then names the colour; without an answer the robot asks you first.
 
 Try every colour in every hole once. **Fix the eyes before recording.**
 
@@ -512,7 +538,7 @@ Wait for `[listening - speak now]`, then speak.
 |---|---|
 | "Pick the red pill and put it in bin 2" | looks, says what it sees, moves, checks, reports |
 | "Pick all the blue pills and put them in bin 2" | finds every blue pill, moves them one by one, checks each |
-| "Put the yellow pill in bin 1" (a colour never recorded) | the VLM finds it, the hand picks it from its hole |
+| "Put the yellow pill in bin 1" (a colour never recorded) | OpenCV finds it, the VLM names unclear colours, the hand picks it from its hole |
 | "Put the red and the blue pill in bin 1" | moves both, one after the other |
 | "Red in bin 1 and black in bin 2" | two moves, two bins |
 | "Put everything in bin 1" | moves every pill |
@@ -529,8 +555,9 @@ Wait for `[listening - speak now]`, then speak.
 ### How it stays safe
 
 - Two readers check your sentence (fixed rules + LLM). They disagree -> no move.
-- Two viewers check each hole (OpenCV + VLM). They disagree -> the robot asks you.
-- After every move it looks again (OpenCV + VLM). Pill still there -> it tries
+- OpenCV checks each hole 10 times per second; a pill with an unclear colour is named by the VLM.
+  Still unsure -> the robot asks you.
+- After every move it looks again (fresh live pictures). Pill still there -> it tries
   once more, then stops and tells you. It never says "done" without looking.
   Faster but less smart: `agent.verify_with_vlm: false`.
 - Want a question before every move? Set `agent.confirm_before_moving: true`.
@@ -572,6 +599,7 @@ Work through this in order. Change one thing at a time.
 | `python main.py setup-voice` | downloads the female voice |
 | `python main.py setup-scene` | mark holes and bins (holder empty!) |
 | `python main.py look` | what the robot sees now (`--no-vlm` = OpenCV only) |
+| `python main.py live` | live window + detection + spoken scene changes, no arm (`--sim`, `--quiet`, `--wrist`, `--no-window`) |
 | `python main.py plan` | create / show the recording plan |
 | `python main.py record` | record the next episodes (`--count 10`) |
 | `python main.py status` | progress |
@@ -616,7 +644,8 @@ Intuitive_Robot/
     agent.py            the brain: understand -> look -> decide -> act (LangGraph)
     language.py         rule reader + LLM prompt + cross-check
     llm.py              Ollama client (LLM and VLM)
-    perception.py       camera, OpenCV colour check, VLM check, scene setup
+    perception.py       camera, OpenCV colour check, VLM colour naming, scene setup
+    live.py             live eyes: one camera owner, detection, scene events, live window
     lerobot_cli.py      record / train / run-the-VLA commands
     target.py           the six target numbers (which hole, which bin)
     target_dataset.py   adds those numbers to a recorded dataset

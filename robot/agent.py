@@ -7,7 +7,8 @@ One turn runs through these steps (a LangGraph graph):
         +-----------+--------+--> answer / ask the user and wait
 
   understand : rule reader + LLM  -> what does the user want?
-  look       : camera + OpenCV + VLM -> what is on the table?
+  look       : the live scene (OpenCV on every camera frame, robot/live.py);
+               the VLM only names colours OpenCV is unsure about
   decide     : match the wish to the scene. Anything unclear -> ask.
                Safety checks happen here. The arm never moves on a guess.
   act        : tell the user what will happen, run the VLA, look again,
@@ -53,6 +54,9 @@ class Agent:
         self.pending: Optional[Dict[str, Any]] = None     # an open question to the user
         self.last_why = ""
         self.last_move = ""
+        self.busy = False                                  # True while a sentence is handled
+        self.last_heard = ""
+        self.last_said = ""
         self.log_file = None
         if log_dir is not None:
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -63,14 +67,38 @@ class Agent:
     def handle(self, text: str) -> bool:
         """Process one user sentence. Returns False when the session should end."""
         state: Dict[str, Any] = {"text": (text or "").strip(), "said": [], "trace": {}, "go_on": True}
+        self.last_heard = state["text"]
         t0 = time.time()
-        state = self.graph(state)
+        self.busy = True
+        try:
+            state = self.graph(state)
+        finally:
+            self.busy = False
         state["trace"]["seconds"] = round(time.time() - t0, 2)
         self._log(state)
         return bool(state["go_on"])
 
     def greet(self) -> None:
-        self.voice.say("Hello, I am your Intuitive Robot. Tell me which pill I should move.")
+        text = "Hello, I am your Intuitive Robot. Tell me which pill I should move."
+        live = getattr(self.eyes, "live", None)
+        if live is not None:
+            try:
+                text += " " + live.scene(timeout=3.0).describe()
+            except Exception:  # noqa: BLE001
+                pass
+        self.last_said = text
+        self.voice.say(text)
+
+    def log_event(self, kind: str, data: Dict[str, Any]) -> None:
+        """Something that was not a user sentence (a scene change, an announcement) -> JSONL log."""
+        if self.log_file is None:
+            return
+        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "event": kind, **data}
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        except OSError as exc:
+            log.warning("Could not write the log (%s).", exc)
 
     # ============================================================= graph ===
     def _build_graph(self):
@@ -102,6 +130,7 @@ class Agent:
 
     def _say(self, state: Dict[str, Any], text: str) -> None:
         state["said"].append(text)
+        self.last_said = text
         self.voice.say(text)
 
     # ------------------------------------------------------- 1 understand --
@@ -198,9 +227,10 @@ class Agent:
     # ------------------------------------------------------------- 2 look --
     def _look(self, state: Dict[str, Any]) -> Dict[str, Any]:
         state["next"] = "end"
-        self._say(state, "Let me take a look.")
+        # No photo and no "let me take a look": the live scene is always there. The VLM only
+        # names colours OpenCV is unsure about, or every colour when asked what it sees.
         try:
-            scene = self.eyes.look()
+            scene = self.eyes.look(vlm_all=state["intent"] == "describe")
         except Exception as exc:  # noqa: BLE001
             log.warning("Looking failed: %s", exc)
             state["trace"]["error"] = str(exc)
@@ -321,6 +351,7 @@ class Agent:
             outcome = "unknown"
             for attempt in range(retries + 1):
                 code = self.arm.move(s["color"], s["hole"], s["bin"])
+                moved_at = time.monotonic()
                 if code != 0:
                     outcome = "arm_error"
                     break
@@ -328,8 +359,8 @@ class Agent:
                     outcome = "done"
                     break
                 try:
-                    after = self.eyes.look(
-                        use_vlm=bool(self.opts.get("verify_with_vlm", True)))
+                    after = self.eyes.look(          # live: pictures taken after the arm left
+                        use_vlm=bool(self.opts.get("verify_with_vlm", True)), fresh_after=moved_at)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Could not check the result: %s", exc)
                     outcome = "done"
@@ -396,17 +427,50 @@ class SimEyes:
 
 
 class SimArm:
-    """A pretend arm: 'moves' the pill in the pretend table."""
+    """A pretend arm: 'moves' the pill in the pretend table (SimEyes, or live.SimTable).
 
-    def __init__(self, eyes: SimEyes, fail_times: int = 0) -> None:
+    move_s > 0: the move takes that long and goes through the arm phases, so the live
+    view and the live detection see a "busy" arm (chat --sim with the live window).
+    """
+
+    PHASES = ("REACH", "GRASP", "CARRY", "RELEASE", "RETURN")
+
+    def __init__(self, eyes: Any, fail_times: int = 0, move_s: float = 0.0) -> None:
         self.eyes, self.fail_times, self.moves = eyes, fail_times, []
+        self.move_s = float(move_s)
+        self.state: Dict[str, Any] = {"state": "idle", "phase": "", "target": ""}
 
     def ready(self) -> Optional[str]:
         return None
 
+    def status(self) -> Dict[str, Any]:
+        return dict(self.state)
+
+    def busy(self) -> bool:
+        return self.state.get("state") == "moving"
+
+    def _pretend_motion(self, hole: str, bin_: int) -> None:
+        self.state = {"state": "moving", "phase": "REST", "target": f"{hole} -> bin {bin_}"}
+        step = self.move_s / len(self.PHASES)
+        for ph in self.PHASES:
+            self.state["phase"] = ph
+            if hasattr(self.eyes, "arm_over"):
+                self.eyes.arm_over = ph in ("REACH", "GRASP")
+            time.sleep(step)
+
     def move(self, color: Optional[str], hole: str, bin_: int) -> int:
         self.moves.append((color, hole, bin_))
         print(f"   [simulated arm] pick {color} from {hole} -> bin {bin_}")
+        try:
+            if self.move_s > 0:
+                self._pretend_motion(hole, bin_)
+            return self._result(hole, bin_)
+        finally:
+            if hasattr(self.eyes, "arm_over"):
+                self.eyes.arm_over = False
+            self.state = {"state": "idle", "phase": "", "target": ""}
+
+    def _result(self, hole: str, bin_: int) -> int:
         if self.fail_times > 0:
             self.fail_times -= 1
             return 0                          # arm ran, but the pill is still there

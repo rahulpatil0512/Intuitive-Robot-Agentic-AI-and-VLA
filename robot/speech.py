@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import collections
 import logging
-from typing import Any, Dict, Optional
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
 
 from robot.config import resolve
 
@@ -17,10 +19,15 @@ log = logging.getLogger(__name__)
 class Ears:
     """Waits for you to speak, records until you pause, returns the text."""
 
-    def __init__(self, cfg: Dict[str, Any], hint: str = "") -> None:
+    def __init__(self, cfg: Dict[str, Any], hint: str = "",
+                 mute: Optional[Callable[[], bool]] = None) -> None:
+        """mute(): True while the robot itself is talking. Sound heard then is not taken as
+        the start of a sentence (the robot must not answer its own announcements)."""
         self.stt, self.audio = cfg["stt"], cfg["audio"]
         self.rate = int(self.audio.get("sample_rate", 16000))
         self.hint = hint
+        self.mute = mute
+        self.active = False          # True from the first sound of your sentence until it is written down
         self._model = None
         self._device = "cpu"
 
@@ -45,10 +52,13 @@ class Ears:
         self._device = "cpu"
 
     def listen(self) -> str:
-        audio = self._record()
-        if audio is None:
-            return ""
-        return self._transcribe(audio)
+        try:
+            audio = self._record()
+            if audio is None:
+                return ""
+            return self._transcribe(audio)
+        finally:
+            self.active = False
 
     def _record(self):
         import numpy as np
@@ -72,10 +82,15 @@ class Ears:
                 chunk = stream.read(block)[0].flatten()
                 rms = float(np.sqrt(np.mean(chunk ** 2)))
                 if not started:
+                    if self.mute is not None and self.mute():
+                        pre.clear()                     # the robot talks: that is not you
+                        loud = 0
+                        continue
                     pre.append(chunk)
                     loud = loud + 1 if rms > threshold else 0
                     if loud >= 3:                       # ~100 ms of real sound
                         started, frames = True, list(pre)
+                        self.active = True
                     continue
                 frames.append(chunk)
                 quiet = quiet + 1 if rms <= threshold else 0
@@ -103,13 +118,40 @@ class Ears:
             return " ".join(s.text.strip() for s in segments).strip()
 
 
-class Voice:
+class _Speaking:
+    """One sentence at a time (the agent and the scene announcer share one voice),
+    plus a flag the ears use to ignore the robot's own voice."""
+
+    def _init_speaking(self) -> None:
+        self._say_lock = threading.Lock()
+        self.speaking = threading.Event()
+        self.last_end = 0.0
+
+    def is_talking(self, tail_s: float = 0.4) -> bool:
+        """True while speaking and for a short echo time after it."""
+        return self.speaking.is_set() or time.monotonic() - self.last_end < tail_s
+
+    def say(self, text: str) -> None:
+        with self._say_lock:
+            self.speaking.set()
+            try:
+                self._say(text)
+            finally:
+                self.speaking.clear()
+                self.last_end = time.monotonic()
+
+    def _say(self, text: str) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+
+class Voice(_Speaking):
     """Speaks a sentence and returns when it has finished."""
 
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg["tts"]
         self.engine = "none"
         self._kokoro = None
+        self._init_speaking()
 
     def load(self) -> str:
         want = str(self.cfg.get("engine", "auto")).lower()
@@ -136,7 +178,7 @@ class Voice:
         self.engine = "none"
         return self.engine
 
-    def say(self, text: str) -> None:
+    def _say(self, text: str) -> None:
         print(f"robot> {text}")
         try:
             if self.engine == "kokoro":
@@ -204,12 +246,15 @@ def download_voice(cfg: Dict[str, Any]) -> bool:
     return ok
 
 
-class Silent:
+class Silent(_Speaking):
     """Used in text mode and in tests: prints instead of speaking."""
     engine = "none"
+
+    def __init__(self) -> None:
+        self._init_speaking()
 
     def load(self) -> str:
         return self.engine
 
-    def say(self, text: str) -> None:
+    def _say(self, text: str) -> None:
         print(f"robot> {text}")

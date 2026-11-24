@@ -397,3 +397,31 @@ def test_plugin_matches_training_names():
     from robot.target import target_names
     holes = load_config()["scene"]["holes"]
     assert P.target_names(holes, 2) == target_names(holes, 2)
+
+
+# ===================================== safety: runtime.mock must be honoured ===
+def test_make_runtime_honours_config_mock(monkeypatch):
+    """chat used make_runtime(cfg) with a default mock=False, which ignored runtime.mock: true
+    and connected the REAL arm (found in Phase 3). The config must decide unless told otherwise."""
+    import main
+    import robot.gpu_plan
+    import robot.runtime
+    seen = []
+
+    class FakeRT:
+        def __init__(self, cfg, mock=None, **kw):
+            seen.append(mock)
+            self.mock = mock
+
+        def load(self):
+            return {"total_load_s": 0, "load_policy_and_connect_s": 0}
+
+    monkeypatch.setattr(robot.runtime, "VLARuntime", FakeRT)
+    monkeypatch.setattr(robot.gpu_plan, "plan", lambda cfg: {"devices": {"vla": "cpu"}})
+    cfg = load_config()
+    cfg["runtime"]["mock"] = True
+    main.make_runtime(cfg, quiet=True)
+    cfg["runtime"]["mock"] = False
+    main.make_runtime(cfg, quiet=True)
+    main.make_runtime(cfg, mock=True, quiet=True)
+    assert seen == [True, False, True]
