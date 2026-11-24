@@ -73,6 +73,30 @@ B. Only if A looks worse than before: put the pills back and run the same with `
 
 Send me: console output, `logs\runtime_test_*.json`, `logs\runtime_*.log`, `logs\trace_*.csv`,
 and the waiting seconds you saw.
+
+## Update after robot test 3 (24 Nov 2026, 16:22, RTC horizon 30): Phase 2 closed
+
+**All 3 pills picked and placed, 3 x `done`, no restart, no reload, 90.7 s in total.**
+
+| Step | first lift (trace) | you saw | grasps | move time |
+|---|---|---|---|---|
+| 1 top left -> bin 1 | 17.0 s | shakes 15 to 17 s | 3 empty, 4th held the pill | 49.8 s |
+| 2 top right -> bin 2 | 2.6 s | 1 to 2 s | 1, held | 18.6 s |
+| 3 bottom left -> bin 1 | 8.7 s | about 10 s | 1, held | 22.3 s |
+
+Before (test 2, horizon 10): 25.8 s, (step 2), and more than 60 s without a lift. Health: 30 Hz loop,
+policy turnaround 484 ms (worst 516), **0 starved ticks**. The tracker read every phase right
+(`REGRASP` x3 in step 1, release at a gripper of only ~12 over the bin).
+
+What is left, and where it is fixed:
+- Started lifts still sink back a few times before the real lift (step 1: 5 times, step 3: 3 small ones).
+  That is the learned wait at rest (8.6 s in the recordings): **Phase 5** (trimmed data).
+- **Step 1 is special:** at connect the gripper stands open (~11, torque off). The recordings always start
+  with a closed gripper (2.6). The trace shows the model first closing the gripper slowly for ~14 s.
+  A possible fix: drive only the gripper to 2.6 before the first pick. That moves the arm, so I did
+  **not** do it; it is a question for you (open problem 11).
+- Empty grasps (3 in step 1): model accuracy, **Phase 5**.
+
 ## What I did
 
 - **One persistent runtime** (`robot/runtime.py`). The VLA is loaded and the arm connected **once**.
@@ -236,8 +260,7 @@ smooth or stop-and-go, anything odd).
 
 ## Open problems and risks
 
-1. **The fixes after robot test 1 are tested on the desk (mock + replayed failures), not yet on the arm.**
-   Please run the short re-test above.
+1. ~~Fixes only desk-tested~~: robot test 3 passed (3 of 3 pills, see above).
 2. **The model waits ~8 s at rest and jitters there** (learned from the recordings). Fix in Phase 5 (trimmed data, retraining).
 3. **Flow steps: 5 is now the default** (your test 6 + the logs). `{}` in `runtime.policy_overrides` = back to 10.
 3a. Gripper thresholds are still the ones measured on the recordings (now on the right absolute scale).
@@ -251,6 +274,8 @@ smooth or stop-and-go, anything odd).
 8. Switch point `release` (no trip home between pills) is built and unit-tested but not tried: Phase 5.
 9. Only 2 of 4 GPUs work (Windows code 43 on 2 cards). Still needs hands-on checking.
 10. The spoken "stop" comes in Phase 4 (now: Esc key and power switch).
+11. **Question for you:** close only the gripper (to 2.6, slowly) once after connect, before the first
+    pick? It would likely remove most of step 1's extra wait. It moves the gripper, so only with your OK.
 
 ## Next: Phase 3 (after you type "start with the next phase")
 
