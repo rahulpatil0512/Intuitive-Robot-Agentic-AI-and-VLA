@@ -1,0 +1,301 @@
+"""Tests for the v2 runtime parts (Phase 2). No robot, no GPU needed.
+
+The runtime's supervisor (move / stall / watchdog / emergency stop / switch point)
+is tested against a FAKE controller and a fake arm that plays a scripted movement.
+The LeRobot plugin is tested with its mock robot (needs LeRobot 0.7 -> skipped in env gpu).
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from robot.arm_phases import PhaseConfig, PhaseTracker  # noqa: E402
+from robot.config import load_config  # noqa: E402
+from robot.gpu_plan import plan  # noqa: E402
+from robot.runtime import MoveResult, VLARuntime, parse_health  # noqa: E402
+
+REST = [-6.0, 0.9, -0.3, 77.8, -97.0]
+G_REST = 2.6
+
+
+def trajectory(pill: bool = True, release: float = 16.0, come_back: bool = True):
+    """A pick-and-place like the recordings: (away from rest in degrees, gripper), per sample."""
+    carry = 9.0 if pill else 2.8
+    seq = [(0, G_REST)] * 5                              # waiting at rest
+    seq += [(a, G_REST) for a in range(0, 120, 20)]      # reach
+    seq += [(120, 25.0)] * 4                             # open over the hole
+    seq += [(120, carry)] * 8                            # grasp + carry
+    seq += [(90, release)] * 3                           # release over the bin
+    seq += [(60, 3.0)] * 2
+    if come_back:
+        seq += [(a, 3.0) for a in range(60, -1, -20)] + [(0, G_REST)] * 30
+    else:
+        seq += [(60, 3.0)] * 400                         # stays away
+    return seq
+
+
+def joints_at(away: float):
+    return [REST[0] + away] + REST[1:]
+
+
+# ============================================================ phase tracker ===
+def test_phase_tracker_full_move_and_pill():
+    cfg = PhaseConfig(hold_s=0.2)
+    tr = PhaseTracker(cfg)
+    for i, (away, g) in enumerate(trajectory(pill=True)):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert tr.done
+    assert [e.phase for e in tr.events] == ["REACH", "GRASP", "CARRY", "RELEASE", "RETURN", "DONE"]
+    assert tr.pill_held() is True and not tr.release_missing
+
+
+def test_phase_tracker_empty_grasp_and_small_release():
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))
+    for i, (away, g) in enumerate(trajectory(pill=False)):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert tr.pill_held() is False                      # gripper closed to ~3 = nothing in it
+    tr2 = PhaseTracker(PhaseConfig(hold_s=0.2))          # release opens only to 13 (like episode 10)
+    for i, (away, g) in enumerate(trajectory(release=13.0)):
+        tr2.update(joints_at(away), g, now=i * 0.05)
+    assert tr2.done and "RELEASE" in [e.phase for e in tr2.events]
+
+
+def test_phase_tracker_no_release_still_finishes():
+    seq = [(0, G_REST)] * 3 + [(120, 25.0)] * 3 + [(120, 9.0)] * 8 + [(a, 9.0) for a in range(100, -1, -20)]
+    seq += [(0, 9.0)] * 30
+    tr = PhaseTracker(PhaseConfig(hold_s=0.2))
+    for i, (away, g) in enumerate(seq):
+        tr.update(joints_at(away), g, now=i * 0.05)
+    assert tr.done and tr.release_missing
+
+
+def test_phase_tracker_need_close_first():
+    tr = PhaseTracker(PhaseConfig(), rest_joints=REST, rest_gripper=G_REST)
+    tr.need_close_first = True
+    tr.update(joints_at(90), 16.0, now=0)               # still open from the last release
+    tr.update(joints_at(90), 16.0, now=0.1)
+    tr.update(joints_at(90), 4.0, now=0.2)              # closes on the way
+    assert tr.phase == "REACH"                           # not a grasp
+    tr.update(joints_at(120), 25.0, now=0.3)
+    tr.update(joints_at(120), 9.0, now=0.4)
+    assert tr.reached("GRASP")
+
+
+# ================================================================ GPU plan ===
+def test_gpu_plan_mapping():
+    cfg = {"gpus": {"vla": 1, "whisper": 0, "llm": 0, "vlm": "1", "ollama_ports": {0: 11435, 1: 11436}},
+           "llm": {}, "vlm": {}}
+    p = plan(cfg)
+    assert p["visible"] == [1, 0]
+    assert p["devices"] == {"vla": "cuda:0", "whisper": "cuda:1"}
+    assert p["ollama_urls"] == {"llm": "http://127.0.0.1:11435", "vlm": "http://127.0.0.1:11436"}
+    cpu = plan({"gpus": {"vla": 0, "whisper": "cpu", "llm": 1, "vlm": 1}})
+    assert cpu["visible"] == [0] and cpu["devices"]["whisper"] == "cpu"
+    assert cpu["ollama_urls"]["llm"] == "http://127.0.0.1:11436"         # default 11435 + gpu
+
+
+def test_parse_health_lines():
+    lines = ["14:02:01 I lerobot.rollout.status: Rollout: loop 29.7/30 Hz · over budget 2/149 · starved 1 · "
+             "turnaround 812.0 ms (worst 990.0) · GPU 5.12/11 GiB",
+             "14:02:06 I lerobot.rollout.status: Rollout: loop 30.0/30 Hz · starved 0 · "
+             "turnaround 840.0 ms (worst 1010.0)"]
+    h = parse_health(lines)
+    assert h["loop_hz"] in (29.7, 30.0) and h["turnaround_worst_ms"] == 1010.0 and h["starved_ticks"] == 1
+
+
+# ===================================================== runtime supervisor ====
+class FakeController:
+    """Stands in for LeRobot's RolloutController: only the calls the runtime makes."""
+
+    def __init__(self, rt):
+        self.rt, self.running, self.failed, self.stopped = rt, False, False, False
+        self.failure_traceback = None
+        self.starts = self.ends = 0
+        self.tasks = []
+
+    def start(self):
+        self.running = True
+        self.starts += 1
+        return True
+
+    def end_segment(self):
+        self.running = False
+        self.ends += 1
+        return True
+
+    def set_task(self, t):
+        self.tasks.append(t)
+        return True
+
+    def reset(self):
+        self.running = False
+        self.rt.arm_away = 0.0
+        self.rt._rollout_events.put(("reset_done", time.monotonic()))
+        return True
+
+
+class FakeArm:
+    def __init__(self):
+        self.targets = []
+
+    def set_target(self, hole, bin_):
+        self.targets.append((hole, bin_))
+
+
+class ScriptedArm(threading.Thread):
+    """Feeds observations to the runtime while the fake policy 'runs' (like the robot thread)."""
+
+    def __init__(self, rt, scripts, dt=0.01):
+        super().__init__(daemon=True)
+        self.rt, self.scripts, self.dt = rt, list(scripts), dt
+        self.halt = threading.Event()
+
+    def run(self):
+        seq, i, segment = None, 0, 0
+        while not self.halt.is_set():
+            if self.rt.controller.running:
+                if seq is None or self.rt.controller.starts != segment:    # a new run segment began
+                    segment = self.rt.controller.starts
+                    seq, i = (self.scripts.pop(0) if self.scripts else [(0, G_REST)]), 0
+                away, g = seq[min(i, len(seq) - 1)]
+                i += 1
+                self.rt._on_observation({**{f"{j}.pos": v for j, v in zip(
+                    ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"], joints_at(away))},
+                    "gripper.pos": g}, time.monotonic())
+            else:
+                seq = None
+            time.sleep(self.dt)
+
+
+@pytest.fixture()
+def fake_rt(tmp_path):
+    cfg = load_config()
+    cfg["vla"]["phases"] = {"hold_s": 0.05}
+    cfg["runtime"] = {"stall_leave_s": 0.4, "stall_phase_s": 0.6, "stall_retries": 1, "watchdog_s": 10,
+                      "switch_point": "rest"}
+    events = []
+    rt = VLARuntime(cfg, mock=True, on_event=lambda k, d: events.append(k), log_dir=tmp_path)
+    rt.controller = FakeController(rt)
+    rt.robot = FakeArm()
+    rt.rest_joints, rt.rest_gripper = list(REST), G_REST
+    rt.loaded = True
+    rt.events = events
+    return rt
+
+
+def test_runtime_three_moves_no_reload(fake_rt):
+    arm = ScriptedArm(fake_rt, [trajectory(), trajectory(), trajectory()])
+    arm.start()
+    res = fake_rt.run_steps([("top left", 1), ("top right", 2), ("bottom left", 1)])
+    arm.halt.set()
+    assert [r.outcome for r in res] == ["done", "done", "done"]
+    assert fake_rt.robot.targets == [("top left", 1), ("top right", 2), ("bottom left", 1)]
+    assert fake_rt.controller.tasks[1] == "Pick the pill from the top right hole and place it in bin 2."
+    assert fake_rt.controller.starts == 3                 # a fresh segment per pill, never a reload
+    assert all(r.pill_held for r in res) and fake_rt.state["state"] == "idle"
+
+
+def test_runtime_estop_blocks_until_home(fake_rt):
+    arm = ScriptedArm(fake_rt, [trajectory(come_back=False)])
+    arm.start()
+    threading.Timer(0.3, fake_rt.estop, args=("test",)).start()
+    res = fake_rt.run_steps([("top left", 1), ("top right", 2)])
+    assert [r.outcome for r in res] == ["estop"] and not fake_rt.controller.running
+    assert fake_rt.move("top right", 2).outcome == "needs_home"
+    assert fake_rt.go_home() is True and fake_rt.state["state"] == "idle"
+    arm.halt.set()
+
+
+def test_runtime_stall_restart_then_stalled(fake_rt):
+    arm = ScriptedArm(fake_rt, [[(0, G_REST)] * 10000, [(0, G_REST)] * 10000])   # never leaves rest
+    arm.start()
+    r = fake_rt.move("bottom right", 2)
+    arm.halt.set()
+    assert r.outcome == "stalled" and r.restarts == 1
+    assert "restart" in fake_rt.events and "stalled" in fake_rt.events
+    assert fake_rt.controller.starts == 2 and not fake_rt.needs_home   # still at rest: no trip home needed
+
+
+def test_runtime_stall_after_release_goes_home_not_restart(fake_rt):
+    arm = ScriptedArm(fake_rt, [trajectory(come_back=False)])
+    arm.start()
+    r = fake_rt.move("top left", 1)
+    arm.halt.set()
+    assert r.outcome == "done" and "finish_home" in fake_rt.events and r.restarts == 0
+
+
+def test_runtime_switch_at_release(fake_rt):
+    arm = ScriptedArm(fake_rt, [trajectory() + trajectory()])          # one long segment, two pills
+    arm.start()
+    res = fake_rt.run_steps([("top left", 1), ("top right", 2)], switch_point="release")
+    arm.halt.set()
+    assert [r.outcome for r in res][0] == "switched"
+    assert fake_rt.controller.starts == 1                 # the policy never stopped between the pills
+
+
+def test_runtime_engine_failure_reloads_once(fake_rt):
+    fake_rt.controller.failed = True
+    fake_rt.controller.failure_traceback = "RuntimeError: RTC actions exhausted"
+    calls = []
+
+    def fake_recover():
+        calls.append(1)
+        fake_rt.controller.failed = False             # a fresh engine after the reload
+        return True
+    fake_rt.recover = fake_recover
+    arm = ScriptedArm(fake_rt, [trajectory()])
+    arm.start()
+    res = fake_rt.run_steps([("top left", 1)])
+    arm.halt.set()
+    assert calls == [1] and res[0].outcome == "done" and "reload" in res[0].note
+    assert "recover" in fake_rt.events
+
+
+def test_move_result_ok():
+    assert MoveResult("top left", 1, outcome="done").ok and not MoveResult("x", 1, outcome="estop").ok
+
+
+# ================================================== LeRobot plugin (0.7+) ===
+def _plugin():
+    from robot.runtime import import_plugin, persistent_available
+    if not persistent_available():
+        pytest.skip("needs LeRobot 0.7 (env robot_v2)")
+    return import_plugin()
+
+
+def test_plugin_target_numbers_and_stripping():
+    P = _plugin()
+    from lerobot.robots.utils import make_robot_from_config
+    robot = make_robot_from_config(P.SO101TargetMockConfig(id="t"))
+    assert robot.name == "so_follower"                    # same calibration file as so101_follower
+    names = [k for k, v in robot.observation_features.items() if v is float]
+    assert names[6:] == ["target_top_left.pos", "target_top_right.pos", "target_bottom_left.pos",
+                         "target_bottom_right.pos", "target_bin_1.pos", "target_bin_2.pos"]
+    robot.connect()
+    seen = []
+    robot.add_listener(lambda obs, t: seen.append(obs["target_bin_2.pos"]))
+    robot.set_target("bottom left", 2)
+    obs = robot.get_observation()
+    assert obs["target_bottom_left.pos"] == 1.0 and obs["target_bin_2.pos"] == 1.0 and seen == [1.0]
+    sent = robot.send_action({**{k: 1.0 for k in robot.action_features}, **robot.get_target()})
+    assert set(sent) == set(robot.action_features)        # target keys never reach the motors
+    assert robot.latest_frame("camera1").shape == (480, 640, 3)
+    with pytest.raises(ValueError):
+        robot.set_target("middle", 1)
+    with pytest.raises(ValueError):
+        robot.set_target("top left", 3)
+    robot.disconnect()
+
+
+def test_plugin_matches_training_names():
+    P = _plugin()
+    from robot.target import target_names
+    holes = load_config()["scene"]["holes"]
+    assert P.target_names(holes, 2) == target_names(holes, 2)

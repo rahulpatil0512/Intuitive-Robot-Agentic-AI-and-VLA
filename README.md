@@ -27,6 +27,54 @@ Everything runs on your own PC. No API key, no cloud, no cost.
 
 ---
 
+## Two versions on this PC
+
+| | v1 (tag `v1-working`) | v2 (in progress, Phase 2 of 6 done) |
+|---|---|---|
+| conda env | `gpu` | `robot_v2` |
+| LeRobot | 0.6.2 in `lerobot\` | 0.7.0 in `lerobot_latest\` |
+| VLA per pick | new process, model loaded again (20-40 s) | loaded **once** at start, no reload between pills |
+| target numbers | patched into LeRobot | robot plugin `so101_target` (`plugins\so101_target`) |
+
+The same `python main.py ...` commands work in both envs. The env decides the version.
+
+### v2 runtime: what happens when you start it
+
+1. The VLA model is loaded and the arm connected **once** (about 17 s).
+2. One test inference (warm-up) runs while the arm stands still, so the first move starts at full speed.
+3. Each pill: the program sets the 6 target numbers and the sentence and lets the policy run.
+   It follows the arm from its joint and gripper values: left rest, grasp, carry, release, back.
+4. Next pill: when the arm is back at rest, the target changes and the policy starts again
+   with a fresh state. Nothing is reloaded. (`runtime.switch_point: release` = switch already
+   over the bin; experimental, tested in Phase 5.)
+
+### v2 safety
+
+| Part | What it does | Setting (`config.yaml`, `runtime`) |
+|---|---|---|
+| Emergency stop key | **Esc** (any window): the arm stops at once and **holds** its position (torque stays on, it does not fall). Then the program refuses to move until you let it drive home. | `estop_key` |
+| Power switch | Always the real emergency stop. | - |
+| Stall detector | The arm did not leave rest, or no progress for a while: the policy is restarted with a fresh state (no reload, no movement home), at most `stall_retries` times, then it stops and tells you. If the pill was already released, it drives home slowly instead (a restart could reach into the empty hole again). | `stall_leave_s` (20), `stall_phase_s` (25), `stall_retries` (2) |
+| Watchdog | A very long hard limit for ONE pick-and-place (180 s). It is not a timer you should ever reach: it only exists in case everything else fails (for example the arm keeps moving without finishing). It stops the arm (holds). | `watchdog_s` |
+
+Why `stall_leave_s` is 20 s and not 5 s: the recorded episodes start with about 9 s of
+standing still (`python main.py phase-check`), and the current model learned that wait.
+Phase 5 trims those seconds from the training data; then this can go down.
+
+### v2 commands
+
+```
+conda activate robot_v2
+cd E:\Rahul\Intuitive_Robot
+python main.py check                         # runtime, plugin, GPU plan
+python main.py runtime-test --mock           # whole runtime at the desk, NO arm
+python main.py runtime-test --steps "top left:1, top right:2, bottom left:1"   # on the arm
+python main.py phase-check                   # phase detection on the 48 recordings
+python main.py gpu-report                    # memory and speed of every model
+```
+
+---
+
 ## 0. Read this first
 
 ### What is finished and what is not

@@ -11,6 +11,7 @@
 #   pip install -e ".[smolvla,feetech,training,hardware]" --extra-index-url https://download.pytorch.org/whl/cu128
 #   cd ..
 #   pip install -r requirements_v2.txt --extra-index-url https://download.pytorch.org/whl/cu128
+#   pip install --no-deps -e plugins/so101_target      (our robot plugin, Phase 2)
 #
 # The env "gpu" (v1, LeRobot 0.6.2) uses requirements.txt instead. Do not mix them.
 accelerate==1.16.0

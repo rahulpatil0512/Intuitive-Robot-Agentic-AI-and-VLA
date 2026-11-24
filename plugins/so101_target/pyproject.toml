@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_so101_target"
+version = "0.2.0"
+description = "LeRobot plugin: SO-101 follower with 6 target numbers (hole + bin) for Intuitive Robot"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+# LeRobot itself is NOT listed: it is installed separately (editable, lerobot_latest/).
+
+[tool.setuptools]
+packages = ["lerobot_robot_so101_target"]

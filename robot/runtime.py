@@ -1,0 +1,678 @@
+"""The persistent robot runtime (LeRobot 0.7+): load ONCE, then move many times.
+
+v1 started a new `lerobot-rollout` process for every pick (20-40 s of loading
+each time). Here the policy is loaded and the arm connected once, at program
+start. Then:
+
+    runtime = VLARuntime(cfg); runtime.load()        # policy + arm + warm-up
+    runtime.run_steps([("top left", 1), ("bottom right", 2)])
+    runtime.estop()                                  # any time, any thread
+
+How a move works (LeRobot's RolloutController, see docs/source/inference.mdx):
+  1. robot.set_target(hole, bin) -> the 6 target numbers   (plugins/so101_target)
+  2. controller.set_task("Pick the pill from ...")         (the sentence)
+  3. controller.start()                                    (policy runs, RTC thread)
+  4. robot/arm_phases.py follows the arm: REST -> REACH -> GRASP -> CARRY ->
+     RELEASE -> RETURN -> DONE.
+  5. Next pill: at "rest" (default) the run segment ends while the arm holds its
+     rest pose, the target changes and a new segment starts: fresh policy state,
+     NO reload, no trip home. At "release" the target changes while the arm is
+     still over the bin (experimental, see config.yaml runtime.switch_point).
+
+Safety, all in config.yaml (runtime section):
+  * stall detector: no progress for N s -> restart the policy state (no reload,
+    no movement home), up to K times, then stop and report "stalled".
+  * watchdog: a hard upper limit per move (default 180 s). Only for safety.
+  * emergency stop: estop() from a key press or the word "stop" -> the run
+    segment ends at once and the arm HOLDS its position (torque stays on, so
+    it does not fall). After an emergency stop or a watchdog the next move is
+    refused until go_home() brought the arm back to its start pose.
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import re
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from robot.arm_phases import JOINTS, PhaseConfig, PhaseTracker
+from robot.config import PROJECT_ROOT, resolve
+
+log = logging.getLogger(__name__)
+PLUGIN_DIR = PROJECT_ROOT / "plugins" / "so101_target"
+
+
+# ------------------------------------------------------------------ helpers --
+def lerobot_version() -> Tuple[int, ...]:
+    try:
+        from importlib.metadata import version
+        return tuple(int(p) for p in re.findall(r"\d+", version("lerobot"))[:3])
+    except Exception:  # noqa: BLE001
+        return (0,)
+
+
+def persistent_available() -> bool:
+    """True when the installed LeRobot has the RolloutController (0.7+)."""
+    if lerobot_version() < (0, 7):
+        return False
+    try:
+        import lerobot.rollout.controller  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def use_persistent(cfg: Dict[str, Any]) -> bool:
+    mode = str((cfg.get("runtime") or {}).get("mode", "auto")).lower()
+    if mode == "subprocess":
+        return False
+    ok = persistent_available()
+    if mode == "persistent" and not ok:
+        raise RuntimeError("runtime.mode is 'persistent' but this LeRobot has no RolloutController "
+                           "(needs LeRobot 0.7+, conda env robot_v2).")
+    return ok
+
+
+def import_plugin():
+    """The so101_target robot plugin (installed, or straight from plugins/)."""
+    try:
+        import lerobot_robot_so101_target as plugin
+    except ImportError:
+        if str(PLUGIN_DIR) not in sys.path:
+            sys.path.insert(0, str(PLUGIN_DIR))
+        import lerobot_robot_so101_target as plugin
+    return plugin
+
+
+def camera_configs(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """config.yaml cameras.lerobot (the same text lerobot-record gets) -> LeRobot camera configs."""
+    import yaml
+    from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+    text = str(cfg["cameras"].get("lerobot") or "").strip()
+    spec = yaml.safe_load(text) if text else {}
+    out = {}
+    for name, c in (spec or {}).items():
+        c = dict(c)
+        if str(c.pop("type", "opencv")) != "opencv":
+            raise ValueError(f"camera {name}: only type opencv is supported here")
+        out[name] = OpenCVCameraConfig(**c)
+    return out
+
+
+@dataclass
+class MoveResult:
+    hole: str
+    bin: int
+    outcome: str = "unknown"      # done | estop | stalled | watchdog | needs_home | error
+    seconds: float = 0.0
+    first_motion_s: Optional[float] = None   # start -> arm left rest
+    restarts: int = 0
+    pill_held: Optional[bool] = None
+    events: List[Dict[str, Any]] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "done"
+
+
+class _LogTap(logging.Handler):
+    """Keeps LeRobot's 'Rollout: ...' health lines and 'Cadence' summaries."""
+
+    def __init__(self, file: Optional[Path]) -> None:
+        super().__init__(level=logging.INFO)
+        self.lines: deque = deque(maxlen=400)
+        self.file = file
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return
+        line = f"{time.strftime('%H:%M:%S')} {record.levelname[0]} {record.name}: {msg}"
+        self.lines.append(line)
+        if self.file is not None:
+            try:
+                with open(self.file, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+
+    def health(self) -> List[str]:
+        return [ln for ln in self.lines if "Rollout:" in ln or "Cadence" in ln or "starv" in ln.lower()]
+
+
+def parse_health(lines: Sequence[str]) -> Dict[str, Any]:
+    """Numbers from LeRobot's 'Rollout: loop 29.7/30 Hz · ... · turnaround 210 ms (worst 260)' lines."""
+    hz, turn, worst, starved = [], [], [], 0
+    for ln in lines:
+        m = re.search(r"loop ([\d.]+)/([\d.]+) Hz", ln)
+        if m:
+            hz.append(float(m.group(1)))
+        m = re.search(r"(?:turnaround|infer) ([\d.]+) ms \(worst ([\d.]+)\)", ln)
+        if m:
+            turn.append(float(m.group(1)))
+            worst.append(float(m.group(2)))
+        m = re.search(r"starved (\d+)", ln)
+        if m:
+            starved += int(m.group(1))
+    med = lambda v: sorted(v)[len(v) // 2] if v else None  # noqa: E731
+    return {"loop_hz": med(hz), "turnaround_ms": med(turn), "turnaround_worst_ms": max(worst) if worst else None,
+            "starved_ticks": starved, "samples": len(hz)}
+
+
+# ================================================================= runtime ===
+class VLARuntime:
+    """One policy + one robot connection for the whole session."""
+
+    def __init__(self, cfg: Dict[str, Any], mock: Optional[bool] = None, policy_path: Optional[str] = None,
+                 on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None, device: Optional[str] = None,
+                 log_dir: Optional[Path] = None) -> None:
+        self.cfg = cfg
+        self.rc = dict(cfg.get("runtime") or {})
+        self.mock = bool(self.rc.get("mock", False)) if mock is None else bool(mock)
+        self.policy_path = policy_path
+        self.on_event = on_event
+        self.device = device
+        self.phase_cfg = PhaseConfig.from_dict(cfg["vla"].get("phases"))
+        self.holes = list(cfg["scene"]["holes"])
+        self.n_bins = int(cfg["scene"]["bins"])
+        self.log_dir = log_dir if log_dir is not None else resolve("logs")
+        self.ctx = None
+        self.strategy = None
+        self.controller = None
+        self.robot = None
+        self._serve_thread: Optional[threading.Thread] = None
+        self._parent = threading.Event()
+        self._rollout_events: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._tracker: Optional[PhaseTracker] = None
+        self._estop = threading.Event()
+        self.needs_home = False
+        self.rest_joints: Optional[List[float]] = None
+        self.rest_gripper: Optional[float] = None
+        self.loaded = False
+        self.timings: Dict[str, float] = {}
+        self.state: Dict[str, Any] = {"state": "not loaded", "step": 0, "of": 0, "phase": "", "target": ""}
+        self.history: List[MoveResult] = []
+        self.tap: Optional[_LogTap] = None
+
+    # ------------------------------------------------------------- events --
+    def _emit(self, kind: str, **data: Any) -> None:
+        data["time"] = time.time()
+        if self.on_event is not None:
+            try:
+                self.on_event(kind, data)
+            except Exception:  # noqa: BLE001
+                log.exception("on_event failed for %s", kind)
+
+    def _on_rollout_event(self, event, payload=None) -> None:
+        self._rollout_events.put((event.value if hasattr(event, "value") else str(event), time.monotonic()))
+
+    # --------------------------------------------------------------- load --
+    def _rollout_config(self, task: str):
+        from lerobot.configs.policies import PreTrainedConfig
+        from lerobot.inference import RTCInferenceConfig, SyncInferenceConfig
+        from lerobot.policies.rtc.configuration_rtc import RTCConfig
+        from lerobot.rollout import BaseStrategyConfig, RolloutConfig
+
+        plugin = import_plugin()
+        from robot.lerobot_cli import LeRobot
+        policy = self.policy_path or LeRobot(self.cfg).find_policy()
+        if policy is None:
+            raise FileNotFoundError("No trained policy found (vla.policy_path in config.yaml).")
+        policy = str(resolve(str(policy)))
+        pcfg = PreTrainedConfig.from_pretrained(policy)
+        pcfg.pretrained_path = policy
+        for k, v in (self.rc.get("policy_overrides") or {}).items():
+            if hasattr(pcfg, k):
+                setattr(pcfg, k, v)
+
+        r = self.cfg["robot"]
+        if self.mock:
+            rcfg = plugin.SO101TargetMockConfig(id="mock", holes=self.holes, n_bins=self.n_bins,
+                                                frames_file=str(resolve(str(self.rc.get("mock_frames") or "")))
+                                                if self.rc.get("mock_frames") and resolve(str(self.rc.get("mock_frames"))).is_file()
+                                                else "",
+                                                frozen=bool(self.rc.get("mock_frozen", False)))
+        else:
+            cams = camera_configs(self.cfg)
+            rcfg = plugin.SO101TargetConfig(port=str(r["port"]), id=str(r["id"]), cameras=cams,
+                                            holes=self.holes, n_bins=self.n_bins)
+
+        kind = str(self.rc.get("inference", "rtc")).lower()
+        if kind == "rtc":
+            rtc = dict(self.rc.get("rtc") or {})
+            inference = RTCInferenceConfig(
+                rtc=RTCConfig(execution_horizon=int(rtc.get("execution_horizon", 10)),
+                              max_guidance_weight=float(rtc.get("max_guidance_weight", 10.0))),
+                queue_threshold=int(self.rc.get("queue_threshold", 30)),
+                action_starvation_grace_s=float(self.rc.get("starvation_grace_s", 3.0)))
+        else:
+            inference = SyncInferenceConfig()
+
+        saved_argv = sys.argv
+        sys.argv = [saved_argv[0]]            # RolloutConfig reads --policy.path from sys.argv
+        try:
+            return RolloutConfig(robot=rcfg, policy=pcfg, strategy=BaseStrategyConfig(), inference=inference,
+                                 fps=float(self.rc.get("fps", 30)), duration=0.0, task=task,
+                                 play_sounds=False, interactive=False, device=self.device or "cuda",
+                                 status_interval_s=float(self.rc.get("health_log_s", 5.0)),
+                                 return_to_initial_position=bool(self.rc.get("return_home_on_exit", True)))
+        finally:
+            sys.argv = saved_argv
+
+    def load(self) -> Dict[str, float]:
+        """Load the policy, connect the arm (or the mock), start the controller, warm up."""
+        from lerobot.rollout import LinkedEvent, RolloutController, build_rollout_context, create_strategy
+
+        t0 = time.monotonic()
+        self._parent = threading.Event()
+        self._rollout_events = queue.Queue()
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.tap = _LogTap(self.log_dir / f"runtime_{time.strftime('%Y%m%d_%H%M%S')}.log")
+        lr = logging.getLogger("lerobot")
+        lr.setLevel(logging.INFO)
+        lr.addHandler(self.tap)
+        lr.propagate = False                   # keep the console clean; everything is in the log file
+
+        first_task = self.prompt(self.holes[0], 1)
+        rcfg = self._rollout_config(first_task)
+        self.ctx = build_rollout_context(rcfg, LinkedEvent(self._parent))
+        self.timings["load_policy_and_connect_s"] = round(time.monotonic() - t0, 2)
+        try:
+            import os
+
+            import torch
+            if torch.cuda.is_available() and str(rcfg.device).startswith("cuda"):
+                idx = torch.device(rcfg.device).index or 0
+                props = torch.cuda.get_device_properties(idx)
+                self.timings["vla_gpu"] = (f"{props.name}, CUDA_VISIBLE_DEVICES="
+                                           f"{os.environ.get('CUDA_VISIBLE_DEVICES', 'all')}, "
+                                           f"PCI bus {getattr(props, 'pci_bus_id', '?')}")
+                self.timings["vla_gpu_mem_mib"] = round(torch.cuda.memory_allocated(idx) / 2**20)
+        except Exception:  # noqa: BLE001
+            pass
+        self.robot = self.ctx.hardware.robot_wrapper.inner
+        self.robot.clear_target()
+        self.robot.add_listener(self._on_observation)
+        init = self.ctx.hardware.initial_position or {}
+        if init:
+            self.rest_joints = [float(init[f"{j}.pos"]) for j in JOINTS]
+            self.rest_gripper = float(init["gripper.pos"])
+
+        self.strategy = create_strategy(rcfg.strategy)
+        self.strategy.setup(self.ctx)
+        self.controller = _make_controller(RolloutController)(self.strategy, self.ctx,
+                                                              on_event=self._on_rollout_event)
+        self._serve_thread = threading.Thread(target=self.controller.serve, name="rollout-serve", daemon=True)
+        self._serve_thread.start()
+        if self.rc.get("warmup", True):
+            t1 = time.monotonic()
+            self.timings["warmup_inferences_ms"] = self.warmup(int(self.rc.get("warmup_inferences", 2)))
+            self.timings["warmup_s"] = round(time.monotonic() - t1, 2)
+        self.timings["total_load_s"] = round(time.monotonic() - t0, 2)
+        self.loaded = True
+        self.state.update(state="idle")
+        self._emit("loaded", timings=dict(self.timings), mock=self.mock)
+        return dict(self.timings)
+
+    def warmup(self, n: int = 2) -> List[float]:
+        """Run the policy n times on a live observation WITHOUT moving the arm, then reset its state.
+
+        The first inference on a GPU is slow (CUDA kernels, memory). Doing it here,
+        before the greeting, means the first real move starts at full speed.
+        """
+        import torch
+        from lerobot.policies import prepare_observation_for_inference
+        from lerobot.utils.constants import OBS_STR
+        from lerobot.utils.feature_utils import build_dataset_frame
+
+        ctx = self.ctx
+        policy = ctx.policy.policy
+        out = []
+        obs = ctx.hardware.robot_wrapper.get_observation()
+        obs_p = ctx.processors.robot_observation_processor(obs)
+        frame = build_dataset_frame(ctx.data.dataset_features, obs_p, prefix=OBS_STR)
+        task = self.prompt(self.holes[0], 1)
+        device = ctx.runtime.cfg.device
+        for _ in range(max(1, n)):
+            t = time.perf_counter()
+            batch = prepare_observation_for_inference({k: v.copy() for k, v in frame.items()}, device, task,
+                                                      self.robot.robot_type)
+            batch["task"] = [task]
+            with torch.inference_mode():
+                pre = ctx.policy.preprocessor(batch)
+                policy.predict_action_chunk(pre)
+            if str(device).startswith("cuda"):
+                torch.cuda.synchronize()
+            out.append(round((time.perf_counter() - t) * 1000, 1))
+        policy.reset()
+        for p in (ctx.policy.preprocessor, ctx.policy.postprocessor):
+            if hasattr(p, "reset"):
+                p.reset()
+        return out
+
+    def prompt(self, hole: str, bin_: int) -> str:
+        return str(self.cfg["vla"]["prompt"]).format(hole=hole, bin=int(bin_), color="")
+
+    # -------------------------------------------------------- observation --
+    def _on_observation(self, obs: Dict[str, Any], now: float) -> None:
+        tr = self._tracker
+        if tr is None:
+            return
+        joints = [float(obs[f"{j}.pos"]) for j in JOINTS]
+        tr.update(joints, float(obs["gripper.pos"]), now)
+
+    # ------------------------------------------------------ segment control --
+    def _wait(self, cond: Callable[[], bool], timeout: float) -> bool:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return cond()
+
+    def _start_segment(self) -> bool:
+        if self.controller.running:
+            return True
+        if not self.controller.start():
+            return False
+        return self._wait(lambda: self.controller.running, 5.0)
+
+    def _end_segment(self, timeout: float = 5.0) -> bool:
+        if not self.controller.running:
+            return True
+        self.controller.end_segment()
+        return self._wait(lambda: not self.controller.running, timeout)
+
+    def _check_engine(self) -> Optional[str]:
+        if self.controller is not None and self.controller.failed:
+            tb = self.controller.failure_traceback or ""
+            return tb.strip().splitlines()[-1] if tb else "inference engine failed"
+        if self.controller is not None and self.controller.stopped:
+            return "controller stopped"
+        return None
+
+    # -------------------------------------------------------------- moves --
+    def move(self, hole: str, bin_: int) -> MoveResult:
+        return self.run_steps([(hole, bin_)])[0]
+
+    def run_steps(self, steps: Sequence[Tuple[str, int]], switch_point: Optional[str] = None,
+                  on_step: Optional[Callable[[int, MoveResult], None]] = None) -> List[MoveResult]:
+        """Pick-and-place one pill after the other WITHOUT reloading anything."""
+        if not self.loaded:
+            raise RuntimeError("runtime not loaded")
+        switch = str(switch_point or self.rc.get("switch_point", "rest")).lower()
+        results: List[MoveResult] = []
+        steps = [(str(h), int(b)) for h, b in steps]
+        n = len(steps)
+        recovered = False
+        for i, (hole, bin_) in enumerate(steps):
+            nxt = steps[i + 1] if i + 1 < n else None
+            res = self._one_move(hole, bin_, i, n, switch=switch, has_next=nxt is not None)
+            if res.outcome == "error" and self.rc.get("auto_recover", True) and not recovered \
+                    and self._check_engine():
+                # Last resort: the inference engine died (e.g. ran out of actions). Reload once.
+                recovered = True
+                self._emit("recover", step=i + 1, reason=res.note)
+                if self.recover():
+                    res = self._one_move(hole, bin_, i, n, switch=switch, has_next=nxt is not None)
+                    res.note = (res.note + "; " if res.note else "") + "after one automatic reload"
+            results.append(res)
+            self.history.append(res)
+            if on_step:
+                on_step(i, res)
+            if res.outcome not in ("done", "switched"):
+                break
+        self._end_segment()
+        self._tracker = None
+        if self._estop.is_set():
+            self.state.update(state="estop")
+        elif self.needs_home:
+            self.state.update(state="needs_home")
+        else:
+            self.state.update(state="idle", phase="", target="")
+        return results
+
+    def _one_move(self, hole: str, bin_: int, i: int, n: int, switch: str, has_next: bool) -> MoveResult:
+        rc = self.rc
+        res = MoveResult(hole=hole, bin=bin_)
+        if self._estop.is_set() or self.needs_home:
+            res.outcome, res.note = "needs_home", "emergency stop or watchdog earlier: go home first"
+            return res
+        problem = self._check_engine()
+        if problem:
+            res.outcome, res.note = "error", problem
+            return res
+        stall_leave = float(rc.get("stall_leave_s", 20))
+        stall_phase = float(rc.get("stall_phase_s", 25))
+        retries = int(rc.get("stall_retries", 2))
+        watchdog = float(rc.get("watchdog_s", 180))
+
+        continuing = self._tracker is not None and switch == "release" and self.controller.running
+        tracker = PhaseTracker(self.phase_cfg, rest_joints=self.rest_joints, rest_gripper=self.rest_gripper)
+        if continuing:
+            tracker.need_close_first = True       # the gripper is still open from the release
+        self.robot.set_target(hole, bin_)
+        self.controller.set_task(self.prompt(hole, bin_))
+        with self._lock:
+            self._tracker = tracker
+        self.state.update(state="moving", step=i + 1, of=n, phase=tracker.phase, target=f"{hole} -> bin {bin_}")
+        t0 = time.monotonic()
+        if not continuing and not self._start_segment():
+            res.outcome, res.note = "error", self._check_engine() or "could not start the policy"
+            return res
+        self._emit("move_started", step=i + 1, of=n, hole=hole, bin=bin_, continuing=continuing)
+        seg_start, seen = t0, 0
+        while True:
+            time.sleep(0.02)
+            now = time.monotonic()
+            if len(tracker.events) > seen:
+                for ev in tracker.events[seen:]:
+                    self.state["phase"] = ev.phase
+                    if ev.phase == "REACH" and res.first_motion_s is None:
+                        res.first_motion_s = round(now - t0, 2)
+                    self._emit("phase", step=i + 1, phase=ev.phase, t=ev.t, gripper=ev.gripper)
+                seen = len(tracker.events)
+            if self._estop.is_set():
+                self._end_segment()
+                res.outcome = "estop"
+                self.needs_home = tracker.left_rest and not tracker.done
+                break
+            problem = self._check_engine()
+            if problem:
+                res.outcome, res.note = "error", problem
+                self.needs_home = tracker.left_rest and not tracker.done
+                break
+            if tracker.done:
+                res.outcome = "done"
+                if not (has_next and switch == "release"):
+                    self._end_segment()          # hold at rest; next move starts a fresh segment
+                break
+            if has_next and switch == "release" and tracker.reached("RELEASE"):
+                res.outcome = "switched"
+                break
+            if now - t0 > watchdog:
+                self._end_segment()
+                res.outcome, res.note = "watchdog", f"no finish after {watchdog:.0f} s"
+                self.needs_home = tracker.left_rest
+                self._emit("watchdog", step=i + 1, seconds=round(now - t0, 1))
+                break
+            stalled = ((not tracker.left_rest and now - seg_start > stall_leave)
+                       or (tracker.left_rest and tracker.seconds_in_phase(now) > stall_phase))
+            if stalled and tracker.phase in ("RELEASE", "RETURN"):
+                # The pill is already let go. Restarting the policy with the same target could
+                # send the arm into the now empty hole again (seen in v1). The job is done:
+                # bring the arm home smoothly instead.
+                self._emit("finish_home", step=i + 1, phase=tracker.phase)
+                ok = self._home_inline()
+                res.outcome = "done" if ok else "needs_home"
+                res.note = "back home by smooth return (the policy did not finish the way back)"
+                self.needs_home = not ok
+                break
+            if stalled:
+                if res.restarts >= retries:
+                    self._end_segment()
+                    res.outcome = "stalled"
+                    res.note = (f"did not leave rest after {res.restarts} restarts" if not tracker.left_rest
+                                else f"stuck in phase {tracker.phase}")
+                    self.needs_home = tracker.left_rest
+                    self._emit("stalled", step=i + 1, phase=tracker.phase, restarts=res.restarts)
+                    break
+                res.restarts += 1
+                self._emit("restart", step=i + 1, phase=tracker.phase, restart=res.restarts)
+                self._end_segment()
+                self._start_segment()            # fresh policy state, same target, no reload
+                seg_start = time.monotonic()
+                tracker.last_change = seg_start
+        res.seconds = round(time.monotonic() - t0, 2)
+        res.pill_held = tracker.pill_held()
+        res.events = [e.__dict__ for e in tracker.events]
+        self._emit("move_done", step=i + 1, of=n, hole=hole, bin=bin_, outcome=res.outcome,
+                   seconds=res.seconds, pill_held=res.pill_held, restarts=res.restarts)
+        return res
+
+    # ------------------------------------------------------------- safety --
+    def estop(self, reason: str = "") -> None:
+        """Stop the arm NOW (it holds its position). Callable from any thread."""
+        self._estop.set()
+        if self.controller is not None:
+            self.controller.end_segment()
+        self.state.update(state="estop")
+        self._emit("estop", reason=reason)
+
+    def _home_inline(self, timeout: float = 15.0) -> bool:
+        """Smooth 3 s return to the start pose; keeps the emergency-stop state as it is."""
+        estop = self._estop.is_set()
+        ok = self.go_home(timeout)
+        if estop:
+            self._estop.set()
+        return ok
+
+    def go_home(self, timeout: float = 15.0) -> bool:
+        """Move back to the start pose (slowly, 3 s) and clear the emergency stop."""
+        if self.controller is None:
+            return False
+        self._end_segment()
+        while not self._rollout_events.empty():
+            self._rollout_events.get_nowait()
+        self.controller.reset()
+        ok = False
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            try:
+                ev, _ = self._rollout_events.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if ev in ("reset_done", "reset_skipped"):
+                ok = True
+                break
+            if ev == "reset_failed":
+                break
+        if ok:
+            self._estop.clear()
+            self.needs_home = False
+            self.state.update(state="idle", phase="", target="")
+        self._emit("home", ok=ok)
+        return ok
+
+    def recover(self) -> bool:
+        """Rebuild after an inference-engine failure: close (slow return home), load again."""
+        self.reloads = getattr(self, "reloads", 0) + 1
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            log.exception("close during recover failed")
+        self.needs_home = False
+        self._estop.clear()
+        try:
+            self.load()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.exception("reload failed")
+            self.state.update(state="failed", note=str(exc))
+            return False
+
+    def status(self) -> Dict[str, Any]:
+        tr = self._tracker
+        out = dict(self.state)
+        if tr is not None:
+            out.update(phase=tr.phase, away=round(tr.last_away, 1), gripper=round(tr.last_gripper, 1))
+        return out
+
+    def health(self) -> Dict[str, Any]:
+        return parse_health(self.tap.health() if self.tap else [])
+
+    def close(self) -> None:
+        """Stop the controller, go home (if configured) and disconnect."""
+        if self.controller is not None:
+            try:
+                self._end_segment()
+                self.controller.stop()
+                if self._serve_thread is not None:
+                    self._serve_thread.join(timeout=10)
+            finally:
+                try:
+                    self.strategy.teardown(self.ctx)
+                finally:
+                    self._parent.set()
+        if self.tap is not None:
+            logging.getLogger("lerobot").removeHandler(self.tap)
+        self.loaded = False
+        self.state.update(state="closed")
+
+
+class PersistentArm:
+    """The agent's arm (same interface as v1's lerobot_cli.Arm), backed by ONE loaded runtime."""
+
+    def __init__(self, cfg: Dict[str, Any], runtime: VLARuntime) -> None:
+        self.cfg = cfg
+        self.runtime = runtime
+        self.last: Optional[MoveResult] = None
+
+    def prompt(self, color: Optional[str], hole: str, bin_: int) -> str:
+        return str(self.cfg["vla"]["prompt"]).format(color=color or "", hole=hole, bin=bin_)
+
+    def ready(self) -> Optional[str]:
+        """None if the arm can be used, else a spoken reason."""
+        st = self.runtime.state.get("state")
+        if not self.runtime.loaded:
+            return "My arm is not ready yet."
+        if st == "estop":
+            return "The emergency stop is active. Tell me to go home first."
+        if self.runtime.needs_home:
+            return "My arm stopped away from its rest pose. Tell me to go home first."
+        return None
+
+    def move(self, color: Optional[str], hole: str, bin_: int) -> int:
+        self.last = self.runtime.move(hole, int(bin_))
+        return 0 if self.last.ok else 1
+
+
+def _make_controller(base):
+    """RolloutController + end_segment(): stop the policy but HOLD the pose (no trip home).
+
+    LeRobot's reset() always drives the arm back to its start pose. For a stall
+    restart, an emergency stop and the switch between two pills we only want to
+    end the run segment; the segment end then holds the last commanded pose.
+    This mirrors RolloutController.reset() without the reset request.
+    """
+    class ArmController(base):
+        def end_segment(self) -> bool:
+            with self._control_lock:
+                if self._stopped.is_set() or self._stop_requested.is_set():
+                    return False
+                self._start_requested.clear()
+                self._ctx.policy.inference.stop_autosteer()
+                self._ctx.policy.inference.pause()
+                self._segment_stop.set()
+                self._wake.set()
+                return True
+    return ArmController

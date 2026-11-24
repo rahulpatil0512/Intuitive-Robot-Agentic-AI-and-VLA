@@ -27,6 +27,7 @@ recordings/*
 !recordings/.gitkeep
 data/*.png
 data/*.jpg
+data/*.npz
 data/episode_plan_*.csv
 data/recording_progress_*.json
 *.safetensors
@@ -50,6 +51,8 @@ config_old.yaml
 __pycache__/
 .pytest_cache/
 *.pyc
+*.egg-info/
+build/
 .ipynb_checkpoints/
 
 # --- keep empty folders ---

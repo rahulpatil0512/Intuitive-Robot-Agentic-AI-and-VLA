@@ -179,8 +179,15 @@ def grab_frame(cfg: Dict[str, Any], source: Any = None):
 
 # ------------------------------------------------------------------ eyes ---
 class Eyes:
-    def __init__(self, cfg: Dict[str, Any], vlm: Any = None) -> None:
+    def __init__(self, cfg: Dict[str, Any], vlm: Any = None, frame_source: Any = None) -> None:
+        """frame_source: optional function returning the newest BGR overhead picture.
+
+        Used by the v2 runtime: the robot owns the cameras (only one program may
+        open a camera on Windows), so the eyes take its pictures instead of
+        opening camera 0 themselves.
+        """
         self.cfg, self.vlm = cfg, vlm
+        self.frame_source = frame_source
         self.map = SceneMap(cfg)
         self.ready = self.map.load()
         self.out_dir = self.map.path.parent
@@ -219,7 +226,10 @@ class Eyes:
             raise RuntimeError("The scene is not set up yet. Run:  python main.py setup-scene")
         import cv2
         import numpy as np
-        img = grab_frame(self.cfg, source)
+        if source is None and self.frame_source is not None:
+            img = self.frame_source()
+        else:
+            img = grab_frame(self.cfg, source)
         thr = float(self.cfg["perception"].get("occupied_diff", 22))
         ref = cv2.imread(str(self.map.empty_image)) if self.map.empty_image.exists() else None
         if ref is not None and ref.shape != img.shape:

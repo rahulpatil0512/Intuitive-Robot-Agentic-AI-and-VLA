@@ -21,6 +21,13 @@
     python main.py move --color red --bin 2     one pick-and-place, no voice
     python main.py chat               type to the robot      (add --sim to test without robot)
     python main.py voice              speak to the robot     (add --sim to test without robot)
+
+  V2 RUNTIME (conda env robot_v2, LeRobot 0.7: model loaded ONCE, no reload between pills)
+    python main.py runtime-test --mock          whole runtime at the desk, no arm
+    python main.py runtime-test --steps "top left:1, top right:2, bottom left:1"   on the arm
+    python main.py phase-check        offline: phase tracker on the recorded episodes
+    python main.py gpu-report         measure GPU memory and speed of every model
+    python main.py make-mock-frames   camera pictures for --mock (from a recording)
 """
 from __future__ import annotations
 
@@ -42,10 +49,84 @@ SAFETY = ("Before the arm moves: table clear, bins empty, arm in its rest pose, 
           "one hand near the power switch.")
 
 
+def ask_arm_moves(what: str = "") -> bool:
+    """The rule: before the arm moves, ask and wait for a yes."""
+    print("\n" + SAFETY)
+    if what:
+        print(what)
+    return input("Ready? Arm will move. Type y and ENTER: ").strip().lower() in ("y", "yes")
+
+
+def persistent(cfg) -> bool:
+    from robot.runtime import use_persistent
+    try:
+        return use_persistent(cfg)
+    except RuntimeError as exc:
+        print(f"[ERROR] {exc}")
+        raise
+
+
+def make_runtime(cfg, mock=False, policy=None, quiet=False):
+    """Load the v2 runtime once: policy + arm (or mock) + warm-up. Prints what takes how long."""
+    from robot.gpu_plan import plan
+    from robot.runtime import VLARuntime
+
+    def on_event(kind, d):
+        if quiet:
+            return
+        if kind == "phase":
+            print(f"   [arm] step {d['step']}: {d['phase']:<8} after {d['t']:5.1f} s   gripper {d['gripper']}")
+        elif kind == "move_started":
+            print(f"   [arm] step {d['step']} of {d['of']}: {d['hole']} -> bin {d['bin']}"
+                  + ("   (switching while moving)" if d.get("continuing") else ""))
+        elif kind == "move_done":
+            print(f"   [arm] step {d['step']}: {d['outcome']} in {d['seconds']} s"
+                  f"   pill in gripper: {d['pill_held']}   restarts: {d['restarts']}")
+        elif kind in ("restart", "stalled", "watchdog", "estop", "home", "finish_home", "recover"):
+            print(f"   [arm] {kind.upper()}: { {k: v for k, v in d.items() if k != 'time'} }")
+
+    dev = plan(cfg)["devices"]["vla"] if cfg.get("gpus") else "cuda"
+    rt = VLARuntime(cfg, mock=mock, policy_path=policy, on_event=on_event, device=dev,
+                    log_dir=resolve("logs"))
+    print(f"Loading the VLA once ({'MOCK arm, no hardware' if mock else 'real arm'}, device {dev}) ...")
+    t = rt.load()
+    print(f"  loaded in {t['total_load_s']} s  (policy + connect {t['load_policy_and_connect_s']} s, "
+          f"warm-up {t.get('warmup_s', 0)} s, inferences {t.get('warmup_inferences_ms')} ms)")
+    if t.get("vla_gpu"):
+        print(f"  VLA GPU: {t['vla_gpu']}, {t.get('vla_gpu_mem_mib')} MiB for the model")
+    return rt
+
+
+def parse_steps(text: str, cfg):
+    """'top left:1, bottom right:2' -> [('top left', 1), ('bottom right', 2)]"""
+    holes = [h.lower() for h in cfg["scene"]["holes"]]
+    out = []
+    for part in (text or "").split(","):
+        if not part.strip():
+            continue
+        hole, _, b = part.rpartition(":")
+        hole = hole.strip().lower()
+        if hole not in holes or not b.strip().isdigit():
+            raise ValueError(f"Bad step '{part.strip()}'. Use e.g. \"top left:1\". Holes: {holes}")
+        out.append((hole, int(b)))
+    return out
+
+
 def make_models(cfg):
+    if cfg.get("_v2") and cfg.get("gpus") and (cfg["gpus"] or {}).get("manage_ollama", True):
+        # v2: each model on the Ollama server of its GPU (config.yaml gpus)
+        from robot.gpu_plan import model_url
+        return Ollama(cfg["llm"], base_url=model_url(cfg, "llm")), Ollama(cfg["vlm"], base_url=model_url(cfg, "vlm"))
     llm = Ollama(cfg["llm"])
     vlm = Ollama(cfg["vlm"], base_url=cfg["llm"].get("base_url"))
     return llm, vlm
+
+
+def overhead_frame(cfg, runtime):
+    """The newest overhead picture from the robot's own camera (BGR for OpenCV)."""
+    import cv2
+    name = str(cfg["cameras"].get("overhead_name", "camera1"))
+    return lambda: cv2.cvtColor(runtime.robot.latest_frame(name), cv2.COLOR_RGB2BGR)
 
 
 # ------------------------------------------------------------------ setup ---
@@ -67,7 +148,27 @@ def cmd_check(cfg) -> int:
                   f"of '{cmd[0]} --help'.")
         else:
             print(f"  [ OK ] {label}: found, all options known")
-    llm, vlm = make_models(cfg)
+    if cfg.get("_v2"):
+        from robot.gpu_plan import gpu_memory, plan
+        from robot.runtime import import_plugin, lerobot_version, persistent_available
+        ok = persistent_available()
+        print(f"  [{' OK ' if ok else 'FAIL'}] Runtime: persistent, LeRobot "
+              f"{'.'.join(map(str, lerobot_version()))} (model loaded once)")
+        try:
+            plug = import_plugin()
+            print(f"  [ OK ] Robot plugin so101_target ({plug.__file__})")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [FAIL] Robot plugin so101_target: {exc}")
+        p = plan(cfg)
+        print(f"  [ OK ] GPU plan: VLA GPU {p['gpus']['vla']}, Whisper GPU {p['gpus']['whisper']}, "
+              f"LLM GPU {p['gpus']['llm']} ({p['ollama_urls']['llm']}), "
+              f"VLM GPU {p['gpus']['vlm']} ({p['ollama_urls']['vlm']})")
+        for gm in gpu_memory():
+            print(f"         GPU {gm['index']}: {gm['used_mib']} / {gm['total_mib']} MiB used now")
+    else:
+        print("  [ OK ] Runtime: v1 (one lerobot-rollout process per pick)")
+    llm = Ollama(cfg["llm"])                       # pulled models are shared by all Ollama servers
+    vlm = Ollama(cfg["vlm"], base_url=cfg["llm"].get("base_url"))
     for label, model in (("LLM (understands you)", llm), ("VLM (looks at the table)", vlm)):
         st = model.status()
         print(f"  [{' OK ' if st == 'ok' else 'WARN'}] {label} {model.model}: {st}")
@@ -258,6 +359,12 @@ def cmd_train(cfg, resume, dry) -> int:
 # -------------------------------------------------------------------- use ---
 def build_agent(cfg, voice, sim):
     from robot.agent import Agent, SimArm, SimEyes
+    closers = []
+    if sim is None and cfg.get("_v2"):
+        from robot.gpu_plan import OllamaServers
+        servers = OllamaServers(cfg)
+        print("Ollama servers per GPU:", servers.start())
+        closers.append(servers.stop)
     llm, vlm = make_models(cfg)
     for label, model in (("LLM", llm), ("VLM", vlm)):
         st = model.status()
@@ -273,6 +380,25 @@ def build_agent(cfg, voice, sim):
         eyes = SimEyes(layout)
         arm = SimArm(eyes)
         print(f"SIMULATION - no camera, no arm. Pretend table: {layout}")
+    elif cfg.get("_v2") and persistent(cfg):
+        # v2: load the VLA ONCE now (before the greeting); the robot owns the cameras.
+        from robot.estop import KeyStop
+        from robot.perception import Eyes
+        from robot.runtime import PersistentArm
+        if not ask_arm_moves("The arm moves only when you ask the robot to move a pill."):
+            raise RuntimeError("Not started: the arm needs your OK.")
+        rt = make_runtime(cfg)
+        closers.insert(0, rt.close)
+        eyes = Eyes(cfg, vlm, frame_source=overhead_frame(cfg, rt))
+        if not eyes.ready:
+            raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
+        arm = PersistentArm(cfg, rt)
+        key = str((cfg.get("runtime") or {}).get("estop_key", "esc"))
+        ks = KeyStop(key, rt.estop)
+        why = ks.start()
+        closers.insert(0, ks.stop)
+        print(f"Emergency stop: {key.upper()}" + (f" (NOT available: {why})" if why else "")
+              + ". The power switch always works.")
     else:
         from robot.perception import Eyes
         eyes = Eyes(cfg, vlm)
@@ -285,6 +411,7 @@ def build_agent(cfg, voice, sim):
                 vlm.unload()
         arm = Arm(cfg, before_move=free_gpu)
     agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"))
+    agent.closers = closers
     print(f"Agent engine: {agent.engine}")
     return agent
 
@@ -301,24 +428,31 @@ def cmd_dialog(cfg, voice_mode, sim) -> int:
     else:
         voice, ears = Silent(), None
     agent = build_agent(cfg, voice, sim)
-    print(SAFETY)
-    agent.greet()
-    while True:
-        try:
-            if ears is not None:
-                print("\n[listening - speak now]")
-                text = ears.listen()
-                if not text:
-                    continue
-                print(f"you  > {text}")
-            else:
-                text = input("\nyou  > ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print()
-            voice.say("Goodbye.")
-            return 0
-        if not agent.handle(text):
-            return 0
+    try:
+        print(SAFETY)
+        agent.greet()
+        while True:
+            try:
+                if ears is not None:
+                    print("\n[listening - speak now]")
+                    text = ears.listen()
+                    if not text:
+                        continue
+                    print(f"you  > {text}")
+                else:
+                    text = input("\nyou  > ").strip()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                voice.say("Goodbye.")
+                return 0
+            if not agent.handle(text):
+                return 0
+    finally:
+        for close in getattr(agent, "closers", []):
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[WARN] while closing: {exc}")
 
 
 def cmd_move(cfg, color, bin_, hole, dry) -> int:
@@ -339,6 +473,20 @@ def cmd_move(cfg, color, bin_, hole, dry) -> int:
         hole = match[0].name
     prompt = arm.prompt(color, hole, bin_)
     print(f"Sentence for the VLA: {prompt}")
+    if cfg.get("_v2") and not dry and persistent(cfg):
+        if not ask_arm_moves(f"Move: {hole} hole -> bin {bin_}."):
+            return 0
+        rt = make_runtime(cfg)
+        try:
+            r = rt.move(hole, int(bin_))
+            print(f"\nResult: {r.outcome} in {r.seconds} s (left rest after {r.first_motion_s} s), "
+                  f"pill in gripper: {r.pill_held}")
+            if rt.state.get("state") in ("estop", "needs_home") and \
+                    input("ENTER = drive home slowly, n = leave it: ").strip().lower() != "n":
+                rt.go_home()
+        finally:
+            rt.close()
+        return 0
     policy = (lr.find_policy() or resolve("outputs") / "NO_MODEL_YET") if dry else None
     cmd = lr.rollout_cmd(prompt, policy, hole=hole, bin_=bin_)
     print("\n" + show(cmd) + "\n")
@@ -347,6 +495,67 @@ def cmd_move(cfg, color, bin_, hole, dry) -> int:
     print(SAFETY)
     input("Press ENTER to move the arm... ")
     return run(cmd)
+
+
+def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen) -> int:
+    """Phase 2 test: load ONCE, then several pick-and-places in a row, no reload."""
+    import json
+    import threading
+    import time as _time
+    if not persistent(cfg):
+        print("[ERROR] This needs LeRobot 0.7 (conda activate robot_v2).")
+        return 1
+    steps = parse_steps(steps_text or "top left:1, top right:2, bottom left:1", cfg)
+    switch = switch or str((cfg.get("runtime") or {}).get("switch_point", "rest"))
+    if frozen:
+        cfg.setdefault("runtime", {})["mock_frozen"] = True
+    ns = ((cfg.get("runtime") or {}).get("policy_overrides") or {}).get("num_steps")
+    print(f"\nPlan: {len(steps)} pick-and-places, switch point '{switch}', "
+          f"flow steps: {ns or 'as trained (10)'}:")
+    for n, (h, b) in enumerate(steps, 1):
+        print(f"  {n}. {h} hole -> bin {b}")
+    if not mock and not ask_arm_moves("Put a pill in each of these holes. Bins empty."):
+        print("Stopped. The arm did not move.")
+        return 0
+    rt = make_runtime(cfg, mock=mock, policy=policy)
+    from robot.estop import KeyStop
+    key = str((cfg.get("runtime") or {}).get("estop_key", "esc"))
+    ks = KeyStop(key, rt.estop)
+    why = ks.start()
+    print(f"Emergency stop: press {key.upper()}" + (f"  (NOT available: {why})" if why else "")
+          + ". The power switch always works.")
+    if estop_after:
+        threading.Timer(float(estop_after), rt.estop, args=("test timer",)).start()
+    t0 = _time.monotonic()
+    try:
+        results = rt.run_steps(steps, switch_point=switch)
+    except KeyboardInterrupt:
+        rt.estop("Ctrl+C")
+        results = rt.history[-len(steps):]
+    total = round(_time.monotonic() - t0, 1)
+    health = rt.health()
+    print(f"\n  {'step':<5}{'target':<26}{'result':<12}{'time':>7}{'first move':>12}{'restarts':>10}  pill")
+    for n, r in enumerate(results, 1):
+        fm = "-" if r.first_motion_s is None else f"{r.first_motion_s:.1f} s"
+        print(f"  {n:<5}{r.hole + ' -> bin ' + str(r.bin):<26}{r.outcome:<12}{r.seconds:>6.1f}s{fm:>12}"
+              f"{r.restarts:>10}  {r.pill_held}")
+    print(f"\n  all steps: {total} s, model loaded once (no reload between pills)")
+    print(f"  control loop: {health['loop_hz']} Hz (30 = on time)   policy turnaround: "
+          f"{health['turnaround_ms']} ms (worst {health['turnaround_worst_ms']})   starved ticks: "
+          f"{health['starved_ticks']}")
+    out = resolve("logs") / f"runtime_test_{_time.strftime('%Y%m%d_%H%M%S')}.json"
+    out.write_text(json.dumps({"mock": mock, "switch": switch, "timings": rt.timings, "health": health,
+                               "total_s": total, "results": [r.__dict__ for r in results]},
+                              indent=2, default=str), encoding="utf-8")
+    print(f"  details: {out}")
+    if rt.state.get("state") in ("estop", "needs_home"):
+        if mock or input("The arm stopped away from rest. ENTER = drive it home slowly (3 s), "
+                         "n = leave it: ").strip().lower() != "n":
+            print("  going home:", "ok" if rt.go_home() else "FAILED")
+    ks.stop()
+    print("Closing (the arm goes back to its start pose, then torque off)...")
+    rt.close()
+    return 0
 
 
 def cmd_make_target_dataset(cfg, src) -> int:
@@ -377,6 +586,12 @@ def cmd_test_vla(cfg, policy, only_hole) -> int:
     out = resolve("logs") / f"vla_test_{model.parent.name}_{_time.strftime('%Y%m%d_%H%M%S')}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
+    rt = None
+    if cfg.get("_v2") and persistent(cfg):
+        # v2: the model is loaded ONCE for all tests (v1 loaded it again for every test)
+        if not ask_arm_moves("The arm moves once per test, after you press ENTER."):
+            return 0
+        rt = make_runtime(cfg, policy=str(model))
     for n, (hole, bin_) in enumerate(pairs, 1):
         print(f"--- Test {n} of {len(pairs)}:  {hole.upper()} hole -> BIN {bin_} ---")
         if input("ENTER = run   s = skip   q = quit : ").strip().lower() in ("q", "s"):
@@ -384,16 +599,29 @@ def cmd_test_vla(cfg, policy, only_hole) -> int:
                 break
             continue
         t0 = _time.time()
-        code = run(lr.rollout_cmd(arm.prompt(None, hole, bin_), hole=hole, bin_=bin_))
+        extra = {}
+        if rt is not None:
+            r = rt.move(hole, bin_)
+            code = 0 if r.ok else 1
+            extra = {"runtime_outcome": r.outcome, "left_rest_s": r.first_motion_s,
+                     "restarts": r.restarts, "pill_in_gripper": r.pill_held}
+            print(f"   runtime: {r.outcome}, left rest after {r.first_motion_s} s, pill in gripper: {r.pill_held}")
+            if rt.state.get("state") in ("estop", "needs_home"):
+                input("The arm stopped away from rest. ENTER = drive it home slowly: ")
+                rt.go_home()
+        else:
+            code = run(lr.rollout_cmd(arm.prompt(None, hole, bin_), hole=hole, bin_=bin_))
         secs = round(_time.time() - t0, 1)
         print("What happened?  1 = correct hole AND bin   2 = correct hole, missed the pill")
         answer = input("               3 = wrong hole           4 = wrong bin          : ").strip()
         result = {"1": "success", "2": "missed_grasp", "3": "wrong_hole", "4": "wrong_bin"}.get(answer, "other")
-        rows.append({"hole": hole, "bin": bin_, "result": result, "seconds": secs, "exit_code": code})
+        rows.append({"hole": hole, "bin": bin_, "result": result, "seconds": secs, "exit_code": code, **extra})
         with open(out, "w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
+    if rt is not None:
+        rt.close()
     ok = sum(r["result"] == "success" for r in rows)
     print(f"\nResult: {ok} of {len(rows)} successful ({100 * ok / max(1, len(rows)):.0f} %)")
     for r in rows:
@@ -427,12 +655,27 @@ def main() -> int:
     sp = sub.add_parser("check-model")
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
     sp.add_argument("--episodes", type=int, default=16)
+    sp.add_argument("--num-steps", type=int, default=0, help="flow-matching steps (0 = as trained, 10)")
     sp = sub.add_parser("test-vla")
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
     sp.add_argument("--hole", default="", help="test only this hole")
     sp = sub.add_parser("train")
     sp.add_argument("--resume", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
+    sp = sub.add_parser("runtime-test", help="v2: load once, several moves in a row")
+    sp.add_argument("--mock", action="store_true", help="no arm: pretend motors + recorded pictures")
+    sp.add_argument("--steps", default="", help='e.g. "top left:1, top right:2, bottom left:1"')
+    sp.add_argument("--switch", default="", choices=["", "rest", "release"])
+    sp.add_argument("--estop-after", type=float, default=0, help="test: emergency stop after N seconds")
+    sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
+    sp.add_argument("--frozen", action="store_true", help="mock test: motors ignore commands (stall test)")
+    sp.add_argument("--num-steps", type=int, default=0, help="flow-matching steps (0 = config / as trained)")
+    sp = sub.add_parser("make-mock-frames")
+    sp.add_argument("--episode", type=int, default=0)
+    sp.add_argument("--seconds", type=float, default=8)
+    sub.add_parser("phase-check")
+    sp = sub.add_parser("gpu-report", help="measure GPU memory and speed of every model")
+    sp.add_argument("--skip", default="", help="comma list of parts to skip: vla,llm,vlm,whisper,load")
     sp = sub.add_parser("move")
     sp.add_argument("--color", default=None)
     sp.add_argument("--bin", type=int, required=True)
@@ -446,7 +689,31 @@ def main() -> int:
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
     cfg = load_config(args.config)
+    from robot.runtime import lerobot_version
+    if lerobot_version() >= (0, 7):
+        # env robot_v2: put each model on its GPU (config.yaml gpus) BEFORE PyTorch starts.
+        # (lerobot_version() only reads package metadata: it does not import PyTorch.)
+        from robot.gpu_plan import apply_process_env
+        apply_process_env(cfg)
+        cfg["_v2"] = True
     try:
+        if args.cmd == "runtime-test":
+            if args.num_steps:
+                cfg.setdefault("runtime", {}).setdefault("policy_overrides", {})
+                cfg["runtime"]["policy_overrides"] = {**(cfg["runtime"]["policy_overrides"] or {}),
+                                                      "num_steps": args.num_steps}
+            return cmd_runtime_test(cfg, args.mock, args.steps, args.switch, args.estop_after,
+                                    args.policy or None, args.frozen)
+        if args.cmd == "make-mock-frames":
+            from robot.mock_frames import make
+            print("Saved:", make(cfg, args.episode, args.seconds))
+            return 0
+        if args.cmd == "phase-check":
+            from robot.phase_check import main_from_config as phase_check
+            return phase_check(cfg)
+        if args.cmd == "gpu-report":
+            from robot.gpu_report import main_from_config as gpu_report
+            return gpu_report(cfg, [s.strip() for s in args.skip.split(",") if s.strip()])
         if args.cmd == "check":
             return cmd_check(cfg)
         if args.cmd == "setup-voice":
@@ -478,7 +745,7 @@ def main() -> int:
             return check_labels(cfg)
         if args.cmd == "check-model":
             from robot.check_model import main_from_config as check_model
-            return check_model(cfg, args.policy, args.episodes)
+            return check_model(cfg, args.policy, args.episodes, args.num_steps)
         if args.cmd == "test-vla":
             return cmd_test_vla(cfg, args.policy, args.hole)
         if args.cmd == "chat":

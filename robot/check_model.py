@@ -25,7 +25,7 @@ STATE, ACTION = "observation.state", "action"
 
 
 def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[str], n_bins: int,
-              episodes: int = 16, device: str = "cuda") -> Dict[str, Any]:
+              episodes: int = 16, device: str = "cuda", overrides: Dict[str, Any] = None) -> Dict[str, Any]:
     import numpy as np
     import torch
     from lerobot.configs.policies import PreTrainedConfig
@@ -36,6 +36,9 @@ def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[s
         device = "cpu"
     cfg = PreTrainedConfig.from_pretrained(str(policy_path))
     cfg.device = device
+    for k, v in (overrides or {}).items():       # e.g. {"num_steps": 5} (speed tests)
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
     policy = get_policy_class(cfg.type).from_pretrained(str(policy_path), config=cfg)
     policy.to(device).eval()
     pre, _post = make_pre_post_processors(cfg, pretrained_path=str(policy_path),
@@ -98,10 +101,10 @@ def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[s
                          "model_chose": f"{best[0]} -> bin {best[1]}", "ok": best == true_t})
     return {"accuracy": hits / max(1, tries), "tries": tries, "state_size": state_size,
             "target_effect": float(np.mean(effects)) if effects else 0.0, "rows": rows,
-            "device": device}
+            "device": device, "num_steps": getattr(cfg, "num_steps", None)}
 
 
-def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16) -> int:
+def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16, num_steps: int = 0) -> int:
     from robot.config import resolve
     from robot.lerobot_cli import LeRobot
     lr = LeRobot(cfg)
@@ -112,7 +115,9 @@ def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16) 
     print(f"Model  : {path}\nDataset: {lr.root}\nRunning (a few minutes)...\n")
     r = run_check(Path(path), lr.root, lr.repo_id, list(cfg["scene"]["holes"]),
                   int(cfg["scene"]["bins"]), episodes=episodes,
-                  device=str(cfg["training"].get("device", "cuda")))
+                  device=str(cfg["training"].get("device", "cuda")),
+                  overrides={"num_steps": num_steps} if num_steps else None)
+    print(f"  flow-matching steps (num_steps): {r.get('num_steps')}")
     for row in r["rows"]:
         print(f"  episode {row['episode']:>3}  true: {row['true']:<26} model: {row['model_chose']:<26}"
               f"{'ok' if row['ok'] else 'WRONG'}")

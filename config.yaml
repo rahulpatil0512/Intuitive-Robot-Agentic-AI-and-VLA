@@ -90,8 +90,63 @@ vla:
   auto_stop_min_s: 6          # never stop before this many seconds
   duration_s: 60              # hard time limit for one pick-and-place
   retries: 1                  # try again once if the pill is still in its hole
-  free_gpu_before_move: true  # unload Ollama models so the VLA has GPU memory
+  free_gpu_before_move: true  # v1 only (env gpu). The v2 runtime keeps every model loaded.
   extra_args: []             # e.g. ["--inference.type=rtc"]
+  # Arm phases (robot/arm_phases.py), measured on the 48 recordings: python main.py phase-check
+  phases:
+    leave: 15          # degrees away from rest = the arm left its rest pose
+    back: 8            # degrees: back in the rest pose
+    hold_s: 1.0        # ... for this long = move finished
+    open_above: 10     # gripper opened = 10 above its rest value (about 2.6)
+    closed_below: 8.5  # gripper closed again
+    pill_above: 3.0    # closed but still 3 above rest = a pill is in it (about 9 with pill, 3 without)
+    release_rise: 3.0  # release = gripper opens 3 above its value while carrying
+
+# ------------------------------------------- persistent runtime (env robot_v2) --
+# Used with LeRobot 0.7+ (env robot_v2). Env gpu (LeRobot 0.6.2) keeps the v1 way.
+runtime:
+  mode: auto              # auto | persistent | subprocess (= v1: one lerobot-rollout per pick)
+  inference: rtc          # rtc = next chunk is computed while the arm moves | sync
+  rtc:
+    execution_horizon: 10
+    max_guidance_weight: 10.0
+  queue_threshold: 30
+  # If the next action chunk is late, the arm HOLDS its position for up to this long
+  # instead of failing (LeRobot's default 1 s made the engine fail under load, Phase 2 test).
+  starvation_grace_s: 3.0
+  auto_recover: true      # engine failed anyway -> reload once (about 17 s), tell the user, retry
+  fps: 30
+  warmup: true            # one inference before the greeting, so the first move starts at once
+  warmup_inferences: 2
+  # When does the arm switch to the next pill?  rest = after it is back in the rest pose
+  # (safe, like the training data). release = right after it let go of the pill over the
+  # bin (faster, but the model never saw that in training: test it first, Phase 5).
+  switch_point: rest
+  # Stall detector. The current model waits about 9 s at rest before it moves (it learned
+  # that from the recordings), so stall_leave_s must stay well above 9 until Phase 5.
+  stall_leave_s: 20       # not left the rest pose after this -> restart the policy (no reload)
+  stall_phase_s: 25       # no new phase for this long -> restart the policy
+  stall_retries: 2        # restarts per move, then stop and say so
+  watchdog_s: 180         # SAFETY ONLY: hard stop if one move takes longer than this
+  estop_key: esc          # this key stops the arm at once (it holds its position)
+  health_log_s: 5         # LeRobot health line (loop Hz, latency) into logs/runtime_*.log
+  return_home_on_exit: true
+  policy_overrides: {}    # e.g. {num_steps: 5} (Phase 5 speed tests)
+  mock: false             # true = no arm, pretend motors (python main.py runtime-test --mock)
+  mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
+
+# ---------------------------------------------------------------- GPUs --
+# Numbers as in nvidia-smi. This PC: 4 x RTX 2080 Ti, but only GPU 0 and 1 work
+# (2 cards show Windows error code 43). GPU 0 also drives the screens.
+# Measured plan: python main.py gpu-report  (see PHASE2_REPORT.md)
+gpus:
+  vla: 1                  # smolVLA (1.2 GB)
+  whisper: 0              # speech to text, medium (2 GB). "cpu" = no GPU
+  llm: 0                  # Ollama text model (4.5 GB). Used while the arm moves -> not on the VLA's GPU
+  vlm: 1                  # Ollama vision model (5.1 GB). Only on demand -> may share with the VLA
+  manage_ollama: true     # start one Ollama server per GPU (your normal Ollama is not changed)
+  ollama_ports: {0: 11435, 1: 11436}
+  ollama_max_models: 2
 
 # ------------------------------------------------------------ agent (brain) --
 agent:
