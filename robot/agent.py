@@ -54,6 +54,7 @@ class Agent:
         self.pending: Optional[Dict[str, Any]] = None     # an open question to the user
         self.last_why = ""
         self.last_move = ""
+        self.last_bin: Optional[int] = None                # bin of the last move ("now the blue one")
         self.busy = False                                  # True while a sentence is handled
         self.last_heard = ""
         self.last_said = ""
@@ -167,7 +168,7 @@ class Agent:
         heard = llm_understand(self.llm, text, self.n_holes, self.n_bins, context)
         state["trace"]["llm"] = None if heard is None else {
             "intent": heard["intent"], "moves": [i.brief() for i in heard["items"]]}
-        result = combine(p, heard, self.n_bins)
+        result = combine(p, heard, self.n_bins, self.last_bin)
         state["intent"], state["items"] = result["intent"], result["items"]
         state["trace"]["intent"] = result["intent"]
 
@@ -391,6 +392,7 @@ class Agent:
                 break
             results.append({**s, "outcome": outcome})
             self.last_move = f"moved the {s['color']} pill to bin {s['bin']} ({outcome})"
+            self.last_bin = s["bin"]
             if outcome == "done":
                 self._say(state, f"Done. The {s['color']} pill is in bin {s['bin']}.")
             elif outcome == "dropped?":

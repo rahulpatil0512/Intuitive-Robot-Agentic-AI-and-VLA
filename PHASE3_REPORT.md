@@ -188,6 +188,43 @@ Tests after the fixes: **robot_v2: 73 passed, 1 skipped. gpu: 71 passed, 3 skipp
 New tests: plural = all, wrong bin number keeps the question, the "not found" sentence, the bin check
 over several pictures, the white-pill sentences.
 
+## Update after retest 2 (26 Nov, 13:51 to 13:58)
+
+Logs: `session_20261126_135105.jsonl` (sim), `session_20261126_135611.jsonl` (arm),
+`trace_20261126_135547_move01/02_*.csv`, `runtime_20261126_135547.log`.
+
+| Check | Result |
+|---|---|
+| "put the red pills in bin 2" on the arm (2 red pills) | OK. No "which one". Both pills moved, both "done". |
+| Bin check after each move | OK. No false "cannot see it". `bin_px` red in bin 2: 0 -> 148 -> 359. |
+| "...red pill in the bottom right hole in bin 1" (sim) | OK. Names the hole and what is in each hole. |
+| "put green bottom left" (sim) | **Bug.** It moved the pill to bin 1 without asking. See below. Fixed. |
+| Loop timing (runtime log) | 29.9 Hz, 0 ticks over budget, 0 starved. |
+
+**Bug: the LLM chose a bin nobody said.** Rules read `green->bin None`, the LLM answered
+`green->bin 1`, and `combine()` used the LLM's bin to fill the gap. The gap filling exists for
+"now the blue pill" (= the same bin as before), but here nothing had moved yet, so bin 1 was a pure
+guess. Fix (`robot/language.py`, `robot/agent.py`): a bin from the LLM is now used only when
+(a) the sentence points at a bin ("bin", "box", "same", "again", "there", a bin number, or a lone
+"left"/"right" without top/bottom), or (b) it is the bin of the last move. Otherwise the robot asks
+"which bin?". The LLM can no longer move a pill to a bin you did not choose.
+
+**The wait before the pick, retest 2:**
+
+| move | REACH after |
+|---|---|
+| 1. top left -> bin 2 (first move) | 3.7 s |
+| 2. bottom right -> bin 2 (right after move 1) | **17.2 s** |
+
+The trace of move 2 shows the same picture as on 26 Nov morning: 17 s at rest with small changing
+targets (shoulder lift 0.6 to 14 degrees in short bursts, elbow 0 to -14). That is the shaking.
+My earlier guess ("a move right after another move starts faster") is **wrong**: here the move
+right after another one was the slow one. The wait looks random (1.8 s to 18.3 s over 6 moves).
+Cause and fix stay the same: the learned wait at rest, fixed by retraining in Phase 5.
+
+Tests after this fix: **robot_v2: 74 passed, 1 skipped. gpu: 72 passed, 3 skipped.**
+New test: `test_llm_must_not_guess_a_bin`, plus new cases in `test_combine_agree_disagree_and_free_wording`.
+
 ## Your robot test
 
 ```
@@ -246,9 +283,12 @@ A screenshot of the window helps too.
    it talks". Barge-in, an always-on microphone during moves and a spoken "stop" come in **Phase 4**.
 5. ~~In text mode (`chat`) an announcement can be printed while you type.~~ Fixed (26 Nov): a fresh
    `you  >` line is printed after it.
-8. The long, shaky wait before some picks (up to 18 s): learned from the recordings, fixed in Phase 5.
-9. Bin check after a move: one false "I cannot see it in bin 2" on 26 Nov. Now median of 8 pictures
-   and logged numbers (`bin_px`). Please tell me if it happens again.
+8. The long, shaky wait before some picks (1.8 to 18.3 s over 6 moves, random): learned from the
+   recordings, fixed in Phase 5.
+9. Bin check after a move: one false "I cannot see it in bin 2" on 26 Nov morning. Now median of 8
+   pictures and logged numbers (`bin_px`). Retest 2: correct on both moves.
+10. Fixed in retest 2: the LLM could fill in a bin nobody said. A sentence with no bin and no move
+   before now always gets "which bin?". Please check once with `chat --sim`: `put green bottom left`.
 6. The window runs at ~13 instead of 15 pictures per second (Tk).
 7. Still open from Phase 2: close only the gripper once after connect, before the first pick? (Needs your OK.)
 

@@ -93,6 +93,10 @@ class Parsed:
     cancel: bool = False
     describe: bool = False
     explain: bool = False
+    bin_hint: bool = False          # the sentence points at a bin ("bin", "same", "left", ...)
+
+
+_BIN_HINT_RE = re.compile(rf"\b(?:{_BIN_WORDS}|same|again|there|too|also|other)\b")
 
 
 def normalise(text: str) -> str:
@@ -201,6 +205,8 @@ def parse(text: str) -> Parsed:
              if w not in ("the", "bin", "number", "please", "in", "into", "a", "um", "uh")]
     if len(words) == 1:
         p.bare = _NUM.get(words[0], _HOMOPHONES.get(words[0]))
+    # "bottom left" is a hole; a lone "left"/"right" may mean a bin side
+    p.bin_hint = bool(p.bins or p.bare or _BIN_HINT_RE.search(t) or p.where in ("left", "right"))
     return p
 
 
@@ -249,8 +255,12 @@ def llm_understand(llm: Any, text: str, n_holes: int, n_bins: int,
             "reply": str(data.get("reply") or "").strip()}
 
 
-def combine(p: Parsed, llm: Optional[Dict[str, Any]], n_bins: int) -> Dict[str, Any]:
-    """Join both readers. Returns intent, items, reply, and a problem text if any."""
+def combine(p: Parsed, llm: Optional[Dict[str, Any]], n_bins: int,
+            last_bin: Optional[int] = None) -> Dict[str, Any]:
+    """Join both readers. Returns intent, items, reply, and a problem text if any.
+
+    A bin from the LLM is only used when the sentence points at a bin, or when it is
+    the bin of the last move ("now the blue pill"). Otherwise the robot asks."""
     out: Dict[str, Any] = {"intent": "chat", "items": [], "reply": "", "problem": ""}
     if p.stop:
         return {**out, "intent": "stop"}
@@ -273,6 +283,10 @@ def combine(p: Parsed, llm: Optional[Dict[str, Any]], n_bins: int) -> Dict[str, 
     if llm["intent"] in ("stop", "cancel", "describe") and not p.items:
         return {**out, "intent": llm["intent"]}
     l_items: List[Item] = [i for i in llm["items"] if i.bin is None or 1 <= i.bin <= n_bins]
+    if not p.bin_hint:
+        for li in l_items:
+            if li.bin != last_bin:
+                li.bin = None              # the LLM guessed a bin nobody said -> ask instead
     if llm["intent"] != "move" or not l_items:
         if p.items:
             return {**out, "intent": "move", "items": p.items}

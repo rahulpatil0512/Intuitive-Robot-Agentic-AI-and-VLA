@@ -72,8 +72,15 @@ def test_combine_agree_disagree_and_free_wording():
     assert free["intent"] == "move" and free["items"][0].color == "lavender"
     assert combine(parse("put red in bin 3"), None, 2)["intent"] == "say"
     assert combine(parse("hello"), llm_out("chat", reply="Hi!"), 2)["reply"] == "Hi!"
-    filled = combine(parse("now the blue pill"), llm_out(moves=[("blue", 1)]), 2)
+    filled = combine(parse("now the blue pill"), llm_out(moves=[("blue", 1)]), 2, last_bin=1)
     assert filled["items"][0].bin == 1          # "same bin" came from the LLM
+    # no bin said, nothing moved before: the LLM must not pick a bin
+    guess = combine(parse("put green bottom left"), llm_out(moves=[("green", 1)]), 2)
+    assert guess["intent"] == "move" and guess["items"][0].bin is None
+    guess = combine(parse("now the blue pill"), llm_out(moves=[("blue", 1)]), 2, last_bin=2)
+    assert guess["items"][0].bin is None
+    same = combine(parse("blue in the same one"), llm_out(moves=[("blue", 2)]), 2, last_bin=2)
+    assert same["items"][0].bin == 2
 
 
 # =============================================================== agent ====
@@ -527,3 +534,13 @@ def test_not_found_names_the_hole_and_what_is_there():
     assert not arm.moves
     assert mouth.lines[-1] == ("I do not see a red pill in the top left hole. I see a red pill in "
                                "the top right hole and a blue pill in the bottom left hole.")
+
+
+def test_llm_must_not_guess_a_bin():
+    """Retest 26 Nov: 'put green bottom left' went to bin 1 - the LLM had guessed it."""
+    llm = FakeLLM([{"intent": "move", "moves": [{"color": "green", "bin": 1}]}])
+    agent, arm, mouth, _ = make_agent(["", "", "green", ""], llm=llm)
+    agent.handle("put green bottom left")
+    assert not arm.moves and "which bin" in mouth.lines[-1].lower()
+    agent.handle("2")
+    assert arm.moves == [("green", "bottom left", 2)]
