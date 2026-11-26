@@ -103,6 +103,7 @@ class OllamaServers:
         self.cfg = cfg
         self.plan = plan(cfg)
         self.procs: Dict[int, subprocess.Popen] = {}
+        self._atexit = False
         self.log_dir = Path(__file__).resolve().parent.parent / "logs"
 
     def wanted(self) -> Dict[int, str]:
@@ -131,7 +132,11 @@ class OllamaServers:
             # By UUID: Ollama numbers identical cards differently from nvidia-smi (measured on
             # this PC: "0" put the models on nvidia-smi's GPU 1). A UUID is unambiguous.
             uuid = gpu_uuids().get(gpu, str(gpu))
+            # OLLAMA_VULKAN=0: this Ollama also uses Vulkan, which ignores CUDA_VISIBLE_DEVICES and
+            # sees BOTH cards. It then picked the card with the most free memory: measured 26 Nov,
+            # the "GPU 0" server put the LLM on GPU 1 (the VLA's card). CUDA only = the right card.
             env.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": uuid,
+                        "OLLAMA_VULKAN": "0",
                         "OLLAMA_HOST": host, "OLLAMA_KEEP_ALIVE": "-1",
                         "OLLAMA_MAX_LOADED_MODELS": str(int((self.cfg.get("gpus") or {}).get("ollama_max_models", 2))),
                         "OLLAMA_NUM_PARALLEL": "1"})
@@ -140,6 +145,12 @@ class OllamaServers:
             flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             self.procs[gpu] = subprocess.Popen([exe, "serve"], env=env, stdout=out, stderr=out,
                                                creationflags=flags)
+            if not self._atexit:
+                # safety net: a program that ends without calling stop() (an early return, an
+                # error) must not leave its servers running with the models on the GPUs
+                import atexit
+                atexit.register(self.stop)
+                self._atexit = True
             t0 = time.time()
             while time.time() - t0 < wait_s and not _alive(url):
                 time.sleep(0.3)

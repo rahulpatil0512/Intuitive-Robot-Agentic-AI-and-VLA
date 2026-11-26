@@ -425,3 +425,30 @@ def test_make_runtime_honours_config_mock(monkeypatch):
     main.make_runtime(cfg, quiet=True)
     main.make_runtime(cfg, mock=True, quiet=True)
     assert seen == [True, False, True]
+
+
+def test_runtime_soft_stop_at_rest_cancels_without_moving(fake_rt):
+    """Phase 4 pause/cancel: the arm still waits at rest -> the move ends at once, nothing to undo."""
+    arm = ScriptedArm(fake_rt, [[(0, G_REST)] * 10000, trajectory()])
+    arm.start()
+    threading.Timer(0.2, fake_rt.request_soft_stop).start()
+    r = fake_rt.move("top left", 1)
+    assert r.outcome == "cancelled" and not fake_rt.needs_home and fake_rt.state["state"] == "idle"
+    r2 = fake_rt.move("top left", 1)               # the flag is gone: the next move runs normally
+    arm.halt.set()
+    assert r2.outcome == "done"
+
+
+def test_runtime_soft_stop_after_leaving_rest_finishes_the_pick(fake_rt):
+    """Once the arm is out, a pause must not leave a pill hanging: the pick is finished."""
+    arm = ScriptedArm(fake_rt, [trajectory()])
+    arm.start()
+
+    def when_out():
+        while not (fake_rt._tracker and fake_rt._tracker.left_rest):
+            time.sleep(0.005)
+        fake_rt.request_soft_stop()
+    threading.Thread(target=when_out, daemon=True).start()
+    r = fake_rt.move("top left", 1)
+    arm.halt.set()
+    assert r.outcome == "done" and not fake_rt._soft_stop.is_set()

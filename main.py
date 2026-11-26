@@ -30,6 +30,10 @@
     python main.py phase-check        offline: phase tracker on the recorded episodes
     python main.py gpu-report         measure GPU memory and speed of every model
     python main.py make-mock-frames   camera pictures for --mock (from a recording)
+
+  PHASE 4 (talking while the arm works; no arm moves in these two)
+    python main.py eval-agent         the evaluation sentences against the real LLM (--model to compare)
+    python main.py latency            reply times of ears, brain and mouth (pretend arm; --play = audible)
 """
 from __future__ import annotations
 
@@ -208,6 +212,24 @@ def cmd_check(cfg) -> int:
         print("  [ OK ] LangGraph installed")
     except Exception:  # noqa: BLE001
         print("  [WARN] LangGraph not installed - the agent runs the same steps without it")
+    # Phase 4: listening, planner, evaluation set
+    listen = cfg.get("listen") or {}
+    mode = str(listen.get("mode", "always"))
+    print(f"  [ OK ] Listening: {mode}" + (f" (wake words: {', '.join(listen.get('wake_words') or [])})"
+                                           if mode == "wake_word" else " (the LLM ignores talk to others)")
+          + f", barge-in {'on' if listen.get('barge_in', True) else 'off'}, "
+          f"sentence ends after {listen.get('silence_s', 0.7)} s of quiet")
+    whisper_gpu = (cfg.get("gpus") or {}).get("whisper") if cfg.get("_v2") else None
+    print(f"  [ OK ] Whisper {cfg['stt'].get('model_size', 'medium')}: own process"
+          + (f", GPU {whisper_gpu}" if whisper_gpu is not None else ""))
+    print("  [ OK ] Planner: the LLM plans, fixed code checks every plan (robot/planner.py); "
+          "rule reader if Ollama is down")
+    try:
+        import json as _json
+        n_eval = len(_json.loads(resolve("data/eval_sentences.json").read_text(encoding="utf-8"))["cases"])
+        print(f"  [ OK ] Evaluation sentences: {n_eval} (python main.py eval-agent)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [WARN] Evaluation sentences not readable ({exc})")
     try:
         import sounddevice as sd
         n_in = sum(1 for d in sd.query_devices() if d["max_input_channels"] > 0)
@@ -382,6 +404,7 @@ def cmd_train(cfg, resume, dry) -> int:
 def attach_live(cfg, agent, eyes, frames, busy, status, ears=None):
     """Phase 3: continuous detection + spoken scene changes + live window. Returns closers."""
     from robot.live import Announcer, LivePerception, LiveView, live_cfg
+    from robot.mouth import LOW, Mouth
     lc = live_cfg(cfg)
     closers = []
     live = LivePerception(eyes, frames, cfg, busy=busy).start()
@@ -389,18 +412,24 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None):
     eyes.live = live                       # the agent now always uses the live scene
 
     def can_speak() -> bool:               # never while busy, moving or while you talk
-        return not agent.busy and not busy() and not (ears is not None and ears.active)
+        talking = isinstance(agent.voice, Mouth) and agent.voice.busy()
+        return (not agent.busy and not busy() and not talking
+                and not (ears is not None and getattr(ears(), "active", False)))
+
+    mouth = isinstance(agent.voice, Mouth)
 
     def said(text: str) -> None:
         agent.last_said = text
-        if getattr(agent, "typing", False):
+        if getattr(agent, "typing", False) and not mouth:
             print()                        # do not write over the half-typed "you  >" line
 
     def reprompt(text: str) -> None:
-        if getattr(agent, "typing", False):
+        if getattr(agent, "typing", False) and not mouth:
             print("you  > ", end="", flush=True)   # what you typed so far is still kept
 
-    ann = Announcer(cfg, live, agent.voice, can_speak=can_speak, on_said=said,
+    # Phase 4: announcements go through the mouth with LOW priority (answers come first)
+    voice = agent.voice.channel(LOW) if mouth else agent.voice
+    ann = Announcer(cfg, live, voice, can_speak=can_speak, on_said=said,
                     log_event=agent.log_event, after_said=reprompt)
     closers.insert(0, ann.start().stop)
     if lc["window"]:
@@ -413,19 +442,60 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None):
     return closers
 
 
-def warm_models(llm, vlm) -> None:
-    """Load the LLM and the VLM into their GPUs in the background (first VLM answer: 36 s cold).
-    Phase 4 makes this permanent (keep_alive) and measures it."""
-    import threading
+class Warmup:
+    """Phase 4: load everything at the start, in parallel, and say how long each part took.
+    Nothing is loaded later: Ollama keeps its models (keep_alive -1), Whisper has its process."""
 
-    def run() -> None:
-        import cv2
-        import numpy as np
-        png = cv2.imencode(".png", np.full((64, 64, 3), 200, np.uint8))[1].tobytes()
-        for model, args in ((vlm, ("Reply {}", "Reply {}", [png])), (llm, ("Reply {}", "Reply {}"))):
-            if getattr(model, "enabled", False):
-                model.chat_json(*args)
-    threading.Thread(target=run, name="warm-models", daemon=True).start()
+    def __init__(self) -> None:
+        self.threads = []
+        self.times = {}
+        self.errors = {}
+
+    def run(self, name, fn) -> None:
+        import threading
+        import time as _t
+
+        def go() -> None:
+            t0 = _t.monotonic()
+            try:
+                fn()
+                self.times[name] = round(_t.monotonic() - t0, 1)
+            except Exception as exc:  # noqa: BLE001
+                self.errors[name] = f"{type(exc).__name__}: {exc}"
+        t = threading.Thread(target=go, name=f"warm-{name}", daemon=True)
+        t.start()
+        self.threads.append(t)
+
+    def join(self, timeout: float = 240.0) -> None:
+        import time as _t
+        end = _t.monotonic() + timeout
+        for t in self.threads:
+            t.join(max(0.0, end - _t.monotonic()))
+        self.threads = [t for t in self.threads if t.is_alive()]
+
+    def report(self) -> str:
+        parts = [f"{k} {v} s" for k, v in self.times.items()]
+        parts += [f"{k} FAILED ({v})" for k, v in self.errors.items()]
+        parts += [f"{t.name[5:]} still loading" for t in self.threads]
+        return "Loaded: " + (", ".join(parts) or "nothing to load")
+
+
+def warm_models(cfg, llm, vlm, warm: "Warmup") -> None:
+    """Load the LLM (with the planner's fixed instructions, so Ollama keeps them in its prompt
+    cache) and the VLM into their GPUs now. First VLM answer cold: 36 s."""
+    from robot.planner import View, system_prompt, user_message
+    holes = [h.lower() for h in cfg["scene"]["holes"]]
+    n_bins = int(cfg["scene"]["bins"])
+    if getattr(llm, "enabled", False):
+        view = View(holes=holes, n_bins=n_bins, table={h: {"occupied": False} for h in holes})
+        warm.run("LLM", lambda: llm.chat_json(system_prompt(holes, n_bins), user_message(view, "hello")))
+    if getattr(vlm, "enabled", False):
+        def vlm_warm() -> None:
+            import cv2
+            import numpy as np
+            png = cv2.imencode(".png", np.full((64, 64, 3), 200, np.uint8))[1].tobytes()
+            vlm.chat_json("Reply {}", "Reply {}", [png])
+        warm.run("VLM", vlm_warm)
 
 
 def sim_command(table, text: str, holes) -> str:
@@ -445,13 +515,16 @@ def sim_command(table, text: str, holes) -> str:
     return "Commands: !put <colour> <hole>   !take <hole>   !table"
 
 
-def build_agent(cfg, voice, sim, ears=None, live_on=True):
+def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None):
+    """ears: a function returning the ears (they are made after the agent), or None.
+    warm: a Warmup; the LLM/VLM load in it while the VLA loads (join it before the greeting)."""
     from robot.agent import Agent, SimArm, SimEyes
     from robot.live import live_cfg
     closers = []
     live_on = bool(live_on and live_cfg(cfg)["enabled"])
     live_parts = None                      # (eyes, frames, busy, status) for attach_live
     sim_table = None
+    warm = warm if warm is not None else Warmup()
     if cfg.get("_v2"):                     # also in --sim: the desk test uses the same LLM/VLM
         from robot.gpu_plan import OllamaServers
         servers = OllamaServers(cfg)
@@ -464,6 +537,8 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True):
             print(f"NOTE: {label} {st}. The robot still works with its fixed rules"
                   + (" and OpenCV." if label == "VLM" else "."))
             model.enabled = False
+    warm_models(cfg, llm, vlm, warm)       # in the background, while the VLA loads
+    stop_holder = {}
     if sim is not None:
         colors = [c.strip() for c in sim.split(",")]
         holes = list(cfg["scene"]["holes"])
@@ -493,7 +568,6 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True):
             print("MOCK ARM (config.yaml runtime.mock: true): no motors are used.")
         elif not ask_arm_moves("The arm moves only when you ask the robot to move a pill."):
             raise RuntimeError("Not started: the arm needs your OK.")
-        warm_models(llm, vlm)                     # while the VLA loads
         rt = make_runtime(cfg)
         closers.insert(0, rt.close)
         eyes = Eyes(cfg, vlm, frame_source=overhead_frame(cfg, rt))
@@ -505,7 +579,15 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True):
             live_parts = (eyes, RobotFrames(cfg, rt),
                           lambda: rt.state.get("state") in ("moving", "estop", "needs_home"), rt.status)
         key = str((cfg.get("runtime") or {}).get("estop_key", "esc"))
-        ks = KeyStop(key, rt.estop)
+
+        def on_key(reason: str) -> None:
+            # Phase 4: through the hands, so the waiting steps are dropped too (and it is logged)
+            fn = stop_holder.get("stop")
+            if fn is not None:
+                fn(reason)
+            else:
+                rt.estop(reason)
+        ks = KeyStop(key, on_key)
         why = ks.start()
         closers.insert(0, ks.stop)
         print(f"Emergency stop: {key.upper()}" + (f" (NOT available: {why})" if why else "")
@@ -524,56 +606,133 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True):
         if live_on:
             print("NOTE: the live window needs the v2 runtime (env robot_v2): here every pick is its own "
                   "LeRobot program that must open the cameras itself.")
-    agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"))
+    agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"), sync=sync)
+    closers.insert(0, agent.close)
+
+    def stop_by_key(reason: str) -> None:
+        from robot.mouth import say_safety
+        was = agent.hands.busy()
+        agent.hands.stop_now(reason)
+        say_safety(agent.voice, "I stopped." if was else "I am not moving.")
+    stop_holder["stop"] = stop_by_key
     if live_parts is not None:
         closers[:0] = attach_live(cfg, agent, *live_parts, ears=ears)
     agent.sim_table = sim_table
     agent.closers = closers
-    print(f"Agent engine: {agent.engine}")
+    agent.warmup = warm
+    print(f"Agent engine: {agent.engine}   planner: {'LLM ' + llm.model if llm.enabled else 'rules (no LLM)'}")
     return agent
 
 
+WHISPER_HINT = ("Pick the red pill and put it in bin 2. Blue pill, green pill, black pill, white pill, "
+                "yellow pill. Bin 1, bin 2. Stop. Wait. Continue. Go home.")
+
+
 def cmd_dialog(cfg, voice_mode, sim, live_on=True) -> int:
-    from robot.speech import Ears, Silent, Voice
+    """Phase 4: ears, brain, hands, eyes and mouth run at the same time (robot/session.py).
+    Typing (chat) and speaking (voice) both feed the same session; the robot answers while
+    the arm moves, and new tasks are queued."""
+    import time as _t
+
+    from robot.ears import ListeningEars, WhisperWorker
+    from robot.language import parse
+    from robot.mouth import Mouth
+    from robot.session import Session
+    from robot.speech import Silent, Voice
+    warm = Warmup()
+    voice = Voice(cfg) if voice_mode else Silent()
     if voice_mode:
-        voice = Voice(cfg)
         print(f"Voice engine: {voice.load()}")
-        ears = Ears(cfg, hint="Pick the red pill and put it in bin 2. Blue pill, green pill, "
-                              "black pill, white pill, yellow pill. Bin 1, bin 2.",
-                    mute=voice.is_talking)           # do not take the robot's own voice as a sentence
-        print("Loading Whisper...")
-        ears.load()
-    else:
-        voice, ears = Silent(), None
-    agent = build_agent(cfg, voice, sim, ears=ears, live_on=live_on)
+        warm.run("voice", voice.warm)
+    holder = {"agent": None, "ears": None}
+
+    def on_start(t) -> None:
+        agent = holder["agent"]
+        if agent is None:
+            return
+        agent.last_said = t.text
+        if agent.typing:
+            print()                                    # do not write over the half-typed line
+    def on_end(t) -> None:
+        agent = holder["agent"]
+        if agent is not None and t.meta.get("latency"):
+            # end of your speech (or Enter) -> the robot's voice is really heard
+            began = t.t_audio if t.t_audio is not None else t.t_start
+            agent.log_event("latency", {"turn": t.meta.get("turn"),
+                                        "reply_start_s": round(began - t.meta["t_heard"], 2),
+                                        "voice_synth_s": round(began - t.t_start, 2)})
+        if agent is not None and agent.typing:
+            print("you  > ", end="", flush=True)         # what you typed so far is still kept
+
+    mouth = Mouth(voice, on_start=on_start, on_end=on_end,
+                  hold=lambda: bool(holder["ears"] is not None and holder["ears"].active)).start()
+    whisper = None
+    if voice_mode:
+        whisper = WhisperWorker(cfg, hint=WHISPER_HINT)
+        warm.run("Whisper (own process)", whisper.start)
+    agent = None
+    session = None
     try:
+        agent = build_agent(cfg, mouth, sim, ears=lambda: holder["ears"], live_on=live_on, sync=False,
+                            warm=warm)
+        holder["agent"] = agent
+        print("Loading the rest (LLM, VLM" + (", Whisper, voice" if voice_mode else "") + ") ...")
+        warm.join()
+        print(warm.report())
+        session = Session(cfg, agent).start()
         print(SAFETY)
+        print("Say or type 'stop' at any time: the arm stops at once. 'wait' / 'continue' pause and go on. "
+              "'go home' after a stop. 'goodbye' ends.")
         agent.greet()
-        while True:
+        if voice_mode:
+            if whisper is None or whisper.device == "?":
+                print("[ERROR] Whisper did not start:", warm.errors)
+                return 1
+
+            def heard(h) -> None:
+                print(f"\nyou  > {h.text}" + ("   (you interrupted me)" if h.barge_in else ""))
+                session.submit(h.text, "voice", h.t_end)
+            ears = ListeningEars(cfg, whisper, heard, is_talking=mouth.is_talking, robot_said=mouth.recent,
+                                 on_barge_in=mouth.interrupt, log_event=agent.log_event)
+            holder["ears"] = ears.start()
+            mode = str((cfg.get("listen") or {}).get("mode", "always"))
+            print(f"\n[listening all the time ({mode}) - speak whenever you want. Ctrl+C ends]")
+            while not session.done.wait(0.5):
+                if ears.error:
+                    print(f"[ERROR] microphone: {ears.error}")
+                    return 1
+            return 0
+        while not session.done.is_set():
+            agent.typing = True
             try:
-                if ears is not None:
-                    print("\n[listening - speak now]")
-                    text = ears.listen()
-                    if not text:
-                        continue
-                    print(f"you  > {text}")
-                else:
-                    agent.typing = True
-                    try:
-                        text = input("\nyou  > ").strip()
-                    finally:
-                        agent.typing = False
+                text = input("\nyou  > ").strip()
             except (KeyboardInterrupt, EOFError):
                 print()
-                voice.say("Goodbye.")
                 return 0
+            finally:
+                agent.typing = False
+            t_heard = _t.monotonic()
+            if session.done.is_set():
+                break
             if text.startswith("!") and getattr(agent, "sim_table", None) is not None:
                 print(sim_command(agent.sim_table, text, list(cfg["scene"]["holes"])))
                 continue
-            if not agent.handle(text):
-                return 0
+            session.submit(text, "keyboard", t_heard)
+            if parse(text).bye:
+                session.wait_idle(20)                  # let the goodbye be said, then end
+        return 0
+    except KeyboardInterrupt:
+        print()
+        return 0
     finally:
-        for close in getattr(agent, "closers", []):
+        if holder["ears"] is not None:
+            holder["ears"].stop()
+        if session is not None:
+            session.close()
+        if whisper is not None:
+            whisper.stop()
+        mouth.stop(wait_s=5)
+        for close in getattr(agent, "closers", []) if agent is not None else []:
             try:
                 close()
             except Exception as exc:  # noqa: BLE001
@@ -882,6 +1041,10 @@ def main() -> int:
     sp.add_argument("--episode", type=int, default=0)
     sp.add_argument("--seconds", type=float, default=8)
     sub.add_parser("phase-check")
+    sp = sub.add_parser("eval-agent", help="Phase 4: the evaluation sentences against the real LLM (no arm)")
+    sp.add_argument("--model", default="", help="another pulled Ollama model, e.g. qwen2.5:3b")
+    sp = sub.add_parser("latency", help="Phase 4: reply times of the whole robot at the desk (pretend arm)")
+    sp.add_argument("--play", action="store_true", help="also play the robot's voice")
     sp = sub.add_parser("gpu-report", help="measure GPU memory and speed of every model")
     sp.add_argument("--skip", default="", help="comma list of parts to skip: vla,llm,vlm,whisper,load")
     sp = sub.add_parser("move")
@@ -928,6 +1091,12 @@ def main() -> int:
         if args.cmd == "phase-check":
             from robot.phase_check import main_from_config as phase_check
             return phase_check(cfg)
+        if args.cmd == "eval-agent":
+            from robot.eval_agent import main_from_config as eval_agent
+            return eval_agent(cfg, args.model)
+        if args.cmd == "latency":
+            from robot.latency_report import main_from_config as latency
+            return latency(cfg, build_agent, Warmup, WHISPER_HINT, play=args.play)
         if args.cmd == "gpu-report":
             from robot.gpu_report import main_from_config as gpu_report
             return gpu_report(cfg, [s.strip() for s in args.skip.split(",") if s.strip()])

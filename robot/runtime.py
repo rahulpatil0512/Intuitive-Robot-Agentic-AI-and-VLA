@@ -114,7 +114,8 @@ def camera_configs(cfg: Dict[str, Any]) -> Dict[str, Any]:
 class MoveResult:
     hole: str
     bin: int
-    outcome: str = "unknown"      # done | estop | stalled | stuck | timeout | watchdog | needs_home | error
+    # done | estop | stalled | stuck | timeout | watchdog | needs_home | error | cancelled (soft stop at rest)
+    outcome: str = "unknown"
     seconds: float = 0.0
     first_motion_s: Optional[float] = None   # start -> arm left rest
     restarts: int = 0
@@ -201,6 +202,7 @@ class VLARuntime:
         self._lock = threading.Lock()
         self._tracker: Optional[PhaseTracker] = None
         self._estop = threading.Event()
+        self._soft_stop = threading.Event()   # pause/cancel: stop only if the arm is still at rest
         self.needs_home = False
         self.rest_joints: Optional[List[float]] = None
         self.rest_gripper: Optional[float] = None
@@ -451,6 +453,7 @@ class VLARuntime:
         if not self.loaded:
             raise RuntimeError("runtime not loaded")
         switch = str(switch_point or self.rc.get("switch_point", "rest")).lower()
+        self._soft_stop.clear()              # a pause asked for between moves is handled by the caller
         results: List[MoveResult] = []
         steps = [(str(h), int(b)) for h, b in steps]
         n = len(steps)
@@ -470,6 +473,8 @@ class VLARuntime:
             self.history.append(res)
             if on_step:
                 on_step(i, res)
+            if res.outcome == "cancelled":
+                break
             if res.outcome in ("done", "switched"):
                 continue
             # A failed pick that ended safely at home: say so and go on with the next pill.
@@ -479,6 +484,7 @@ class VLARuntime:
             break
         self._end_segment()
         self._tracker = None
+        self._soft_stop.clear()
         if self._estop.is_set():
             self.state.update(state="estop")
         elif self.needs_home:
@@ -545,6 +551,11 @@ class VLARuntime:
                 self._end_segment()
                 res.outcome = "estop"
                 self.needs_home = tracker.left_rest and not tracker.done
+                break
+            if self._soft_stop.is_set() and not tracker.left_rest:
+                # pause / cancel before the arm left its rest pose: end the policy, nothing happened
+                self._end_segment()
+                res.outcome, res.note = "cancelled", "stopped at rest before the pick (pause or cancel)"
                 break
             problem = self._check_engine()
             if problem:
@@ -623,6 +634,11 @@ class VLARuntime:
         return res
 
     # ------------------------------------------------------------- safety --
+    def request_soft_stop(self) -> None:
+        """Pause/cancel: if the arm has not left its rest pose yet, end this move now ('cancelled').
+        Once it is out, the pick is finished normally (a pill must not hang in the air)."""
+        self._soft_stop.set()
+
     def estop(self, reason: str = "") -> None:
         """Stop the arm NOW (it holds its position). Callable from any thread."""
         self._estop.set()
@@ -737,6 +753,22 @@ class PersistentArm:
     def move(self, color: Optional[str], hole: str, bin_: int) -> int:
         self.last = self.runtime.move(hole, int(bin_))
         return 0 if self.last.ok else 1
+
+    # Phase 4: the hands (robot/hands.py) call these from other threads
+    def estop(self, reason: str = "") -> None:
+        self.runtime.estop(reason)
+
+    def soft_stop(self) -> None:
+        self.runtime.request_soft_stop()
+
+    def go_home(self) -> bool:
+        return self.runtime.go_home()
+
+    def busy(self) -> bool:
+        return self.runtime.state.get("state") == "moving"
+
+    def status(self) -> Dict[str, Any]:
+        return self.runtime.status()
 
 
 def _make_controller(base):

@@ -1,0 +1,400 @@
+"""The hands (Phase 4): the task executor. It owns the task queue and the arm.
+
+One thread takes the next step from the queue and runs it with the persistent robot
+runtime (no reload between pills): announce -> move -> look again -> report.
+Everybody else only talks to the queue, from any thread, and never waits for the arm:
+
+  add(steps)       new steps at the end ("after this, the blue one")
+  replace(steps)   the waiting steps become this list ("use bin 1 instead", "skip the blue one")
+  cancel()         drop every waiting step; a step not yet started (arm still at rest) stops too
+  pause()/resume() wait after the current pill / go on. If the arm has not left its rest pose
+                   yet, it stops at once and the step waits at the front of the queue.
+  stop_now()       EMERGENCY STOP: the arm holds where it is, the queue is emptied
+  go_home()        slow trip back to the rest pose (after an emergency stop)
+
+Before each step the live scene is checked again: if the pill is gone (or another colour)
+since it was planned, the step is skipped and the robot says why.
+"""
+from __future__ import annotations
+
+import itertools
+import logging
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from robot.mouth import say_safety
+from robot.perception import _join
+
+log = logging.getLogger(__name__)
+
+
+class Hands:
+    def __init__(self, cfg: Dict[str, Any], eyes: Any, arm: Any, voice: Any,
+                 log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> None:
+        self.cfg, self.eyes, self.arm, self.voice = cfg, eyes, arm, voice
+        self.opts = cfg.get("agent", {})
+        self.retries = int(cfg["vla"].get("retries", 1))
+        self.log_event = log_event
+        self.on_step_done: Optional[Callable[[Dict[str, Any]], None]] = None
+        self.pending: List[Dict[str, Any]] = []
+        self.active: Optional[Dict[str, Any]] = None
+        self.paused = False
+        self.stopped = False                 # an emergency stop happened; cleared by go_home()
+        self.stop_epoch = 0                  # +1 at every emergency stop (plans made before it are void)
+        self.history: List[Dict[str, Any]] = []      # finished steps (newest last)
+        self.tasks: Dict[int, Dict[str, Any]] = {}
+        self._ids = itertools.count(1)
+        self._task_ids = itertools.count(1)
+        self._cond = threading.Condition()
+        self._arm_lock = threading.Lock()
+        self._quit = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # =========================================================== threads ===
+    def start(self) -> "Hands":
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="hands", daemon=True)
+            self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._quit.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def _say(self, text: str) -> None:
+        try:
+            self.voice.say(text)
+        except Exception:  # noqa: BLE001
+            log.exception("speaking failed")
+
+    def _log(self, kind: str, **data: Any) -> None:
+        if self.log_event is not None:
+            try:
+                self.log_event(kind, data)
+            except Exception:  # noqa: BLE001
+                log.exception("log failed")
+
+    # ============================================================ queue ====
+    def add(self, steps: List[Dict[str, Any]], text: str = "", replace: bool = False) -> int:
+        """Queue the steps (each {"hole", "bin", "color"}) of one task. Returns the task id."""
+        tid = next(self._task_ids)
+        with self._cond:
+            queued = self.active is not None or bool(self.pending)
+            items = [{**s, "id": next(self._ids), "task": tid, "n": i, "of": len(steps), "text": text,
+                      "queued": queued and not replace} for i, s in enumerate(steps)]
+            self.tasks[tid] = {"text": text, "steps": [i["id"] for i in items], "results": []}
+            if replace:
+                dropped = list(self.pending)
+                self.pending = items
+            else:
+                dropped = []
+                self.pending.extend(items)
+            self._cond.notify_all()
+        self._log("queue", op="replace" if replace else "add", task=tid,
+                  steps=[self._brief(i) for i in items], dropped=[self._brief(i) for i in dropped])
+        return tid
+
+    def replace(self, steps: List[Dict[str, Any]], text: str = "") -> int:
+        return self.add(steps, text, replace=True)
+
+    def cancel(self, reason: str = "") -> Dict[str, Any]:
+        """Drop the waiting steps. The pill being moved now is finished, unless the arm has not
+        left its rest pose yet: then it stops there too (nothing is lost)."""
+        with self._cond:
+            dropped = list(self.pending)
+            self.pending.clear()
+            self.paused = False
+            active = self.active
+            self._cond.notify_all()
+        stopping = False
+        if active is not None:
+            active["cancel"] = True
+            stopping = self._soft_stop()
+        self._log("queue", op="cancel", reason=reason, dropped=[self._brief(i) for i in dropped],
+                  active=self._brief(active) if active else None)
+        return {"dropped": dropped, "active": active, "soft_stop": stopping}
+
+    def pause(self) -> Dict[str, Any]:
+        with self._cond:
+            self.paused = True
+            active = self.active
+            waiting = len(self.pending)
+        if active is not None:
+            self._soft_stop()
+        self._log("queue", op="pause", active=self._brief(active) if active else None, waiting=waiting)
+        return {"active": active, "waiting": waiting}
+
+    def resume(self) -> int:
+        with self._cond:
+            was = self.paused
+            self.paused = False
+            self._cond.notify_all()
+            n = len(self.pending)
+        self._log("queue", op="resume", waiting=n, was_paused=was)
+        return n
+
+    def stop_now(self, reason: str = "stop") -> Dict[str, Any]:
+        """EMERGENCY STOP from any thread: the arm holds at once, the queue is emptied."""
+        t0 = time.monotonic()
+        with self._cond:
+            moving = self.active is not None
+        arm_busy = getattr(self.arm, "busy", lambda: False)
+        estop = getattr(self.arm, "estop", None)
+        if estop is not None and (moving or arm_busy()):     # idle: nothing to stop, no trip home needed
+            try:
+                estop(reason)
+            except Exception:  # noqa: BLE001
+                log.exception("arm estop failed")
+        with self._cond:
+            dropped = list(self.pending)
+            self.pending.clear()
+            active = self.active
+            self.stopped = active is not None or self.stopped
+            self.paused = False
+            self.stop_epoch += 1
+            self._cond.notify_all()
+        self._log("estop", reason=reason, active=self._brief(active) if active else None,
+                  dropped=[self._brief(i) for i in dropped], ms=round((time.monotonic() - t0) * 1000, 1))
+        return {"active": active, "dropped": dropped}
+
+    def go_home(self) -> bool:
+        """Slow trip back to the rest pose (only when the arm is not doing a step)."""
+        fn = getattr(self.arm, "go_home", None)
+        with self._arm_lock:
+            ok = True if fn is None else bool(fn())
+        with self._cond:
+            if ok:
+                self.stopped = False
+            self._cond.notify_all()
+        self._log("home", ok=ok)
+        return ok
+
+    def _soft_stop(self) -> bool:
+        fn = getattr(self.arm, "soft_stop", None)
+        if fn is None:
+            return False
+        try:
+            fn()
+            return True
+        except Exception:  # noqa: BLE001
+            log.exception("soft stop failed")
+            return False
+
+    # ============================================================ status ===
+    def busy(self) -> bool:
+        with self._cond:
+            return self.active is not None or (bool(self.pending) and not self.paused)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._cond:
+            st = {"active": dict(self.active) if self.active else None,
+                  "pending": [dict(p) for p in self.pending], "paused": self.paused,
+                  "stopped": self.stopped, "epoch": self.stop_epoch}
+        try:
+            st["arm"] = dict(self.arm.status()) if hasattr(self.arm, "status") else {}
+        except Exception:  # noqa: BLE001
+            st["arm"] = {}
+        return st
+
+    def wait_idle(self, timeout: float = 120.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self.active is not None or (self.pending and not self.paused and not self.stopped):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cond.wait(min(left, 0.2))
+        return True
+
+    def recent_done(self, seconds: float = 6.0) -> List[str]:
+        """Holes emptied by the arm in the last seconds (the live view may still show them full)."""
+        now = time.monotonic()
+        with self._cond:
+            return [h["hole"] for h in self.history if h.get("outcome") in ("done", "dropped?")
+                    and now - h.get("t_end", 0) < seconds]
+
+    @staticmethod
+    def _brief(s: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not s:
+            return None
+        return f"{s.get('color') or 'pill'} {s['hole']}->bin {s['bin']}"
+
+    # ============================================================== loop ===
+    def _loop(self) -> None:
+        while not self._quit.is_set():
+            with self._cond:
+                while not self._quit.is_set() and (not self.pending or self.paused or self.stopped):
+                    self._cond.wait(0.2)
+                if self._quit.is_set():
+                    return
+                step = self.pending.pop(0)
+                step["epoch"] = self.stop_epoch
+                self.active = step
+                self._cond.notify_all()
+            try:
+                result = self._run_step(step)
+            except Exception as exc:  # noqa: BLE001 - the hands thread must never die
+                log.exception("step failed")
+                result = {**step, "outcome": "arm_error", "note": str(exc)}
+                self._say("Something went wrong with the arm. Please check it.")
+                with self._cond:
+                    self.pending.clear()
+            with self._cond:
+                self.active = None
+                if result.get("outcome") not in ("requeued", "cancelled"):
+                    result["t_end"] = time.monotonic()
+                    self.history.append(result)
+                    task = self.tasks.get(step["task"])
+                    if task is not None:
+                        task["results"].append(result)
+                self._cond.notify_all()
+            self._log("step_done", **{k: v for k, v in result.items() if k not in ("text",)})
+            if self.on_step_done is not None and result.get("outcome") not in ("requeued", "cancelled"):
+                try:
+                    self.on_step_done(result)
+                except Exception:  # noqa: BLE001
+                    log.exception("on_step_done failed")
+            self._maybe_all_done(step, result)
+
+    def _maybe_all_done(self, step: Dict[str, Any], result: Dict[str, Any]) -> None:
+        task = self.tasks.get(step["task"])
+        if task is None or step["of"] <= 1 or result.get("outcome") != "done":
+            return
+        res = task["results"]
+        if len(res) == len(task["steps"]) and all(r.get("outcome") == "done" for r in res):
+            self._say("All done.")
+
+    # -------------------------------------------------------------- step ---
+    def _still_there(self, step: Dict[str, Any]) -> Optional[str]:
+        """None if the pill is still where it was planned, else a spoken reason to skip it."""
+        try:
+            scene = self.eyes.look(use_vlm=False)
+        except Exception:  # noqa: BLE001
+            return None                                   # cannot tell: trust the plan
+        hole = scene.hole(step["hole"])
+        if hole is None:
+            return None
+        what = f"the {step['color']} pill" if step.get("color") else "the pill"
+        if not hole.occupied:
+            return f"{what[0].upper() + what[1:]} in the {step['hole']} hole is not there any more. I skip it."
+        if step.get("color") and hole.color and not hole.uncertain and hole.color != step["color"]:
+            return (f"The pill in the {step['hole']} hole is {hole.color} now, not {step['color']}. "
+                    "I skip it.")
+        return None
+
+    def _run_step(self, s: Dict[str, Any]) -> Dict[str, Any]:
+        with self._cond:
+            if self.paused:                            # paused while it was being taken from the queue
+                self.pending.insert(0, s)
+                return {**s, "outcome": "requeued"}
+        why = self._still_there(s)
+        if why:
+            self._say(why)
+            return {**s, "outcome": "skipped", "note": why}
+        color = s.get("color") or "pill"
+        if s["of"] > 1:
+            self._say(f"{'First' if s['n'] == 0 else 'Next'}, the {color} pill in the {s['hole']} hole.")
+        elif s.get("queued"):
+            self._say(f"Now the {color} pill in the {s['hole']} hole.")
+        verify = bool(self.opts.get("verify_after_move", True))
+        outcome, attempts, note = "unknown", 0, ""
+        res: Dict[str, Any] = {}
+        before = None
+        try:
+            before = self.eyes.look(use_vlm=False)
+        except Exception:  # noqa: BLE001
+            pass
+        for attempt in range(self.retries + 1):
+            attempts += 1
+            with self._cond:
+                void = self.stop_epoch != s.get("epoch", self.stop_epoch) or s.get("cancel")
+                if not void and self.paused and attempt == 0:
+                    self.pending.insert(0, {**s, "queued": True})      # paused before it started
+                    return {**s, "outcome": "requeued"}
+            if void:                                   # stopped or cancelled before the arm started
+                return {**s, "outcome": "cancelled", "attempts": attempts - 1}
+            t_start = time.monotonic()
+            with self._arm_lock:
+                code = self.arm.move(s.get("color"), s["hole"], s["bin"])
+            moved_at = time.monotonic()
+            arm_out = getattr(getattr(self.arm, "last", None), "outcome", None)
+            res = {"arm_outcome": arm_out, "arm_s": round(moved_at - t_start, 2)}
+            last = getattr(self.arm, "last", None)
+            if last is not None and getattr(last, "first_motion_s", None) is not None:
+                res["left_rest_s"] = last.first_motion_s
+            if arm_out == "cancelled":
+                # pause / cancel arrived before the arm left its rest pose: nothing happened
+                with self._cond:
+                    if s.get("cancel") or not self.paused:
+                        return {**s, "outcome": "cancelled", **res}
+                    self.pending.insert(0, {**s, "queued": True})
+                return {**s, "outcome": "requeued", **res}
+            if arm_out == "estop" or (code != 0 and arm_out in ("needs_home", "watchdog", "error")):
+                outcome = "estop" if arm_out == "estop" else "arm_error"
+                note = getattr(last, "note", "") if last is not None else ""
+                break
+            if code != 0 and arm_out not in ("stalled", "stuck", "timeout"):
+                outcome = "arm_error"
+                break
+            if not verify:
+                outcome = "done" if code == 0 else "missed"
+                if code == 0:
+                    break
+                continue
+            try:
+                after = self.eyes.look(use_vlm=bool(self.opts.get("verify_with_vlm", True)),
+                                       fresh_after=moved_at)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Could not check the result: %s", exc)
+                outcome = "done" if code == 0 else "missed"
+                break
+            hole = after.hole(s["hole"])
+            if hole is not None and hole.occupied:
+                outcome = "missed"
+                if attempt < self.retries and not self.stopped and not s.get("cancel"):
+                    self._say("I missed it. Let me try once more.")
+                    continue
+                break
+            seen = None
+            if before is not None and self.opts.get("verify_bin", True) and hasattr(self.eyes, "bin_gained"):
+                seen = self.eyes.bin_gained(before, after, s["bin"], s.get("color"))
+                res["bin_px"] = [before.bins.get(s["bin"], {}).get(s.get("color"), 0),
+                                 after.bins.get(s["bin"], {}).get(s.get("color"), 0)]
+            outcome = "dropped?" if seen is False else "done"
+            break
+        result = {**s, "outcome": outcome, "attempts": attempts, **res}
+        if note:
+            result["note"] = note
+        self._report(s, result)
+        return result
+
+    def _report(self, s: Dict[str, Any], r: Dict[str, Any]) -> None:
+        color, out = s.get("color") or "pill", r["outcome"]
+        if out == "done":
+            self._say(f"Done. The {color} pill is in bin {s['bin']}.")
+        elif out == "dropped?":
+            self._say(f"The {color} pill left its hole, but I cannot see it in bin {s['bin']}. Please check.")
+        elif out == "missed":
+            with self._cond:
+                dropped = len(self.pending)
+                self.pending.clear()
+            self._say(f"I am sorry, I could not pick up the {color} pill. I will stop here."
+                      + (" I dropped the waiting steps." if dropped else ""))
+        elif out == "estop":
+            if getattr(self.arm, "ready", lambda: None)():
+                say_safety(self.voice, "My arm is stopped. Say go home when it is safe.")
+        else:
+            with self._cond:
+                self.pending.clear()
+            self._say("Something went wrong with the arm. Please check it.")
+
+    # ========================================================== speaking ===
+    def describe_queue(self) -> str:
+        """'the red pill to bin 2 and the blue pill to bin 1' for the waiting steps."""
+        with self._cond:
+            items = list(self.pending)
+        return _join([f"the {i.get('color') or 'pill'} pill to bin {i['bin']}" for i in items])

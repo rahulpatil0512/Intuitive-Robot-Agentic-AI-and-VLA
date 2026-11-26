@@ -2,13 +2,17 @@
 
 Everything runs on your own PC. No API key, no cost.
 Every method returns None on failure, so the robot keeps working without it.
+
+keep_alive = -1 on every request: a model, once loaded, stays in its GPU for the whole
+session (Phase 4: nothing is unloaded or reloaded after the greeting).
 """
 from __future__ import annotations
 
 import base64
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +23,8 @@ class Ollama:
         self.base_url = str(base_url or cfg.get("base_url", "http://localhost:11434")).rstrip("/")
         self.model = str(cfg.get("model", ""))
         self.timeout = float(cfg.get("timeout_s", 40))
+        self.keep_alive = cfg.get("keep_alive", -1)
+        self.last_timing: Dict[str, float] = {}
 
     def status(self) -> str:
         """'ok', or a readable reason why the model cannot be used."""
@@ -36,26 +42,76 @@ class Ollama:
             return f"running, but model '{self.model}' is not pulled (ollama pull {self.model})"
         return "ok"
 
-    def chat_json(self, system: str, user: str,
-                  images: Optional[List[bytes]] = None) -> Optional[Dict[str, Any]]:
-        """Ask for a JSON answer. `images` are PNG/JPG bytes for a vision model."""
-        if not self.enabled:
-            return None
+    def _body(self, system: str, user: str, images: Optional[List[bytes]], stream: bool,
+              history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
         message: Dict[str, Any] = {"role": "user", "content": user}
         if images:
             message["images"] = [base64.b64encode(b).decode("ascii") for b in images]
+        return {"model": self.model, "stream": stream, "format": "json", "keep_alive": self.keep_alive,
+                "options": {"temperature": 0},
+                "messages": [{"role": "system", "content": system}, *(history or []), message]}
+
+    def chat_json(self, system: str, user: str,
+                  images: Optional[List[bytes]] = None,
+                  history: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+        """Ask for a JSON answer. `images` are PNG/JPG bytes for a vision model."""
+        if not self.enabled:
+            return None
+        t0 = time.monotonic()
         try:
             import requests
-            r = requests.post(f"{self.base_url}/api/chat", timeout=self.timeout, json={
-                "model": self.model, "stream": False, "format": "json",
-                "options": {"temperature": 0},
-                "messages": [{"role": "system", "content": system}, message]})
+            r = requests.post(f"{self.base_url}/api/chat", timeout=self.timeout,
+                              json=self._body(system, user, images, False, history))
             r.raise_for_status()
             data = json.loads(r.json()["message"]["content"])
+            self.last_timing = {"total_s": round(time.monotonic() - t0, 3)}
             return data if isinstance(data, dict) else None
         except Exception as exc:  # noqa: BLE001
             log.warning("Ollama model %s gave no usable answer (%s).", self.model, exc)
             return None
+
+    def chat_stream(self, system: str, user: str, on_text: Callable[[str], None],
+                    history: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+        """Like chat_json, but the answer arrives piece by piece: on_text(piece) for every piece,
+        so the robot can start speaking while the rest is still being written."""
+        if not self.enabled:
+            return None
+        t0 = time.monotonic()
+        first = None
+        parts: List[str] = []
+        try:
+            import requests
+            with requests.post(f"{self.base_url}/api/chat", timeout=self.timeout, stream=True,
+                               json=self._body(system, user, None, True, history)) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    piece = (msg.get("message") or {}).get("content", "")
+                    if piece:
+                        if first is None:
+                            first = time.monotonic() - t0
+                        parts.append(piece)
+                        try:
+                            on_text(piece)
+                        except Exception:  # noqa: BLE001 - a speaking problem must not lose the answer
+                            log.exception("on_text failed")
+                    if msg.get("done"):
+                        break
+            data = json.loads("".join(parts))
+            self.last_timing = {"first_token_s": round(first or 0.0, 3),
+                                "total_s": round(time.monotonic() - t0, 3)}
+            return data if isinstance(data, dict) else None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ollama model %s gave no usable streamed answer (%s).", self.model, exc)
+            return None
+
+    def warm(self, system: str = "Reply {}", user: str = "Reply {}") -> float:
+        """Load the model into its GPU now (and keep it there). Returns the seconds it took."""
+        t0 = time.monotonic()
+        self.chat_json(system, user)
+        return round(time.monotonic() - t0, 2)
 
     def unload(self) -> None:
         """Free the GPU memory this model uses (it reloads by itself when needed)."""

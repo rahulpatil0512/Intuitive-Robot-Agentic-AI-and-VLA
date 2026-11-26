@@ -16,7 +16,7 @@ import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from robot.config import resolve
 from robot.language import canon_color
@@ -225,6 +225,11 @@ class Eyes:
         self._ref_loaded = reference is not None
         self._masks: Dict[Tuple[str, Tuple[int, int]], Any] = {}
         self.live = None            # robot.live.LivePerception, when the live view runs
+        # The VLM shares GPU 1 with the VLA. Measured 26 Nov (gpu-report): one VLA inference takes
+        # 485 ms alone but 1023 ms while the VLM works. So the VLM is not asked while the arm moves
+        # (vlm.pause_while_arm_moves): the colour then stays "unsure" until the arm is back.
+        self.vlm_paused: Optional[Callable[[], bool]] = None
+        self.vlm_skipped = 0
 
     # -- helpers --
     def _mask(self, shape, key: str, x: int, y: int, r: int):
@@ -268,7 +273,16 @@ class Eyes:
         return cv2.imencode(".png", both)[1].tobytes()
 
     def vlm_ok(self) -> bool:
-        return bool(self.vlm is not None and getattr(self.vlm, "enabled", False))
+        if not (self.vlm is not None and getattr(self.vlm, "enabled", False)):
+            return False
+        if self.vlm_paused is not None and (self.cfg.get("vlm") or {}).get("pause_while_arm_moves", True):
+            try:
+                if self.vlm_paused():
+                    self.vlm_skipped += 1
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
+        return True
 
     def vlm_color(self, img, name: str) -> Optional[str]:
         """Ask the VLM for the colour of the pill in this hole (None = no usable answer)."""

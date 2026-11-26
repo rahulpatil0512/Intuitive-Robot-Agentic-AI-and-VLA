@@ -163,7 +163,7 @@ runtime:
 # Measured plan: python main.py gpu-report  (see PHASE2_REPORT.md)
 gpus:
   vla: 1                  # smolVLA (1.2 GB)
-  whisper: 0              # speech to text, medium (2 GB). "cpu" = no GPU
+  whisper: 0              # speech to text, medium (2 GB), in its OWN process (Phase 4). "cpu" = no GPU
   llm: 0                  # Ollama text model (4.5 GB). Used while the arm moves -> not on the VLA's GPU
   vlm: 1                  # Ollama vision model (5.1 GB). Only on demand -> may share with the VLA
   manage_ollama: true     # start one Ollama server per GPU (your normal Ollama is not changed)
@@ -171,22 +171,30 @@ gpus:
   ollama_max_models: 2
 
 # ------------------------------------------------------------ agent (brain) --
+# Phase 4: the LLM plans (robot/planner.py), a fixed validator only checks safety.
+# Without Ollama the old rule reader (robot/language.py) takes over.
 agent:
   confirm_before_moving: false   # true = robot always asks "Shall I?" first
   verify_after_move: true        # look again and check the pill is gone
   verify_with_vlm: true          # the VLM checks too (slower, but it can see any colour)
   verify_bin: true               # also try to see the pill inside the bin
+  history_turns: 4               # how many earlier exchanges the LLM sees (person + robot)
+  stream_replies: true           # speak the first sentence while the LLM still writes the rest
 
 llm:                          # understands what you say
   enabled: true
   base_url: http://localhost:11434
   model: qwen2.5:7b-instruct
   timeout_s: 40
+  keep_alive: -1              # keep the model in its GPU for the whole session (never unload)
 
 vlm:                          # looks at the camera picture
   enabled: true
   model: qwen2.5vl:7b
   timeout_s: 60
+  keep_alive: -1
+  pause_while_arm_moves: true # the VLM shares GPU 1 with the VLA: VLA 485 ms alone, 1023 ms while
+                              # the VLM works (gpu-report 26 Nov). So no VLM while the arm moves.
 
 perception:
   scene_file: data/scene.json
@@ -222,9 +230,19 @@ stt:
 audio:
   sample_rate: 16000
   input_device: null          # null = Windows default microphone
-  silence_s: 1.0
+  silence_s: 1.0              # v1 (env gpu) only; v2 uses listen.silence_s
   max_utterance_s: 14
   min_rms: 0.010
+# Phase 4 (voice): the microphone is ALWAYS on, also while the arm moves and the robot talks.
+listen:
+  mode: always                # always = the LLM decides if a sentence was meant for the robot
+                              # wake_word = only sentences that start with a wake word ("robot, ...")
+  wake_words: [robot, hey robot]
+  silence_s: 0.7              # this much quiet ends your sentence (shorter = faster replies)
+  start_factor: 3.0           # speech = this many times louder than the room (motor noise raises the room level)
+  barge_in: true              # you may interrupt the robot: it stops talking and listens
+  barge_factor: 2.5           # ... if you are this many times louder than its voice at the microphone
+                              # (the robot answers its own voice? lower the speaker, raise this, or use a headset)
 tts:
   engine: auto                # auto | kokoro | pyttsx3
   kokoro_model: models/kokoro-v1.0.onnx

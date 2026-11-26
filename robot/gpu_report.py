@@ -235,33 +235,30 @@ def main_from_config(cfg: Dict[str, Any], skip: List[str]) -> int:
             rep["gpus_with_ollama"] = gpu_memory()
 
         if "whisper" not in skip:
+            # Phase 4: Whisper runs in its OWN process (robot/ears.py WhisperWorker), as in chat/voice
             speech, tts_s = make_speech(cfg, "Pick all the red pills and put them in bin two, please.")
             rep["tts"] = {"kokoro_cpu_s_for_one_sentence": tts_s}
-            from faster_whisper import WhisperModel
+            from robot.ears import WhisperWorker
             size = str(cfg["stt"].get("model_size", "medium"))
-            dev = p["devices"]["whisper"]
             before = _mem()
-            t0 = time.perf_counter()
-            if dev.startswith("cuda"):
-                whisper = WhisperModel(size, device="cuda", device_index=int(dev.split(":")[1]),
-                                       compute_type="float16")
-            else:
-                whisper = WhisperModel(size, device="cpu", compute_type="int8")
-            load_s = time.perf_counter() - t0
+            whisper = WhisperWorker(cfg)
+            info = whisper.start()
             times, text = [], ""
             if speech is not None:
                 for _ in range(4):
                     t = time.perf_counter()
-                    segs, _ = whisper.transcribe(speech, language="en", beam_size=5, vad_filter=True)
-                    text = " ".join(s.text.strip() for s in segs)
+                    text, _ = whisper.transcribe(speech)
                     times.append(time.perf_counter() - t)
             after = _mem()
-            rep["whisper"] = {"model": size, "device": dev, "load_s": round(load_s, 1),
+            rep["whisper"] = {"model": size, "device": info["device"], "gpu": info["gpu"],
+                              "own_process": True, "load_s_with_warmup": info["load_s"],
                               "audio_s": round(len(speech) / 16000, 1) if speech is not None else None,
                               "transcribe_s_median": _med(times[1:]), "text": text,
                               "nvidia_smi_delta_mib": {k: after.get(k, 0) - before.get(k, 0) for k in after}}
-            print(f"\n[Whisper {size} on {dev}] load {load_s:.1f} s; {rep['whisper']['audio_s']} s of speech -> "
-                  f"{rep['whisper']['transcribe_s_median']} s; heard: {text!r}")
+            print(f"\n[Whisper {size}, own process, {info['device']} GPU {info['gpu']}] load {info['load_s']} s; "
+                  f"{rep['whisper']['audio_s']} s of speech -> {rep['whisper']['transcribe_s_median']} s; "
+                  f"heard: {text!r}")
+            print(f"  memory: {rep['whisper']['nvidia_smi_delta_mib']} MiB (nvidia-smi)")
 
         if "load" not in skip and vla is not None:
             print("\n[Contention] VLA inference time while other models work:")
@@ -276,20 +273,38 @@ def main_from_config(cfg: Dict[str, Any], skip: List[str]) -> int:
                 th.join(timeout=60)
                 stop.clear()
             if whisper is not None and speech is not None:
-                th = background(lambda: list(whisper.transcribe(speech, language="en", beam_size=5)[0]), stop)
+                th = background(lambda: whisper.transcribe(speech), stop)
                 time.sleep(0.5)
                 rows["while Whisper listens"] = vla.run(15)
                 stop.set()
                 th.join(timeout=60)
                 stop.clear()
+            img = hole_crop()
             if "vlm" not in skip:
-                img = hole_crop()
                 th = background(lambda: ollama_generate(vlm_url, vlm_model, "Describe the picture.",
                                                         images=[img] if img else None, num_predict=150), stop)
                 time.sleep(1.5)
                 rows["while VLM looks"] = vla.run(15)
                 stop.set()
                 th.join(timeout=120)
+                stop.clear()
+            # the worst case of Phase 4: you talk, the robot answers and looks while the arm moves
+            ths = []
+            if "llm" not in skip:
+                ths.append(background(lambda: ollama_generate(llm_url, llm_model, PLAN_PROMPT, num_predict=300),
+                                      stop))
+            if whisper is not None and speech is not None:
+                ths.append(background(lambda: whisper.transcribe(speech), stop))
+            if "vlm" not in skip:
+                ths.append(background(lambda: ollama_generate(vlm_url, vlm_model, "Describe the picture.",
+                                                              images=[img] if img else None, num_predict=150),
+                                      stop))
+            if len(ths) > 1:
+                time.sleep(1.5)
+                rows["while ALL of them work"] = vla.run(15)
+                stop.set()
+                for th in ths:
+                    th.join(timeout=120)
             rep["contention"] = {k: {"median_ms": _med(v), "p90_ms": _p90(v)} for k, v in rows.items()}
             for k, v in rep["contention"].items():
                 print(f"  {k:<24} median {v['median_ms']} ms   p90 {v['p90_ms']} ms")
@@ -298,6 +313,8 @@ def main_from_config(cfg: Dict[str, Any], skip: List[str]) -> int:
         for x in rep["gpus_all_loaded"]:
             print(f"  GPU {x['index']}: {x['used_mib']} / {x['total_mib']} MiB used, {x['util']} % busy")
     finally:
+        if whisper is not None:
+            whisper.stop()
         for url, model in ((llm_url, llm_model), (vlm_url, vlm_model)):
             if url:
                 ollama_unload(url, model)

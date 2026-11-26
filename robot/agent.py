@@ -1,32 +1,41 @@
-"""The agent: the part that decides.
+"""The brain (Phase 4): understands every sentence, plans, and hands the plan to the hands.
 
-One turn runs through these steps (a LangGraph graph):
+One sentence runs through a LangGraph graph:
 
-    understand -> look -> decide -> act
-        |           |        |
-        +-----------+--------+--> answer / ask the user and wait
+    understand --> plan (LLM) --> check (validator) --+--> apply
+        |             |  ^             |              |
+        |             |  +-- repair <--+ (problems,   |
+        |             |      (once)      first time)  |
+        +--> rules --> look --> decide --> act  (fallback: Ollama not running)
 
-  understand : rule reader + LLM  -> what does the user want?
-  look       : the live scene (OpenCV on every camera frame, robot/live.py);
-               the VLM only names colours OpenCV is unsure about
-  decide     : match the wish to the scene. Anything unclear -> ask.
-               Safety checks happen here. The arm never moves on a guess.
-  act        : tell the user what will happen, run the VLA, look again,
-               check the result, try again once, report honestly.
+  plan   : the LLM gets the STATE (live scene, what the arm does, the waiting steps, the
+           recent conversation) and answers with one JSON object (robot/planner.py)
+  check  : the deterministic validator (safety only); a bad plan goes back to the LLM once
+  apply  : queue the steps (robot/hands.py runs them in their own thread), or answer,
+           ask, cancel, pause, resume, stop, go home
+  rules  : the Phase 1-3 rule reader, only when the LLM is not available
 
-Every turn is written to logs/ as one JSON line (what was heard, what was
-seen, what was decided and why). That is the explainability record.
+The brain never waits for the arm: the hands report by themselves. In `sync` mode (tests,
+the old one-sentence-at-a-time use) handle() waits until the hands are idle again.
+Every turn is one JSON line in logs/session_*.jsonl (the explainability record).
 """
 from __future__ import annotations
 
+import collections
+import itertools
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 
-from robot.language import Item, Parsed, combine, llm_understand, parse
+from robot.hands import Hands
+from robot.language import Item, Parsed, combine, parse
+from robot.mouth import Mouth, say_safety
 from robot.perception import Hole, Scene, _join
+from robot.planner import (Plan, View, ask_llm, check_plan, json_dump, normalise_plan, repair_message,
+                           system_prompt, user_message)
 
 log = logging.getLogger(__name__)
 
@@ -42,42 +51,111 @@ class Turn(TypedDict, total=False):
     items: List[Any]
     scene: Any
     steps: List[Dict[str, Any]]
+    plan: Any
+    view: Any
+    user_msg: str
+    spoken: str
+    repaired: bool
+    epoch: int
+    turn: int
+    t_heard: float
+    tasks: List[int]
+
+
+class _HandsVoice:
+    """What the hands say also goes into the conversation memory and the live window."""
+
+    def __init__(self, agent: "Agent") -> None:
+        self.agent = agent
+
+    def say(self, text: str) -> None:
+        self.agent._remember("robot", text)
+        self.agent.last_said = text
+        self.agent.voice.say(text)
+
+    def say_now(self, text: str) -> None:
+        self.agent._remember("robot", text)
+        self.agent.last_said = text
+        say_safety(self.agent.voice, text)
 
 
 class Agent:
     def __init__(self, cfg: Dict[str, Any], eyes: Any, arm: Any, voice: Any,
-                 llm: Any = None, log_dir: Optional[Path] = None) -> None:
+                 llm: Any = None, log_dir: Optional[Path] = None, sync: bool = True,
+                 hands: Optional[Hands] = None) -> None:
         self.cfg, self.eyes, self.arm, self.voice, self.llm = cfg, eyes, arm, voice, llm
+        if hasattr(eyes, "vlm_paused") and callable(getattr(arm, "busy", None)):
+            eyes.vlm_paused = arm.busy          # no VLM while the arm moves (it shares the VLA's GPU)
+        self.holes = [h.lower() for h in cfg["scene"]["holes"]]
         self.n_bins = int(cfg["scene"]["bins"])
-        self.n_holes = len(cfg["scene"]["holes"])
+        self.n_holes = len(self.holes)
         self.opts = cfg.get("agent", {})
+        self.sync = sync
         self.pending: Optional[Dict[str, Any]] = None     # an open question to the user
+        self.question = ""                                 # LLM mode: the robot's open question
+        self.dialog: List[str] = []                        # the person's sentences of the open dialogue
+        self.history: collections.deque = collections.deque(
+            maxlen=2 * int(self.opts.get("history_turns", 4)))
         self.last_why = ""
         self.last_move = ""
         self.last_bin: Optional[int] = None                # bin of the last move ("now the blue one")
         self.busy = False                                  # True while a sentence is handled
         self.last_heard = ""
         self.last_said = ""
+        self.typing = False
         self.log_file = None
+        self._log_lock = threading.Lock()
+        self._turns = itertools.count(1)
         if log_dir is not None:
             log_dir.mkdir(parents=True, exist_ok=True)
             self.log_file = log_dir / f"session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+        self.hands = hands or Hands(cfg, eyes, arm, _HandsVoice(self), log_event=self.log_event)
+        self.hands.on_step_done = self._on_step_done
+        self.hands.start()
+        self.system = system_prompt(self.holes, self.n_bins)
+        self.stream = isinstance(voice, Mouth) and bool(self.opts.get("stream_replies", True))
         self.graph = self._build_graph()
 
     # ============================================================ public ===
-    def handle(self, text: str) -> bool:
-        """Process one user sentence. Returns False when the session should end."""
-        state: Dict[str, Any] = {"text": (text or "").strip(), "said": [], "trace": {}, "go_on": True}
+    def use_llm(self) -> bool:
+        return self.llm is not None and bool(getattr(self.llm, "enabled", True))
+
+    def handle(self, text: str, t_heard: Optional[float] = None, epoch: Optional[int] = None) -> bool:
+        """Process one sentence. Returns False when the session should end."""
+        state: Dict[str, Any] = {"text": (text or "").strip(), "said": [], "trace": {}, "go_on": True,
+                                 "turn": next(self._turns), "tasks": [],
+                                 "t_heard": t_heard if t_heard is not None else time.monotonic(),
+                                 "epoch": self.hands.stop_epoch if epoch is None else epoch}
         self.last_heard = state["text"]
-        t0 = time.time()
+        if state["text"]:
+            self._remember("person", state["text"])
+        t0 = time.monotonic()
         self.busy = True
         try:
             state = self.graph(state)
         finally:
             self.busy = False
-        state["trace"]["seconds"] = round(time.time() - t0, 2)
+        state["trace"]["seconds"] = round(time.monotonic() - t0, 2)
+        if self.sync and state["tasks"]:
+            self.hands.wait_idle()
+            state["trace"]["results"] = [
+                {k: r.get(k) for k in ("hole", "color", "bin", "outcome", "bin_px", "attempts") if k in r}
+                for tid in state["tasks"] for r in self.hands.tasks[tid]["results"]]
         self._log(state)
         return bool(state["go_on"])
+
+    def quick(self, kind: str, text: str, t_heard: Optional[float] = None) -> None:
+        """stop / pause / resume, called by the session at once (any thread, no LLM)."""
+        state: Dict[str, Any] = {"text": text, "said": [], "trace": {"quick": kind}, "go_on": True,
+                                 "turn": next(self._turns), "tasks": [],
+                                 "t_heard": time.monotonic() if t_heard is None else t_heard,
+                                 "epoch": self.hands.stop_epoch}
+        self.last_heard = text
+        self._remember("person", text)
+        t0 = time.monotonic()
+        self._control(state, kind)
+        state["trace"]["ms"] = round((time.monotonic() - t0) * 1000, 1)
+        self._log(state)
 
     def greet(self) -> None:
         text = "Hello, I am your Intuitive Robot. Tell me which pill I should move."
@@ -88,15 +166,20 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
         self.last_said = text
+        self._remember("robot", text)
         self.voice.say(text)
 
+    def close(self) -> None:
+        self.hands.close()
+
     def log_event(self, kind: str, data: Dict[str, Any]) -> None:
-        """Something that was not a user sentence (a scene change, an announcement) -> JSONL log."""
+        """Something that was not a user sentence (scene change, queue change, arm event) -> log."""
         if self.log_file is None:
             return
-        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "event": kind, **data}
+        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "t": round(time.monotonic(), 3),
+                 "event": kind, **data}
         try:
-            with open(self.log_file, "a", encoding="utf-8") as fh:
+            with self._log_lock, open(self.log_file, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
         except OSError as exc:
             log.warning("Could not write the log (%s).", exc)
@@ -104,20 +187,23 @@ class Agent:
     # ============================================================= graph ===
     def _build_graph(self):
         """LangGraph if it is installed, otherwise the same steps in plain Python."""
-        steps = {"look": self._look, "decide": self._decide, "act": self._act}
+        steps = {"rules": self._rules, "look": self._look, "decide": self._decide, "act": self._act,
+                 "plan": self._plan, "check": self._check, "apply": self._apply}
         try:
             from langgraph.graph import END, StateGraph
             g = StateGraph(Turn)
-            g.add_node("understand", self._understand)
+            # node names "do_<step>": older LangGraph (0.2.x, env gpu) refuses a node named like a
+            # state key ("plan"). The steps still return the plain step name in state["next"].
+            g.add_node("do_understand", self._understand)
             for name, fn in steps.items():
-                g.add_node(name, fn)
-            g.set_entry_point("understand")
-            ways = {**{name: name for name in steps}, "end": END}
+                g.add_node(f"do_{name}", fn)
+            g.set_entry_point("do_understand")
+            ways = {**{name: f"do_{name}" for name in steps}, "end": END}
             for name in ("understand", *steps):
-                g.add_conditional_edges(name, lambda s: s["next"], ways)
+                g.add_conditional_edges(f"do_{name}", lambda s: s["next"], ways)
             app = g.compile()
             self.engine = "langgraph"
-            return lambda state: app.invoke(state)
+            return lambda state: app.invoke(state, {"recursion_limit": 40})
         except Exception as exc:  # noqa: BLE001
             log.info("LangGraph not used (%s) - running the same steps directly.", exc)
             self.engine = "plain"
@@ -129,10 +215,29 @@ class Agent:
                 return state
             return run
 
+    def _remember(self, who: str, text: str) -> None:
+        if text:
+            self.history.append((who, text))
+
     def _say(self, state: Dict[str, Any], text: str) -> None:
+        if not text:
+            return
         state["said"].append(text)
         self.last_said = text
-        self.voice.say(text)
+        self._remember("robot", text)
+        if isinstance(self.voice, Mouth):
+            meta = {}
+            if len(state["said"]) == 1:          # the first sentence of the reply: measure the latency
+                meta = {"turn": state["turn"], "t_heard": state["t_heard"], "latency": True}
+            self.voice.say(text, meta=meta)
+        else:
+            self.voice.say(text)
+
+    def _say_safety(self, state: Dict[str, Any], text: str) -> None:
+        state["said"].append(text)
+        self.last_said = text
+        self._remember("robot", text)
+        say_safety(self.voice, text)
 
     # ------------------------------------------------------- 1 understand --
     def _understand(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -143,8 +248,274 @@ class Agent:
             return state
         p = parse(text)
         state["trace"]["rules"] = [i.brief() for i in p.items]
+        if self.pending and self.pending.get("llm"):
+            # LLM mode: the robot asked "Should I move it?" -> a plain yes/no decides (safety)
+            kind = self.pending["kind"]
+            if p.yes and not p.no:
+                pend, self.pending = self.pending, None
+                state["trace"]["confirmed"] = kind
+                self._queue(state, pend["steps"], pend["mode"], pend["text"])
+                return state
+            if p.no or p.cancel:
+                self.pending = None
+                self._say(state, "Okay, I will not do that.")
+                return state
+            self.pending = None                          # something else: a new topic
+        state["next"] = "plan" if self.use_llm() else "rules"
+        return state
 
-        if self.pending and not p.stop:
+    # ============================================================ LLM path ===
+    def _view(self, text: str = "") -> View:
+        snap = self.hands.snapshot()
+        table: Dict[str, Dict[str, Any]] = {}
+        try:
+            scene = self.eyes.look(use_vlm=True)
+            gone = set(self.hands.recent_done())
+            for h in scene.holes:
+                table[h.name] = {"occupied": h.occupied and h.name not in gone,
+                                 "color": h.color if h.occupied else None, "uncertain": h.uncertain}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Looking failed: %s", exc)
+        active = snap["active"]
+        problem = None
+        try:
+            problem = self.arm.ready()
+        except Exception:  # noqa: BLE001
+            pass
+        if snap["stopped"] or (problem and not active):
+            arm = "stopped by the emergency stop; it must go home before it can move again"
+        elif active:
+            phase = (snap.get("arm") or {}).get("phase") or ""
+            arm = (f"moving the {active.get('color') or ''} pill from the {active['hole']} hole to bin "
+                   f"{active['bin']}" + (f" (phase {phase})" if phase else ""))
+        elif snap["paused"]:
+            arm = "paused, waiting for the person to say continue"
+        else:
+            arm = "idle at its rest pose"
+        bins: Dict[int, List[str]] = {}
+        for r in list(self.hands.history):
+            if r.get("outcome") in ("done", "dropped?"):
+                bins.setdefault(r["bin"], []).append(r.get("color") or "pill")
+        history = list(self.history)
+        for i in range(len(history) - 1, -1, -1):       # leave out the sentence being answered now
+            if history[i] == ("person", text):
+                del history[i]
+                break
+        return View(holes=self.holes, n_bins=self.n_bins, table=table,
+                    active={"hole": active["hole"], "bin": active["bin"], "color": active.get("color")}
+                    if active else None,
+                    waiting=[{"hole": s["hole"], "bin": s["bin"], "color": s.get("color")} for s in snap["pending"]],
+                    arm=arm, bins=bins, last_done=self.last_move, last_bin=self.last_bin,
+                    last_why=self.last_why, question=self.question, history=history)
+
+    def _plan(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        state["next"] = "end"
+        view = self._view(state["text"])
+        state["view"] = view
+        user = user_message(view, state["text"])
+        state["user_msg"] = user
+        t0 = time.monotonic()
+        on_sentence = (lambda s: self._say(state, s)) if self.stream else None
+        data, spoken = ask_llm(self.llm, self.system, user, on_sentence)
+        state["trace"]["llm_s"] = round(time.monotonic() - t0, 2)
+        timing = getattr(self.llm, "last_timing", None) or {}
+        if timing.get("first_token_s") is not None:
+            state["trace"]["llm_first_token_s"] = timing["first_token_s"]
+        plan = normalise_plan(data, self.holes)
+        state["trace"]["llm"] = plan.brief() if plan else None
+        if plan is None:
+            state["trace"]["llm_failed"] = True
+            log.warning("The LLM gave no usable answer - using the rule reader for this sentence.")
+            state["next"] = "rules"
+            return state
+        state["plan"], state["spoken"] = plan, spoken
+        state["next"] = "check"
+        return state
+
+    def _check(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        plan: Plan = state["plan"]
+        problems = check_plan(plan, state["view"], state["text"], self.dialog if self.question else [])
+        if problems:
+            state["trace"].setdefault("problems", []).append(problems)
+        if not problems:
+            state["next"] = "apply"
+            return state
+        if not state.get("repaired"):
+            state["repaired"] = True
+            history = [{"role": "user", "content": state["user_msg"]},
+                       {"role": "assistant", "content": json_dump(plan)}]
+            data, _ = ask_llm(self.llm, self.system, repair_message(problems), None, history=history)
+            fixed = normalise_plan(data, self.holes)
+            state["trace"]["repair"] = fixed.brief() if fixed else None
+            if fixed is not None:
+                state["plan"] = fixed
+                state["next"] = "check"
+                return state
+        # still not safe: ask instead of moving
+        state["next"] = "end"
+        self._ask(state, "I am not sure what you want me to do. Please tell me the colour and the bin again.")
+        return state
+
+    def _ask(self, state: Dict[str, Any], question: str) -> None:
+        self.question = question
+        self.dialog.insert(0, state["text"])
+        del self.dialog[3:]
+        self._say(state, question)
+
+    def _apply(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        state["next"] = "end"
+        plan: Plan = state["plan"]
+        a = plan.action
+        spoken = state.get("spoken") or ""
+        state["intent"] = a
+
+        def say_llm(default: str = "") -> None:
+            if spoken:
+                return                                    # already spoken while it was written
+            self._say(state, plan.say or default)
+
+        if a == "ask":
+            if spoken:
+                self.question = spoken
+                self.dialog.insert(0, state["text"])
+                del self.dialog[3:]
+            else:
+                self._ask(state, plan.say or "Can you say that again, please?")
+            return state
+        self.question, self.dialog = "", []
+        if a == "plan":
+            self._plan_steps(state, plan)
+        elif a == "chat":
+            say_llm("I can move pills for you. For example, say: put the red pill in bin 2.")
+        elif a == "goodbye":
+            say_llm("Goodbye. It was nice working with you.")
+            state["go_on"] = False
+        elif a == "ignore":
+            state["trace"]["ignored"] = True
+        else:
+            self._control(state, a)
+        return state
+
+    def _plan_steps(self, state: Dict[str, Any], plan: Plan) -> None:
+        view: View = state["view"]
+        steps = [{"hole": s["hole"], "bin": s["bin"], "color": view.color(s["hole"])} for s in plan.steps]
+        if plan.mode == "add" and not steps:
+            self._say(state, plan.say or "Okay.")
+            return
+        if self.hands.stop_epoch != state["epoch"]:
+            self._say(state, "I stopped, so I will not start that. Tell me again if you still want it.")
+            return
+        problem = None
+        try:
+            problem = self.arm.ready()
+        except Exception:  # noqa: BLE001
+            pass
+        if (problem or self.hands.stopped) and steps:
+            self._say(state, problem or "My arm is stopped. Say go home first.")
+            return
+        waiting = {s["hole"] for s in view.waiting}
+        new = [s for s in steps if plan.mode == "add" or s["hole"] not in waiting]
+        unsure = [s for s in new if view.table.get(s["hole"], {}).get("uncertain")]
+        if unsure:
+            s = unsure[0]
+            self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": plan.mode,
+                            "text": state["text"]}
+            state["trace"]["asked"] = "confirm"
+            self._say(state, f"I think the pill in the {s['hole']} hole is {s['color'] or 'there'}, "
+                             "but I am not fully sure. Should I move it?")
+            return
+        if self.opts.get("confirm_before_moving") and steps:
+            self.pending = {"kind": "go", "llm": True, "steps": steps, "mode": plan.mode,
+                            "text": state["text"]}
+            state["trace"]["asked"] = "go"
+            self._say(state, self._announce(steps) + " Shall I?")
+            return
+        self._queue(state, steps, plan.mode, state["text"])
+
+    def _queue(self, state: Dict[str, Any], steps: List[Dict[str, Any]], mode: str, text: str) -> None:
+        """Say the plan in one short sentence, then give it to the hands."""
+        later = self.hands.busy()
+        if mode == "replace":
+            active = self.hands.snapshot()["active"]
+            if not steps:
+                self._say(state, "Okay. Nothing else is waiting now."
+                          + (" I finish the pill I am moving." if active else ""))
+            else:
+                self._say(state, "Okay. Next I will move " + _join(
+                    [f"the {s['color'] or 'pill'} pill to bin {s['bin']}" for s in steps]) + ".")
+        elif later:
+            self._say(state, "Okay. After this, I will " + self._announce_short(steps) + ".")
+        else:
+            self._say(state, "Okay. " + self._announce(steps))
+        try:
+            if state.get("scene") is not None:
+                scene_text = state["scene"].describe()
+            elif state.get("view") is not None:
+                scene_text = Scene(holes=[Hole(name=h, occupied=bool(v.get("occupied")), color=v.get("color"))
+                                          for h, v in state["view"].table.items()]).describe()
+            else:
+                scene_text = ""
+        except Exception:  # noqa: BLE001
+            scene_text = ""
+        self.last_why = (f"You said: {text}. I saw: {scene_text} So I chose " +
+                         _join([f"the {s['color'] or 'pill'} pill in the {s['hole']} hole for bin {s['bin']}"
+                                for s in steps]) + ".") if steps else self.last_why
+        state["trace"]["steps"] = [f"{s['hole']}->bin {s['bin']}" for s in steps]
+        tid = self.hands.add(steps, text, replace=(mode == "replace"))
+        state["tasks"].append(tid)
+        state["trace"]["queued"] = {"task": tid, "mode": mode, "after_current": later}
+
+    def _control(self, state: Dict[str, Any], action: str) -> None:
+        h = self.hands
+        if action == "stop":
+            was = h.busy()
+            h.stop_now("asked to stop")
+            self._say_safety(state, "I stopped." if was else "I am not moving.")
+        elif action == "cancel":
+            r = h.cancel("asked to cancel")
+            n = len(r["dropped"])
+            if r["active"] is not None:
+                self._say(state, (f"Okay. I cancelled {n} waiting step{'s' if n != 1 else ''}. " if n else "Okay. ")
+                          + "If my arm has not started yet, it stops now; otherwise I finish this pill.")
+            else:
+                self._say(state, f"Okay. I cancelled {n} waiting step{'s' if n != 1 else ''}." if n
+                          else "There is nothing to cancel.")
+        elif action == "pause":
+            r = h.pause()
+            if r["active"] is not None:
+                self._say(state, "Okay. I wait as soon as this pill is done. Say continue when you are ready.")
+            elif r["waiting"]:
+                self._say(state, "Okay, I am waiting. Say continue when you are ready.")
+            else:
+                self._say(state, "Okay. I am not moving anything right now.")
+        elif action == "resume":
+            n = h.resume()
+            self._say(state, "Okay, I continue." if n else "There is nothing waiting to continue.")
+        elif action == "home":
+            if h.busy():
+                self._say(state, "I am still moving. Say stop first if you want me to stop.")
+                return
+            self._say(state, "Okay. I am going back to my rest pose, slowly.")
+
+            def go() -> None:
+                ok = h.go_home()
+                _HandsVoice(self).say("I am back in my rest pose." if ok
+                                      else "I could not go back to my rest pose. Please check the arm.")
+            threading.Thread(target=go, name="go-home", daemon=True).start()
+
+    def _on_step_done(self, r: Dict[str, Any]) -> None:
+        if r.get("outcome") in ("done", "dropped?", "missed"):
+            self.last_move = (f"moved the {r.get('color') or 'pill'} pill from the {r['hole']} hole "
+                              f"to bin {r['bin']} ({r['outcome']})")
+            self.last_bin = r["bin"]
+
+    # ============================================================ rules ====
+    # The Phase 1-3 rule reader: only used when the LLM is not available.
+    def _rules(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        text = state["text"]
+        state["next"] = "end"
+        p = parse(text)
+        if self.pending and not self.pending.get("llm") and not p.stop:
             merged = self._merge_answer(p, text)
             if merged == "cancel":
                 self.pending = None
@@ -164,19 +535,23 @@ class Agent:
         else:
             kept_question = None
 
-        context = f"The last thing you did: {self.last_move}." if self.last_move else ""
-        heard = llm_understand(self.llm, text, self.n_holes, self.n_bins, context)
-        state["trace"]["llm"] = None if heard is None else {
-            "intent": heard["intent"], "moves": [i.brief() for i in heard["items"]]}
-        result = combine(p, heard, self.n_bins, self.last_bin)
+        if p.bye:
+            state["intent"] = "stop"
+            self._say(state, "Goodbye. It was nice working with you.")
+            state["go_on"] = False
+            return state
+        if p.stop:
+            self._control(state, "stop")
+            return state
+        result = combine(p, None, self.n_bins, self.last_bin)
         state["intent"], state["items"] = result["intent"], result["items"]
         state["trace"]["intent"] = result["intent"]
 
-        if result["intent"] == "stop":
-            self._say(state, "Goodbye. It was nice working with you.")
-            state["go_on"] = False
-        elif result["intent"] == "cancel":
-            self._say(state, "Okay. Tell me what I should do next.")
+        if result["intent"] == "cancel":
+            if self.hands.busy():
+                self._control(state, "cancel")
+            else:
+                self._say(state, "Okay. Tell me what I should do next.")
         elif result["intent"] == "say":
             self._say(state, result["problem"])
             if kept_question is not None:
@@ -231,7 +606,6 @@ class Agent:
             used = True
         return used
 
-    # ------------------------------------------------------------- 2 look --
     def _look(self, state: Dict[str, Any]) -> Dict[str, Any]:
         state["next"] = "end"
         # No photo and no "let me take a look": the live scene is always there. The VLM only
@@ -243,6 +617,14 @@ class Agent:
             state["trace"]["error"] = str(exc)
             self._say(state, "I cannot see the table right now. Please check the camera.")
             return state
+        busy = {s["hole"] for s in self.hands.snapshot()["pending"]}
+        active = self.hands.snapshot()["active"]
+        if active:
+            busy.add(active["hole"])
+        gone = set(self.hands.recent_done()) | busy
+        for h in scene.holes:                 # pills the arm is moving or will move are not free
+            if h.name in gone and state["intent"] != "describe":
+                h.occupied = False
         state["scene"] = scene
         state["trace"]["scene"] = scene.summary()
         if state["intent"] == "describe":
@@ -251,7 +633,6 @@ class Agent:
         state["next"] = "decide"
         return state
 
-    # ----------------------------------------------------------- 3 decide --
     def _decide(self, state: Dict[str, Any]) -> Dict[str, Any]:
         state["next"] = "end"
         scene: Scene = state["scene"]
@@ -326,11 +707,20 @@ class Agent:
         state["steps"], state["next"] = steps, "act"
         return state
 
+    def _act(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        state["next"] = "end"
+        if self.hands.stop_epoch != state["epoch"]:
+            self._say(state, "I stopped, so I will not start that. Tell me again if you still want it.")
+            return state
+        self._queue(state, state["steps"], "add", state["text"])
+        return state
+
+    # ========================================================== speaking ===
     @staticmethod
     def _announce(steps: List[Dict[str, Any]]) -> str:
         if len(steps) == 1:
             s = steps[0]
-            return (f"I see the {s['color']} pill in the {s['hole']} hole. "
+            return (f"I see the {s['color'] or 'pill'} pill in the {s['hole']} hole. "
                     f"I will put it in bin {s['bin']}.")
         groups: Dict[tuple, List[str]] = {}
         for s in steps:
@@ -339,86 +729,24 @@ class Agent:
         parts = []
         for (color, bin_), holes in groups.items():
             if len(holes) == 1:
-                parts.append(f"the {color} pill to bin {bin_}")
+                parts.append(f"the {color or 'unknown'} pill to bin {bin_}")
             else:
-                parts.append(f"{words.get(len(holes), len(holes))} {color} pills to bin {bin_}")
+                parts.append(f"{words.get(len(holes), len(holes))} {color or 'unknown'} pills to bin {bin_}")
         return f"I found {len(steps)} pills. I will move {_join(parts)}."
 
-    # -------------------------------------------------------------- 4 act --
-    def _act(self, state: Dict[str, Any]) -> Dict[str, Any]:
-        steps: List[Dict[str, Any]] = state["steps"]
-        scene: Scene = state["scene"]
-        self.last_why = (f"You said: {state['text']}. I looked at the table and saw: "
-                         f"{scene.describe()} So I chose " +
-                         _join([f"the {s['color']} pill in the {s['hole']} hole for bin {s['bin']}"
-                                for s in steps]) + ".")
-        self._say(state, "Okay. " + self._announce(steps))
-        results = []
-        retries = int(self.cfg["vla"].get("retries", 1))
-        verify = bool(self.opts.get("verify_after_move", True))
-        for n, s in enumerate(steps):
-            if len(steps) > 1:
-                self._say(state, f"{'First' if n == 0 else 'Next'}, the {s['color']} pill "
-                                 f"in the {s['hole']} hole.")
-            outcome = "unknown"
-            for attempt in range(retries + 1):
-                code = self.arm.move(s["color"], s["hole"], s["bin"])
-                moved_at = time.monotonic()
-                if code != 0:
-                    outcome = "arm_error"
-                    break
-                if not verify:
-                    outcome = "done"
-                    break
-                try:
-                    after = self.eyes.look(          # live: pictures taken after the arm left
-                        use_vlm=bool(self.opts.get("verify_with_vlm", True)), fresh_after=moved_at)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Could not check the result: %s", exc)
-                    outcome = "done"
-                    break
-                hole: Optional[Hole] = after.hole(s["hole"])
-                if hole is not None and hole.occupied:
-                    outcome = "missed"
-                    if attempt < retries:
-                        self._say(state, "I missed it. Let me try once more.")
-                    continue
-                seen_in_bin = (self.eyes.bin_gained(scene, after, s["bin"], s["color"])
-                               if self.opts.get("verify_bin", True) else None)
-                s["bin_px"] = [scene.bins.get(s["bin"], {}).get(s["color"], 0),
-                               after.bins.get(s["bin"], {}).get(s["color"], 0)]  # before, after
-                outcome = "dropped?" if seen_in_bin is False else "done"
-                scene = after
-                break
-            results.append({**s, "outcome": outcome})
-            self.last_move = f"moved the {s['color']} pill to bin {s['bin']} ({outcome})"
-            self.last_bin = s["bin"]
-            if outcome == "done":
-                self._say(state, f"Done. The {s['color']} pill is in bin {s['bin']}.")
-            elif outcome == "dropped?":
-                self._say(state, f"The {s['color']} pill left its hole, but I cannot see it in "
-                                 f"bin {s['bin']}. Please check.")
-            elif outcome == "missed":
-                self._say(state, f"I am sorry, I could not pick up the {s['color']} pill. "
-                                 "I will stop here.")
-                break
-            else:
-                self._say(state, "Something went wrong with the arm. Please check it.")
-                break
-        if len(steps) > 1 and all(r["outcome"] == "done" for r in results) and len(results) == len(steps):
-            self._say(state, "All done.")
-        state["trace"]["results"] = results
-        state["next"] = "end"
-        return state
+    @staticmethod
+    def _announce_short(steps: List[Dict[str, Any]]) -> str:
+        return "move " + _join([f"the {s['color'] or 'pill'} pill from the {s['hole']} hole to bin {s['bin']}"
+                                for s in steps])
 
     # ---------------------------------------------------------------- log --
     def _log(self, state: Dict[str, Any]) -> None:
         if self.log_file is None:
             return
-        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "heard": state["text"],
-                 "said": state["said"], **state["trace"]}
+        entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "t": round(time.monotonic(), 3),
+                 "turn": state["turn"], "heard": state["text"], "said": state["said"], **state["trace"]}
         try:
-            with open(self.log_file, "a", encoding="utf-8") as fh:
+            with self._log_lock, open(self.log_file, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
         except OSError as exc:
             log.warning("Could not write the log (%s).", exc)
@@ -441,21 +769,40 @@ class SimEyes:
         return None
 
 
+class _SimResult:
+    def __init__(self, outcome: str, first_motion_s: Optional[float] = None) -> None:
+        self.outcome, self.first_motion_s, self.note = outcome, first_motion_s, ""
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "done"
+
+
 class SimArm:
     """A pretend arm: 'moves' the pill in the pretend table (SimEyes, or live.SimTable).
 
     move_s > 0: the move takes that long and goes through the arm phases, so the live
     view and the live detection see a "busy" arm (chat --sim with the live window).
+    rest_s > 0: first it waits at rest that long (like the real model's learned wait), so
+    pause/cancel "before the arm left its rest pose" can be tested.
+    Phase 4: emergency stop, soft stop (pause/cancel at rest) and go home, like the real arm.
     """
 
     PHASES = ("REACH", "GRASP", "CARRY", "RELEASE", "RETURN")
 
-    def __init__(self, eyes: Any, fail_times: int = 0, move_s: float = 0.0) -> None:
+    def __init__(self, eyes: Any, fail_times: int = 0, move_s: float = 0.0, rest_s: float = 0.0) -> None:
         self.eyes, self.fail_times, self.moves = eyes, fail_times, []
-        self.move_s = float(move_s)
+        self.move_s, self.rest_s = float(move_s), float(rest_s)
         self.state: Dict[str, Any] = {"state": "idle", "phase": "", "target": ""}
+        self.last: Optional[_SimResult] = None
+        self._estop = threading.Event()
+        self._soft = threading.Event()
+        self.estops: List[str] = []
+        self.homes = 0
 
     def ready(self) -> Optional[str]:
+        if self._estop.is_set():
+            return "The emergency stop is active. Tell me to go home first."
         return None
 
     def status(self) -> Dict[str, Any]:
@@ -464,26 +811,67 @@ class SimArm:
     def busy(self) -> bool:
         return self.state.get("state") == "moving"
 
-    def _pretend_motion(self, hole: str, bin_: int) -> None:
+    def estop(self, reason: str = "") -> None:
+        self.estops.append(reason)
+        self._estop.set()
+
+    def soft_stop(self) -> None:
+        self._soft.set()
+
+    def go_home(self) -> bool:
+        self.homes += 1
+        self._estop.clear()
+        self.state = {"state": "idle", "phase": "", "target": ""}
+        return True
+
+    def _wait(self, seconds: float) -> str:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self._estop.is_set():
+                return "estop"
+            time.sleep(0.005)
+        return ""
+
+    def _pretend_motion(self, hole: str, bin_: int) -> str:
         self.state = {"state": "moving", "phase": "REST", "target": f"{hole} -> bin {bin_}"}
+        end = time.monotonic() + self.rest_s
+        while time.monotonic() < end:
+            if self._estop.is_set():
+                return "estop"
+            if self._soft.is_set():
+                return "cancelled"
+            time.sleep(0.005)
         step = self.move_s / len(self.PHASES)
         for ph in self.PHASES:
             self.state["phase"] = ph
             if hasattr(self.eyes, "arm_over"):
                 self.eyes.arm_over = ph in ("REACH", "GRASP")
-            time.sleep(step)
+            if self._wait(step):
+                return "estop"
+        return ""
 
     def move(self, color: Optional[str], hole: str, bin_: int) -> int:
         self.moves.append((color, hole, bin_))
         print(f"   [simulated arm] pick {color} from {hole} -> bin {bin_}")
+        self._soft.clear()
         try:
-            if self.move_s > 0:
-                self._pretend_motion(hole, bin_)
+            if self._estop.is_set():
+                self.last = _SimResult("needs_home")
+                return 1
+            stopped = self._pretend_motion(hole, bin_) if (self.move_s > 0 or self.rest_s > 0) else ""
+            if stopped:
+                self.last = _SimResult(stopped)
+                return 1
+            self.last = _SimResult("done", 0.0)
             return self._result(hole, bin_)
         finally:
+            self._soft.clear()
             if hasattr(self.eyes, "arm_over"):
                 self.eyes.arm_over = False
-            self.state = {"state": "idle", "phase": "", "target": ""}
+            if not self._estop.is_set():
+                self.state = {"state": "idle", "phase": "", "target": ""}
+            else:
+                self.state = {"state": "estop", "phase": "", "target": ""}
 
     def _result(self, hole: str, bin_: int) -> int:
         if self.fail_times > 0:

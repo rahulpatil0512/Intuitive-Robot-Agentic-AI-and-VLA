@@ -225,6 +225,20 @@ Cause and fix stay the same: the learned wait at rest, fixed by retraining in Ph
 Tests after this fix: **robot_v2: 74 passed, 1 skipped. gpu: 72 passed, 3 skipped.**
 New test: `test_llm_must_not_guess_a_bin`, plus new cases in `test_combine_agree_disagree_and_free_wording`.
 
+## Phase 3 closed (26 Nov): your answers
+
+- Your `chat --sim` check: "put green bottom left" now asks "Into which bin ...?", and `2` moves it. Fixed.
+- The first red pill of 13:29 **did land in bin 2**. So that "I cannot see it in bin 2" was a false
+  alarm. Since the median-of-8 fix, both moves of retest 2 were checked correctly.
+- Yellow and white are real colours. **A white pill on the white holder is camouflaged:** sometimes the
+  camera sees it, sometimes not. This is a limit of the camera picture, not a bug. The robot marks such
+  pills as "not sure" and asks before it moves one. What would help (your choice, no code needed): a
+  darker holder or a dark ring around each hole, or more light from the side.
+- Gripper pre-close (Phase 2, item 11): you left it to me. **I did not add it.** In retest 2 the first
+  move started after 3.7 s with the gripper open, so it gains little. It would also add an arm motion
+  outside the trained behaviour. A good grasp and a pill that does not fall out depend on the model,
+  so that is part of Phase 5 (retraining on trimmed data).
+
 ## Your robot test
 
 ```

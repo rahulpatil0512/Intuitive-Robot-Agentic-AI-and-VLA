@@ -48,6 +48,8 @@ _NUM_RE = "|".join(sorted(_NUM, key=len, reverse=True))
 _BIN_WORDS = r"(?:bin|bins|been|ben|bean|pin|box|container|basket|tray)"
 
 _STOP_RE = re.compile(r"\b(stop|quit|exit|goodbye|good bye|bye|shut ?down)\b")
+# Phase 4: "stop" stops the ARM; only these end the session.
+_BYE_RE = re.compile(r"\b(quit|exit|goodbye|good bye|bye|bye bye|shut ?down)\b")
 _CANCEL_RE = re.compile(r"\b(cancel|never ?mind|forget it|abort)\b")
 _YES_RE = re.compile(r"^(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|correct|please do|go on|"
                      r"that s right|that is right)\b")
@@ -90,6 +92,7 @@ class Parsed:
     yes: bool = False
     no: bool = False
     stop: bool = False
+    bye: bool = False               # ends the session ("goodbye", "quit"); "stop" alone does not
     cancel: bool = False
     describe: bool = False
     explain: bool = False
@@ -137,7 +140,7 @@ def _where_in(text: str) -> Optional[str]:
 
 def parse(text: str) -> Parsed:
     t = normalise(text)
-    p = Parsed(stop=bool(_STOP_RE.search(t)), cancel=bool(_CANCEL_RE.search(t)),
+    p = Parsed(stop=bool(_STOP_RE.search(t)), bye=bool(_BYE_RE.search(t)), cancel=bool(_CANCEL_RE.search(t)),
                yes=bool(_YES_RE.search(t)), no=bool(_NO_RE.search(t)),
                describe=bool(_DESCRIBE_RE.search(t)), explain=bool(_EXPLAIN_RE.search(t)),
                all_word=bool(_ALL_RE.search(t)), where=_where_in(t))

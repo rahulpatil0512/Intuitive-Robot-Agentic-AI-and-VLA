@@ -97,9 +97,20 @@ class FakeLLM:
 
     def __init__(self, answers):
         self.answers = list(answers)
+        self.users = []                      # what the planner sent (STATE + sentence)
 
-    def chat_json(self, system, user, images=None):
+    def chat_json(self, system, user, images=None, history=None):
+        self.users.append(user)
         return self.answers.pop(0) if self.answers else None
+
+
+def plan(*steps, mode="add", say="Okay."):
+    return {"action": "plan", "say": say, "mode": mode,
+            "steps": [{"hole": h, "bin": b} for h, b in steps]}
+
+
+def reply(action, say=""):
+    return {"action": action, "say": say, "mode": "add", "steps": []}
 
 
 def make_agent(layout, llm=None, fail_times=0, uncertain=None, **agent_opts):
@@ -187,25 +198,32 @@ def test_agent_retry_then_give_up():
 
 
 def test_agent_disagreement_never_moves():
-    llm = FakeLLM([{"intent": "move", "moves": [{"color": "blue", "bin": 1}]}])
+    """Phase 4: the LLM plans the BLUE pill for "the red pill": the validator sends it back once,
+    the LLM insists, so the robot asks instead of moving."""
+    llm = FakeLLM([plan(("top right", 1)), plan(("top right", 1))])
     agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], llm=llm)
     agent.handle("put the red pill in bin 1")
-    assert not arm.moves and "say it again" in mouth.lines[-1]
+    assert not arm.moves and "not sure" in mouth.lines[-1]
+    assert len(llm.users) == 2 and "the pill in the top right hole is blue" in llm.users[1]
 
 
 def test_agent_llm_free_wording_chat_describe_explain_stop():
-    llm = FakeLLM([{"intent": "move", "moves": [{"color": None, "all": True, "bin": 1}]},
-                   {"intent": "chat", "reply": "I am fine, thank you."}])
+    llm = FakeLLM([plan(("top left", 1), ("top right", 1)),
+                   reply("chat", "I am fine, thank you."),
+                   reply("chat", "The holder is empty now."),
+                   reply("chat", "You asked me to tidy up, so I moved both pills to bin 1."),
+                   reply("goodbye", "Goodbye!")])
     agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], llm=llm)
     agent.handle("could you tidy up the holder into the first container")
     assert [m[0] for m in arm.moves] == ["red", "blue"]
+    assert "I found 2 pills. I will move the red pill to bin 1 and the blue pill to bin 1." in mouth.lines[0]
     agent.handle("how are you")
     assert mouth.lines[-1] == "I am fine, thank you."
     agent.handle("what do you see")
-    assert "empty" in mouth.lines[-1]
+    assert "top left = empty" in llm.users[2] and "bin 1 has 2 pills (red, blue)" in llm.users[2]
     agent.handle("why did you do that")
-    assert "You said" in mouth.lines[-1]
-    assert agent.handle("goodbye") is False
+    assert "You said: could you tidy up" in llm.users[3]            # the reason is in the STATE
+    assert agent.handle("goodbye") is False and mouth.lines[-1] == "Goodbye!"
 
 
 def test_agent_confirm_before_moving_option():
@@ -221,7 +239,9 @@ def test_agent_writes_a_log(tmp_path):
     eyes = SimEyes(dict(zip(HOLES, ["red", "", "", ""])))
     agent = Agent(cfg, eyes, SimArm(eyes), Mouth(), None, log_dir=tmp_path)
     agent.handle("put the red pill in bin 2")
-    entry = json.loads(agent.log_file.read_text(encoding="utf-8").splitlines()[0])
+    lines = [json.loads(x) for x in agent.log_file.read_text(encoding="utf-8").splitlines()]
+    entry = next(x for x in lines if "heard" in x)
+    assert any(x.get("event") == "step_done" for x in lines)         # the hands log their steps too
     assert entry["results"][0]["outcome"] == "done" and entry["scene"]["top left"] == "red"
 
 
@@ -537,10 +557,13 @@ def test_not_found_names_the_hole_and_what_is_there():
 
 
 def test_llm_must_not_guess_a_bin():
-    """Retest 26 Nov: 'put green bottom left' went to bin 1 - the LLM had guessed it."""
-    llm = FakeLLM([{"intent": "move", "moves": [{"color": "green", "bin": 1}]}])
+    """Retest 26 Nov: 'put green bottom left' went to bin 1 - the LLM had guessed it.
+    Phase 4: the validator refuses a bin nobody said; the LLM then asks."""
+    llm = FakeLLM([plan(("bottom left", 1)), reply("ask", "Into which bin, 1 or 2?"),
+                   plan(("bottom left", 2))])
     agent, arm, mouth, _ = make_agent(["", "", "green", ""], llm=llm)
     agent.handle("put green bottom left")
-    assert not arm.moves and "which bin" in mouth.lines[-1].lower()
+    assert not arm.moves and mouth.lines[-1] == "Into which bin, 1 or 2?"
+    assert "did not say bin 1" in llm.users[1]
     agent.handle("2")
     assert arm.moves == [("green", "bottom left", 2)]

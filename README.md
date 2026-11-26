@@ -75,6 +75,8 @@ python main.py phase-check                   # phase detection on the 48 recordi
 python main.py gpu-report                    # memory and speed of every model
 python main.py live                          # live window + detection + spoken changes, NO arm
 python main.py chat --sim                    # agent + live window on a pretend table, NO arm
+python main.py eval-agent                    # Phase 4: test sentences against the real LLM, NO arm
+python main.py latency                       # Phase 4: reply times, pretend arm, NO arm
 ```
 
 ### v2 live eyes (Phase 3)
@@ -98,6 +100,71 @@ How it decides (all settings in `config.yaml`, section `live`):
 | Camera owner | The robot opens the cameras once; everything else reads its pictures (Windows allows only one opener). `python main.py live` is the one owner when no robot runs, so do not run it together with `chat`/`voice`. |
 
 In `chat --sim` you can change the pretend table while chatting: `!put red top left`, `!take top left`, `!table`.
+
+### v2 talking while the arm works (Phase 4)
+
+Five parts run at the same time and pass work to each other through queues:
+
+| Part | What it does |
+|---|---|
+| **Ears** | The microphone is always on. Whisper runs in its **own process** on GPU 0, so it never slows the arm's model. |
+| **Brain** | The LLM (`qwen2.5:7b-instruct`, GPU 0) reads your sentence together with what the eyes see, what the arm does, what is waiting, and the last sentences. It answers with a plan as JSON. Fixed code then **checks** the plan (below). If Ollama is down, the old rule reader takes over. |
+| **Hands** | A task queue. The arm does one pill at a time; new tasks wait their turn. |
+| **Eyes** | As in Phase 3. |
+| **Mouth** | One speech queue with priorities: safety messages first ("I stopped."), then answers, then scene news. |
+
+**What the code checks before the arm may move** (`robot/planner.py`, `check_plan`): every hole exists,
+has a pill, is not being moved, and is used once; the bin exists **and you said it** (the LLM may
+never choose a bin); the colour matches what you said; "except / skip / leave / don't move X" is
+respected; "the red ones in bin 1" puts no red pill into bin 2; with several pills of one colour and
+no "which", it asks; a changed queue keeps every waiting step you did not remove. If the plan fails,
+the LLM gets one chance to repair it. If it still fails, the robot asks you instead of moving.
+
+**Talking during a task** (typed or spoken, while the arm moves):
+
+| You say | The robot |
+|---|---|
+| "What are you doing?" | answers; the arm keeps going |
+| "And after that the green one to bin 1" | "Okay. After this, I will ..." (queued) |
+| "No, the blue one should go to bin 1" / "skip the blue one" / "do the red one first" | changes the waiting steps |
+| "Cancel everything else" | finishes the current pill, drops the rest |
+| **"Stop"** | the arm stops **at once** (decided by the code, without the LLM: about 0.2 s). Then "go home". |
+| "Wait" / "pause" | if the arm has not left its rest pose: it does not start; otherwise it finishes this pill, then waits |
+| "Continue" | goes on with the waiting steps |
+| "Goodbye" / "quit" | ends the program. "Stop" no longer ends it. |
+
+**Listening settings** (`config.yaml`, section `listen`):
+
+- `mode: always` (default): you just talk. The LLM ignores sentences meant for other people
+  ("Anna, are you coming to lunch?"). With `mode: wake_word` only sentences starting with "robot"
+  or "hey robot" count. "Stop" always counts.
+- **Barge-in**: start talking while the robot talks, and it stops and listens.
+- **Its own voice**: the robot ignores what it just said. With loud speakers next to the microphone a
+  **headset** is best; otherwise lower the speaker volume or raise `barge_factor`.
+- `silence_s: 0.7`: this much quiet ends your sentence. Shorter = faster replies, but long pauses
+  in your sentence cut it.
+
+**Measured speed** (`python main.py latency`, pretend arm, 26 Nov): the robot's voice starts
+about **1.6 s** after your last word (about 2.3 s including the 0.7 s of quiet it waits for).
+"Okay." for a pick is heard after about 1.0 s, and the pretend arm starts at the same time.
+"Stop" reaches the arm 0.2 s after the word ends. The real arm adds the time the model waits at rest
+before it moves (Phase 3: 2 to 18 s; Phase 5 trains this away).
+
+```
+python main.py eval-agent                    # 38 test sentences against the real LLM (no arm)
+python main.py eval-agent --model qwen2.5:3b # compare another pulled model
+python main.py latency                       # reply times of ears, brain and mouth (pretend arm)
+python main.py chat --sim                    # try everything above by typing, NO arm
+python main.py voice --sim                   # the same by speaking, NO arm
+```
+
+Every sentence heard, every decision, every queue change and every arm event goes to
+`logs\session_....jsonl`.
+
+**GPUs** (`python main.py gpu-report`): GPU 0 = LLM + Whisper, GPU 1 = smolVLA + VLM. The LLM and
+Whisper slow the VLA by only ~3 %, but the VLM doubles its inference time (same card). So the VLM is
+**not asked while the arm moves** (`vlm.pause_while_arm_moves: true`); an unsure colour is named
+after the move.
 
 ---
 
@@ -305,8 +372,10 @@ two
 put everything except black in bin 1
 what do you see
 why did you do that
-stop
+goodbye
 ```
+
+(`stop` stops the arm; `goodbye` or `quit` ends the program.)
 
 Other pretend tables: `python main.py chat --sim red,red,empty,blue`
 
@@ -530,7 +599,8 @@ python main.py chat       # typing
 python main.py voice      # speaking
 ```
 
-Wait for `[listening - speak now]`, then speak.
+Wait for `[listening all the time ...]`, then speak whenever you want, also while the arm moves
+(see "v2 talking while the arm works" above).
 
 ### What you can say
 
@@ -550,11 +620,13 @@ Wait for `[listening - speak now]`, then speak.
 | "What do you see?" | describes the holder |
 | "Why did you do that?" | explains its last decision |
 | "Never mind" | cancels the open question |
-| "Stop" / "Goodbye" | ends |
+| "Stop" | stops the arm at once |
+| "Goodbye" / "Quit" | ends |
 
 ### How it stays safe
 
-- Two readers check your sentence (fixed rules + LLM). They disagree -> no move.
+- The LLM plans; fixed code checks every plan (holes, pills, bins you said, colours). A plan
+  that fails twice is never carried out: the robot asks you instead.
 - OpenCV checks each hole 10 times per second; a pill with an unclear colour is named by the VLM.
   Still unsure -> the robot asks you.
 - After every move it looks again (fresh live pictures). Pill still there -> it tries
@@ -611,6 +683,9 @@ Work through this in order. Change one thing at a time.
 | `python main.py move --color red --bin 2` | one move without voice (`--hole "top left"`, `--dry-run`) |
 | `python main.py chat` | type to the robot (`--sim` = no robot) |
 | `python main.py voice` | speak to the robot (`--sim` = no robot) |
+| `python main.py eval-agent` | 38 test sentences against the real LLM, no arm (`--model` = another model) |
+| `python main.py latency` | reply times of ears, brain, mouth; pretend arm (`--play` = audible) |
+| `python main.py gpu-report` | memory and speed of every model, and the VLA's speed while the others work |
 | `python -m pytest tests -q` | self-tests |
 
 ---
