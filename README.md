@@ -573,6 +573,32 @@ python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_tar
 
 - **target accuracy** must be well above 12 % (guessing). Aim for 75 % or more.
 - You can run it on the 5 000-step checkpoint while training continues.
+- **start check** (Phase 5): the arm at rest with its target set. How often does the model's
+  predicted move really start (a joint more than 20 units, a real start is 61 to 67)? The first
+  model: only 11 % (it "waits" ~9 chunks, the 2 to 18 s wait on the robot).
+
+### Phase 5: retrain without the learned wait (env robot_v2)
+
+The recordings stand still about **8 s** before the arm moves (median of 48), and the model
+copied that wait. Step A makes a copy that keeps only 0.5 s of rest before the first and after
+the last motion. Your recordings are not changed.
+
+```
+conda activate robot_v2
+cd E:\Rahul\Intuitive_Robot
+python main.py trim-dataset --analyse     # A0: only the numbers (seconds per episode)
+python main.py trim-dataset               # A: write datasets\intuitive_pills_48_target_trim (~25 min)
+python main.py train --trimmed --gpu 0 --dry-run    # B0: shows the command, starts nothing
+python main.py train --trimmed --gpu 0              # B: YOU start the training (hours)
+python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_target_trim/checkpoints/020000/pretrained_model
+```
+
+- Output: `outputs\train\smolvla_intuitive_pills_48_target_trim\...` (the old model stays as it is).
+- **Only one GPU per training.** On this Windows PC one model cannot be trained on two GPUs
+  (PyTorch has no NCCL on Windows, and its fallback "gloo" crashes on GPU data, tested 26 Nov).
+  The second GPU can run a second training at the same time: `--gpu 1`.
+- Compare old and new with `check-model` (target accuracy and **start check**), then on the robot
+  with `test-vla --policy ...` and `runtime-test --policy ... --switch release`.
 
 ---
 
@@ -686,6 +712,8 @@ Work through this in order. Change one thing at a time.
 | `python main.py eval-agent` | 38 test sentences against the real LLM, no arm (`--model` = another model) |
 | `python main.py latency` | reply times of ears, brain, mouth; pretend arm (`--play` = audible) |
 | `python main.py gpu-report` | memory and speed of every model, and the VLA's speed while the others work |
+| `python main.py trim-dataset` | idle time of the recordings + a trimmed copy (`--analyse` = only the numbers) |
+| `python main.py train --trimmed --gpu 0` | train on the trimmed copy, on one GPU (`--dry-run` first) |
 | `python -m pytest tests -q` | self-tests |
 
 ---

@@ -31,6 +31,10 @@
     python main.py gpu-report         measure GPU memory and speed of every model
     python main.py make-mock-frames   camera pictures for --mock (from a recording)
 
+  PHASE 5 (retraining without the learned wait; nothing here moves the arm or starts a training)
+    python main.py trim-dataset       idle time of the recordings + a trimmed copy (--analyse = numbers only)
+    python main.py train --trimmed --gpu 0 --dry-run   the training command for the trimmed copy
+
   PHASE 4 (talking while the arm works; no arm moves in these two)
     python main.py eval-agent         the evaluation sentences against the real LLM (--model to compare)
     python main.py latency            reply times of ears, brain and mouth (pretend arm; --play = audible)
@@ -252,7 +256,12 @@ def cmd_check(cfg) -> int:
     else:
         print("  [TODO] Recording plan: run  python main.py plan")
     policy = lr.find_policy()
-    print(f"  [{' OK ' if policy else 'TODO'}] Trained model: {policy or 'none yet (python main.py train)'}\n")
+    print(f"  [{' OK ' if policy else 'TODO'}] Trained model: {policy or 'none yet (python main.py train)'}")
+    import copy as _copy
+    tcfg = _copy.deepcopy(cfg)
+    err = use_trimmed_dataset(tcfg)
+    print(f"  [{' OK ' if not err else 'TODO'}] Phase 5 trimmed dataset: "
+          + (str(Path(tcfg['dataset']['dir']) / tcfg['dataset']['name']) if not err else err) + "\n")
     return 0
 
 
@@ -370,7 +379,40 @@ def cmd_record(cfg, count) -> int:
     return cmd_status(cfg)
 
 
-def cmd_train(cfg, resume, dry) -> int:
+def use_trimmed_dataset(cfg) -> str:
+    """Phase 5: point the dataset settings at the trimmed copy (python main.py trim-dataset).
+    Returns "" or an error. The copy keeps every episode in the same order, so the episode
+    numbers of training.exclude_episodes still mean the same takes; checked here."""
+    import json as _json
+    ds, t = cfg["dataset"], cfg.get("trim") or {}
+    src = Path(str(ds["dir"])) / str(ds["name"])
+    name = str(t.get("name") or f"{ds['name']}_trim")
+    root = resolve(str(t.get("dir", "datasets"))) / name
+    try:
+        n_src = _json.loads((src / "meta" / "info.json").read_text(encoding="utf-8"))["total_episodes"]
+        n_dst = _json.loads((root / "meta" / "info.json").read_text(encoding="utf-8"))["total_episodes"]
+    except FileNotFoundError as exc:
+        return f"not found: {exc.filename}. Make it first:  python main.py trim-dataset"
+    if n_src != n_dst:
+        return (f"the trimmed copy has {n_dst} episodes, the original {n_src}: the episode numbers of "
+                "training.exclude_episodes would point at other takes. Tell me before training.")
+    ds["dir"], ds["name"] = str(root.parent), name
+    return ""
+
+
+def cmd_train(cfg, resume, dry, trimmed=False, gpu=None) -> int:
+    import os as _os
+    if trimmed:
+        err = use_trimmed_dataset(cfg)
+        if err:
+            print(f"[ERROR] trimmed dataset: {err}")
+            return 1
+    if gpu is not None:
+        # one training per GPU (multi-GPU training of ONE model does not work on Windows here:
+        # no NCCL, and gloo crashes on GPU tensors - measured 26 Nov, PHASE5_REPORT.md)
+        _os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        _os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        print(f"Training on GPU {gpu} only (CUDA_VISIBLE_DEVICES={gpu}).")
     store, lr = PlanStore(cfg), LeRobot(cfg)
     bad = store.bad_episodes() if store.exists() else []
     episodes = store.good_episodes() if bad else None
@@ -1027,6 +1069,8 @@ def main() -> int:
     sp = sub.add_parser("train")
     sp.add_argument("--resume", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--trimmed", action="store_true", help="Phase 5: train on the trimmed copy (trim-dataset)")
+    sp.add_argument("--gpu", type=int, default=None, help="train on this GPU only (0 or 1)")
     sp = sub.add_parser("runtime-test", help="v2: load once, several moves in a row")
     sp.add_argument("--mock", action="store_true", help="no arm: pretend motors + recorded pictures")
     sp.add_argument("--steps", default="", help='e.g. "top left:1, top right:2, bottom left:1"')
@@ -1041,6 +1085,9 @@ def main() -> int:
     sp.add_argument("--episode", type=int, default=0)
     sp.add_argument("--seconds", type=float, default=8)
     sub.add_parser("phase-check")
+    sp = sub.add_parser("trim-dataset", help="Phase 5: idle time of the recordings + a trimmed copy (original unchanged)")
+    sp.add_argument("--analyse", action="store_true", help="only measure, write nothing")
+    sp.add_argument("--keep", type=float, default=None, help="seconds of rest kept before/after (config trim.keep_s)")
     sp = sub.add_parser("eval-agent", help="Phase 4: the evaluation sentences against the real LLM (no arm)")
     sp.add_argument("--model", default="", help="another pulled Ollama model, e.g. qwen2.5:3b")
     sp = sub.add_parser("latency", help="Phase 4: reply times of the whole robot at the desk (pretend arm)")
@@ -1088,6 +1135,9 @@ def main() -> int:
             from robot.mock_frames import make
             print("Saved:", make(cfg, args.episode, args.seconds))
             return 0
+        if args.cmd == "trim-dataset":
+            from robot.trim_dataset import main_from_config as trim_dataset
+            return trim_dataset(cfg, analyse_only=args.analyse, keep_s=args.keep)
         if args.cmd == "phase-check":
             from robot.phase_check import main_from_config as phase_check
             return phase_check(cfg)
@@ -1120,7 +1170,7 @@ def main() -> int:
             print("Marked bad." if ok else "No recorded episode with that number.")
             return 0 if ok else 1
         if args.cmd == "train":
-            return cmd_train(cfg, args.resume, args.dry_run)
+            return cmd_train(cfg, args.resume, args.dry_run, trimmed=args.trimmed, gpu=args.gpu)
         if args.cmd == "move":
             return cmd_move(cfg, args.color.lower() if args.color else None, args.bin, args.hole,
                             args.dry_run)

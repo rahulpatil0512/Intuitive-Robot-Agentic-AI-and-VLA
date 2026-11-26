@@ -104,6 +104,78 @@ def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[s
             "device": device, "num_steps": getattr(cfg, "num_steps", None)}
 
 
+def start_check(policy_path: Path, dataset_root: Path, repo_id: str, episodes: int = 16, seeds: int = 8,
+                device: str = "cuda", leave: float = 20.0, num_steps: int = 0) -> Dict[str, Any]:
+    """Phase 5: does the model START moving when the arm is at rest and a target is set?
+
+    Input: the FIRST frame of recorded episodes (arm at rest, its true target), like the robot
+    right after "put the red pill in bin 2". smolVLA has no clock and the picture at rest hardly
+    changes, so every chunk it predicts there is a new random draw (the flow-matching noise):
+    "go" or "wait". On the robot it waits until one draw says "go" - that is the random
+    1.8 to 18 s wait. So the number that matters: in how many draws does the predicted chunk
+    leave rest (a joint more than `leave` units away from the first predicted action)?
+    Expected wait on the robot ~ (1 / that share) chunks.
+    Why 20 units: a real departure in the recordings changes a joint by 61 to 67 units in its first
+    1.7 s; the current model's chunks at rest mostly change 1.4 to 8.6 units (the wiggle you see),
+    sometimes 12 to 22 (a hesitant start). Measured 26 Nov.
+    """
+    import numpy as np
+    import torch
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+
+    if device == "cuda" and not torch.cuda.is_available():
+        device = "cpu"
+    cfg = PreTrainedConfig.from_pretrained(str(policy_path))
+    cfg.device = device
+    if num_steps and hasattr(cfg, "num_steps"):
+        cfg.num_steps = num_steps
+    policy = get_policy_class(cfg.type).from_pretrained(str(policy_path), config=cfg).to(device).eval()
+    pre, _post = make_pre_post_processors(cfg, pretrained_path=str(policy_path),
+                                          preprocessor_overrides={"device_processor": {"device": device}})
+    mean = std = None
+    for step in getattr(pre, "steps", []):        # the action statistics: back to joint units
+        stats = getattr(step, "stats", None) or {}
+        if ACTION in stats and "mean" in stats[ACTION] and "std" in stats[ACTION]:
+            mean = torch.as_tensor(np.asarray(stats[ACTION]["mean"]), dtype=torch.float32).reshape(-1)
+            std = torch.as_tensor(np.asarray(stats[ACTION]["std"]), dtype=torch.float32).reshape(-1)
+    if mean is None:
+        raise ValueError("No action statistics in the model's preprocessor.")
+    ds = LeRobotDataset(repo_id, root=dataset_root)
+    fps = float(ds.meta.fps)
+    total = ds.meta.total_episodes
+    pick = sorted(set(int(x) for x in np.linspace(0, total - 1, min(episodes, total))))
+    draws, go, first, sizes = 0, 0, [], []
+    per_ep = []
+    for ep in pick:
+        item = ds[int(ds.meta.episodes[ep]["dataset_from_index"])]
+        batch = pre({k: (v.unsqueeze(0) if torch.is_tensor(v) else [v]) for k, v in item.items()})
+        n_go = 0
+        for seed in range(seeds):
+            policy.reset()
+            torch.manual_seed(seed)
+            with torch.no_grad():
+                pred = policy.predict_action_chunk(batch)[0].float().cpu()
+            a = pred[:, :mean.numel()] * std + mean                     # joint units
+            change = (a[:, :5] - a[0, :5]).abs().max(dim=1).values
+            moved = change > leave
+            sizes.append(float(change.max()))
+            draws += 1
+            if bool(moved.any()):
+                go += 1
+                n_go += 1
+                first.append(int(torch.argmax(moved.int())) / fps)
+        per_ep.append({"episode": ep, "go": n_go, "of": seeds})
+    share = go / max(1, draws)
+    chunk_s = int(getattr(cfg, "chunk_size", 50)) / fps
+    return {"draws": draws, "go": go, "share": share, "per_episode": per_ep,
+            "first_motion_s_median": float(np.median(first)) if first else None,
+            "change_median": float(np.median(sizes)) if sizes else None, "leave": leave,
+            "chunk_s": chunk_s, "num_steps": getattr(cfg, "num_steps", None),
+            "expected_wait_chunks": (1 / share) if share else None}
+
+
 def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16, num_steps: int = 0) -> int:
     from robot.config import resolve
     from robot.lerobot_cli import LeRobot
@@ -131,4 +203,21 @@ def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16, 
     else:
         print("\n  -> The model does NOT follow the target. Do not test it on the robot yet; "
               "send me this output.")
+    # Phase 5: does it start at once? (first frame of the ORIGINAL recordings = arm at rest)
+    src_root = Path(str(cfg["dataset"]["dir"])) / str(cfg["dataset"].get("start_check_name") or cfg["dataset"]["name"])
+    src_repo = f"{cfg['dataset'].get('repo_prefix', 'local')}/{src_root.name}"
+    print("\nStart check: the arm at rest with its target set (first frame of 16 recordings, 8 tries each) ...")
+    s = start_check(Path(path), src_root, src_repo, device=str(cfg["training"].get("device", "cuda")),
+                    num_steps=num_steps)
+    print(f"  biggest joint change inside a chunk at rest: median {s['change_median']:.1f} units "
+          f"(a real start in your recordings: 61 to 67)")
+    print(f"  the predicted move really starts (> {s['leave']:.0f} units) in {s['go']} of {s['draws']} tries "
+          f"({100 * s['share']:.0f} %)"
+          + (f", first motion {s['first_motion_s_median']:.1f} s into the chunk (median)"
+             if s["first_motion_s_median"] is not None else ""))
+    if s["share"] > 0:
+        print(f"  -> on the robot it should start after about {s['expected_wait_chunks']:.1f} chunk(s) "
+              f"of {s['chunk_s']:.1f} s on average")
+    else:
+        print("  -> it never starts in these tries: the learned wait at rest is strong")
     return 0

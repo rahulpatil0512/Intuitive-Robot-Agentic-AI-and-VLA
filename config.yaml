@@ -55,6 +55,15 @@ dataset:
   display_data: false
   seed: 7                     # same seed = same recording plan
 
+# Phase 5: the trimmed copy of the dataset above (python main.py trim-dataset). The recordings stand
+# still ~8 s before the first motion (median); the model learned that wait. The copy keeps only
+# keep_s of rest before the first and after the last motion. The original is never changed.
+trim:
+  keep_s: 0.5                 # seconds of rest kept at the start and the end of every episode
+  threshold: 1.0              # "moving" = a joint this far (joint units) from its rest value
+  dir: datasets               # inside the project (git-ignored)
+  name: ""                    # empty = <dataset name>_trim
+
 # ---------------------------------------------------------------- training --
 training:
   policy: smolvla             # which entry of "policies" below to train
