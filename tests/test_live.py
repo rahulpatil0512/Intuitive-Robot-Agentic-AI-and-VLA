@@ -148,8 +148,12 @@ def test_fresh_scene_waits_for_new_pictures():
 # ============================================================ announcer ===
 def test_describe_change_sentences():
     before = {"top left": "red", "top right": None, "bottom left": "blue", "bottom right": None}
+    # white on the white holder is never sure: "a pill", and later "the pill ... is gone"
     assert describe_change(before, {**before, "top right": "green", "bottom right": "white"}) == \
-        "I can see a green pill in the top right hole and a white pill in the bottom right hole now."
+        ("I can see a green pill in the top right hole and a pill (I am not sure about its colour) "
+         "in the bottom right hole now.")
+    assert describe_change({**before, "top right": "white"}, before) == \
+        "The pill in the top right hole is gone."
     assert describe_change(before, {**before, "top left": None}) == \
         "The red pill in the top left hole is gone."
     assert describe_change(before, {h: None for h in before}) == "The pill holder is empty now."
@@ -288,3 +292,20 @@ def test_live_on_recorded_camera_pictures():
     for i in range(10):
         live2.step(empty, i * 0.1)
     assert summary(live2) == {h: "empty" for h in HOLES}
+
+
+def test_bin_check_uses_several_pictures():
+    """One dark picture over the bin (shadow, reflection) must not hide a pill that is there."""
+    cfg, table, eyes = setup({"top left": "red"})
+    live = LivePerception(eyes, table, cfg)
+    c = Clock(live, table).run(5)
+    table.take("top left")
+    table.bins.setdefault(2, []).append("red")
+    c.run(5)
+    seen = live.scene(timeout=0).bins[2].get("red", 0)
+    assert seen > 0
+    odd = table.render().copy()
+    x1, y1, x2, y2 = eyes.map.bins[2]
+    odd[min(y1, y2):max(y1, y2), min(x1, x2):max(x1, x2)] = 0      # one black picture
+    c.run(1, picture=odd)
+    assert live.scene(timeout=0).bins[2].get("red", 0) == seen

@@ -161,6 +161,8 @@ class Voice(_Speaking):
             if model.is_file() and voices.is_file():
                 try:
                     from kokoro_onnx import Kokoro
+                    # "words count mismatch" after every sentence: harmless phonemizer noise
+                    logging.getLogger("phonemizer").setLevel(logging.ERROR)
                     self._kokoro = Kokoro(str(model), str(voices))
                     self.engine = "kokoro"
                     return self.engine

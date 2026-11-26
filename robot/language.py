@@ -150,7 +150,11 @@ def parse(text: str) -> Parsed:
         clause = clause.strip()
         if not clause:
             continue
-        colors = [canon_color(c) for c in re.findall(rf"\b({_COLOR_RE})\b", clause)]
+        found = list(re.finditer(rf"\b({_COLOR_RE})\b", clause))
+        colors = [canon_color(c.group(1)) for c in found]
+        # "the red pills" (plural) = every red pill, like "all red pills"
+        plural = {canon_color(c.group(1)) for c in found
+                  if re.match(r"\s+(?:pills|capsules|tablets|ones)\b", clause[c.end():])}
         bin_ = _bin_in(clause)
         is_all = bool(_ALL_RE.search(clause))
         where = _where_in(clause)
@@ -158,7 +162,7 @@ def parse(text: str) -> Parsed:
             p.bins.append(bin_)
         if colors:
             for c in colors:
-                sequence.append(Item(color=c, bin=bin_, all=is_all, where=where))
+                sequence.append(Item(color=c, bin=bin_, all=is_all or c in plural, where=where))
                 p.colors.append(c)
         elif is_all and (_PILL_RE.search(clause) or _MOVE_RE.search(clause)
                          or "everything" in clause):

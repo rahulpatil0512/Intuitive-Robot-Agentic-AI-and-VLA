@@ -130,10 +130,63 @@ this change, the first "what do you see" took 36 s).
 | live window (Tk) | about 13 pictures per second (target 15) |
 | cover check on your recorded pictures (arm at rest) | 5.3 (pause threshold 30) |
 
-`chat --sim` run (typed lines, real window): greeting with the scene; `!put green bottom left` â†’
-"I can see a green pill in the bottom left hole now."; "put the red pill in bin 2" â†’ moved, "Done",
-no announcement of its own move; `!take top right` â†’ "The blue pill in the top right hole is gone.";
-"what do you see" â†’ the live scene.
+`chat --sim` run (typed lines, real window): greeting with the scene; `!put green bottom left` ->
+"I can see a green pill in the bottom left hole now."; "put the red pill in bin 2" -> moved, "Done",
+no announcement of its own move; `!take top right` -> "The blue pill in the top right hole is gone.";
+"what do you see" -> the live scene.
+
+## Update after robot test 1 (26 Nov)
+
+Your run: `check`, `live`, `chat --sim`, `chat` on the arm (4 moves, all pills in bin 2).
+
+**What worked**
+- `check`: live window via Tk. `live`: 10.0 Hz, 25 scene events, 12 sentences, 4962 window pictures.
+  Pills added, removed, several at once (one sentence), holder empty: all as planned.
+- A hand over a hole was sometimes read as an "orange pill" for a moment (added/removed/added in
+  the bottom right). Nothing was said, because the announcer waits for a calm table. Good.
+- On the arm: no announcement of the robot's own moves (all 4 marked `by_robot`), EYES paused while
+  moving, 4 of 4 pills picked and placed, RTC loop 29.9 to 30.0 Hz, 0 ticks over budget.
+
+**Problems found, and fixed in Phase 3**
+
+| what you saw | cause | fix |
+|---|---|---|
+| "I do not see a red pill. I see blue and red." (there WAS a red pill, in another hole) | The message ignored the hole you named. | Now: "I do not see a red pill in the top left hole. I see a red pill in the top right hole and a blue pill in the bottom left hole." |
+| "put the red pills in bin 2" asked "Which one?" again | "pills" (plural) was not read as "all of them". The LLM got it ("all red"), the rule reader did not, and the rule reader wins on details. | The rule reader now reads "the red pills / the red ones" as all red pills. (The LLM alone still cannot make the robot move MORE pills than the rules read: safer.) |
+| "Done. ... First, the red pill. Next, the red pill." | The hole was not named. | "First, the red pill in the top left hole." |
+| `chat --sim`: answered "3" to "which bin, 1 to 2?", then "2" was not understood | A wrong bin number threw the open question away. | "I have only 2 bins. Which bin, 1 to 2?" and the question stays open. |
+| `chat --sim`: "LLM not reachable", "VLM not reachable" | The simulation did not start the Ollama servers. | `--sim` starts them too (no arm involved). |
+| First move: "The red pill left its hole, but I cannot see it in bin 2. Please check." | The bin check used ONE picture and needs 60 red pixels in the bin box. The later 3 moves to the same bin were fine. A shadow or a pill in a corner of the bin can do this. **Guess, not proven**: there was no picture saved. | The bin check now uses the median of the last 8 calm pictures (like the holes). The session log now has `bin_px: [before, after]` for every move, so the next time I can see the numbers. |
+| Robot sentences written over your half-typed line (`put the red pill in bin 2robot> ...`) | Announcements in text mode. | A new line before the announcement and a fresh `you  >` after it. What you typed is kept. |
+| `WARNING | words count mismatch ...` after every spoken sentence | Harmless warning of the phonemizer (used by the Kokoro voice). | Silenced. |
+| Only 3 trace files for 4 moves | The 2nd "top right -> bin 2" overwrote the 1st trace. | Trace names have a move number: `trace_<time>_move01_step1_...csv`. |
+| Pill removed after "not sure about its colour" was called "the white pill" | white/grey were unsure when added but named when removed. | Now "The pill in the ... hole is gone." |
+
+**Shaking and the long wait before the first pick (not fixed in Phase 3)**
+
+Time until the arm left the rest pose (REACH), from your console:
+
+| move | REACH after |
+|---|---|
+| 1. top right -> bin 2 (first move, ~2 min after start) | 7.0 s |
+| 2. top left -> bin 2 (first of "all", ~1 min idle before) | **18.3 s** |
+| 3. top right -> bin 2 (right after move 2) | 1.8 s |
+| 4. bottom right -> bin 2 (right after move 3) | 5.4 s |
+
+In the trace of move 2 the arm stays at rest for 18 s while the model sends small changing targets
+(shoulder lift 0 to 4 degrees, elbow -4 to +1 degrees). That is the "shaking". The model has not
+decided to start. This is the **learned wait** from Phase 2: your recordings stand still at rest
+for 8.6 s (median) before the arm moves, and the model copies that, with jitter. It is a model
+problem, not a runtime problem (loop 30 Hz, chunks on time, no "actions exhausted").
+Fix: **Phase 5** (trimmed copy of the dataset, the training command for you).
+Note: 18.3 s is close to the stall limit (`stall_leave_s: 20`). Over 20 s the runtime restarts the
+policy (no reload, max 2 times per move), so a longer wait does not hang, it only takes longer.
+Guess: a move right after another move starts faster (1.8 s, 5.4 s) than after a pause (7.0, 18.3 s).
+4 moves are too few to be sure.
+
+Tests after the fixes: **robot_v2: 73 passed, 1 skipped. gpu: 71 passed, 3 skipped.**
+New tests: plural = all, wrong bin number keeps the question, the "not found" sentence, the bin check
+over several pictures, the white-pill sentences.
 
 ## Your robot test
 
@@ -162,6 +215,7 @@ cd E:\Rahul\Intuitive_Robot
 
 3. **Desk test of the agent** (no arm): `python main.py chat --sim`, type `!put green bottom left`,
    then `put the red pill in bin 2`, then `what do you see`. The window shows the pretend table.
+   Lines starting with `!` change the pretend table; all other lines are spoken to the robot.
 
 4. **On the arm** (the program asks *"Ready? Arm will move."* first): pills in TOP LEFT (red) and
    TOP RIGHT (blue), bins empty.
@@ -190,7 +244,11 @@ A screenshot of the window helps too.
    still depends on it. A closer camera or a crop with more pixels would help most.
 4. **Voice mode:** the microphone ignores the robot's own voice only by "do not start a sentence while
    it talks". Barge-in, an always-on microphone during moves and a spoken "stop" come in **Phase 4**.
-5. In text mode (`chat`) an announcement can be printed while you type. Harmless.
+5. ~~In text mode (`chat`) an announcement can be printed while you type.~~ Fixed (26 Nov): a fresh
+   `you  >` line is printed after it.
+8. The long, shaky wait before some picks (up to 18 s): learned from the recordings, fixed in Phase 5.
+9. Bin check after a move: one false "I cannot see it in bin 2" on 26 Nov. Now median of 8 pictures
+   and logged numbers (`bin_px`). Please tell me if it happens again.
 6. The window runs at ~13 instead of 15 pictures per second (Tk).
 7. Still open from Phase 2: close only the gripper once after connect, before the first pick? (Needs your OK.)
 

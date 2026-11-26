@@ -149,6 +149,10 @@ class Agent:
                 self.pending = None
                 self._say(state, "Okay, I will not do that.")
                 return state
+            if merged == "bad_bin":
+                self._say(state, f"I have only {self.n_bins} bins. "
+                                 f"Which bin, 1 to {self.n_bins}?")
+                return state
             if merged:
                 state["items"], state["scene"] = self.pending["items"], self.pending["scene"]
                 self.pending = None
@@ -196,6 +200,8 @@ class Agent:
             return False                                  # a complete new command instead
         used = False
         bin_ = p.bins[-1] if p.bins else (p.bare if kind == "need_bin" else None)
+        if kind == "need_bin" and bin_ is not None and not 1 <= bin_ <= self.n_bins:
+            return "bad_bin"                              # keep the question open, ask again
         if bin_ is not None and 1 <= bin_ <= self.n_bins:
             for it in items:
                 if it.bin is None:
@@ -276,8 +282,12 @@ class Agent:
                 words = it.where.split()
                 cands = [h for h in cands if all(w in h.name.split() for w in words)]
             if not cands:
-                seen = _join(sorted({h.color or "unknown" for h in occupied}))
+                seen = _join([f"a {h.color or 'pill of unknown colour'}"
+                              f"{' pill' if h.color else ''} in the {h.name} hole" for h in occupied])
                 what = f"a {it.color} pill" if it.color else "a pill like that"
+                if it.where:
+                    what += f" in the {it.where} hole" if len(it.where.split()) == 2 \
+                        else f" on the {it.where}"
                 self._say(state, f"I do not see {what}. I see {seen}.")
                 return state
             if len(cands) > 1 and not it.all:
@@ -347,7 +357,8 @@ class Agent:
         verify = bool(self.opts.get("verify_after_move", True))
         for n, s in enumerate(steps):
             if len(steps) > 1:
-                self._say(state, f"{'First' if n == 0 else 'Next'}, the {s['color']} pill.")
+                self._say(state, f"{'First' if n == 0 else 'Next'}, the {s['color']} pill "
+                                 f"in the {s['hole']} hole.")
             outcome = "unknown"
             for attempt in range(retries + 1):
                 code = self.arm.move(s["color"], s["hole"], s["bin"])
@@ -373,6 +384,8 @@ class Agent:
                     continue
                 seen_in_bin = (self.eyes.bin_gained(scene, after, s["bin"], s["color"])
                                if self.opts.get("verify_bin", True) else None)
+                s["bin_px"] = [scene.bins.get(s["bin"], {}).get(s["color"], 0),
+                               after.bins.get(s["bin"], {}).get(s["color"], 0)]  # before, after
                 outcome = "dropped?" if seen_in_bin is False else "done"
                 scene = after
                 break

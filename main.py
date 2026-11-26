@@ -393,8 +393,15 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None):
 
     def said(text: str) -> None:
         agent.last_said = text
+        if getattr(agent, "typing", False):
+            print()                        # do not write over the half-typed "you  >" line
 
-    ann = Announcer(cfg, live, agent.voice, can_speak=can_speak, on_said=said, log_event=agent.log_event)
+    def reprompt(text: str) -> None:
+        if getattr(agent, "typing", False):
+            print("you  > ", end="", flush=True)   # what you typed so far is still kept
+
+    ann = Announcer(cfg, live, agent.voice, can_speak=can_speak, on_said=said,
+                    log_event=agent.log_event, after_said=reprompt)
     closers.insert(0, ann.start().stop)
     if lc["window"]:
         view = LiveView(cfg, frames, eyes, live, status=status,
@@ -445,7 +452,7 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True):
     live_on = bool(live_on and live_cfg(cfg)["enabled"])
     live_parts = None                      # (eyes, frames, busy, status) for attach_live
     sim_table = None
-    if sim is None and cfg.get("_v2"):
+    if cfg.get("_v2"):                     # also in --sim: the desk test uses the same LLM/VLM
         from robot.gpu_plan import OllamaServers
         servers = OllamaServers(cfg)
         print("Ollama servers per GPU:", servers.start())
@@ -551,7 +558,11 @@ def cmd_dialog(cfg, voice_mode, sim, live_on=True) -> int:
                         continue
                     print(f"you  > {text}")
                 else:
-                    text = input("\nyou  > ").strip()
+                    agent.typing = True
+                    try:
+                        text = input("\nyou  > ").strip()
+                    finally:
+                        agent.typing = False
             except (KeyboardInterrupt, EOFError):
                 print()
                 voice.say("Goodbye.")

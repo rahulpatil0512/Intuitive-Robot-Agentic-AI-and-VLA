@@ -226,7 +226,8 @@ class LivePerception:
         self.busy = busy or (lambda: False)
         self.holes: Dict[str, _HoleState] = {h: _HoleState(window=collections.deque(maxlen=self.n))
                                               for h in eyes.map.holes}
-        self.bins: Dict[int, Dict[str, int]] = {}
+        self.bins: Dict[int, Dict[str, int]] = {}     # median over the last calm pictures
+        self._bin_hist: collections.deque = collections.deque(maxlen=self.n)
         self.paused = ""                 # "" = watching, else why not ("arm busy", "holder covered", ...)
         self.last_busy = -1e9            # time.monotonic() when the arm was last busy
         self.frames_seen = 0
@@ -294,12 +295,18 @@ class LivePerception:
                 if why == "arm busy":
                     self.last_busy = now
                 self.paused = why
+                self._bin_hist.clear()
                 for st in self.holes.values():
                     st.window.clear()            # start counting again after the pause
                 self._cond.notify_all()
                 return []
             self.paused = ""
-            self.bins = bins
+            # One picture can catch a shadow or a reflection: use the median of the last ones.
+            self._bin_hist.append(bins)
+            self.bins = {b: {c: sorted(h.get(b, {}).get(c, 0) for h in self._bin_hist)
+                             [len(self._bin_hist) // 2]
+                             for c in {c for h in self._bin_hist for c in h.get(b, {})}}
+                         for b in bins}
             by_robot = now - self.last_busy < self.quiet_s
             was_any = any(st.occupied for st in self.holes.values())
             for h in holes:
@@ -401,7 +408,9 @@ def describe_change(before: Dict[str, Optional[str]], after: Dict[str, Optional[
             changed.append(hole)
 
     def pill(hole: str, color: Optional[str], article: str = "a") -> str:
-        if not color or color == "?" or unsure.get(hole):
+        # white/grey on the white holder is never sure: it is announced as "a pill" when it
+        # comes, so it must not become "the white pill" when it goes
+        if not color or color in ("?", "white", "grey") or unsure.get(hole):
             return f"{article} pill" + (" (I am not sure about its colour)" if article == "a" else "")
         return f"{article} {color} pill"
 
@@ -427,13 +436,15 @@ class Announcer:
     def __init__(self, cfg: Dict[str, Any], live: LivePerception, voice: Any,
                  can_speak: Optional[Callable[[], bool]] = None,
                  on_said: Optional[Callable[[str], None]] = None,
-                 log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> None:
+                 log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+                 after_said: Optional[Callable[[str], None]] = None) -> None:
         lc = live_cfg(cfg)
         self.enabled = bool(lc["announce"])
         self.delay = float(lc["announce_delay_s"])
         self.live, self.voice = live, voice
         self.can_speak = can_speak or (lambda: True)
         self.on_said = on_said
+        self.after_said = after_said       # e.g. print the "you  >" prompt again
         self.log_event = log_event
         self.told: Optional[Dict[str, Optional[str]]] = None   # what the user was last told / saw us do
         self.last_event = 0.0
@@ -484,6 +495,8 @@ class Announcer:
             if self.on_said is not None:
                 self.on_said(text)
             self.voice.say(text)
+            if self.after_said is not None:
+                self.after_said(text)
         return text
 
     def start(self) -> "Announcer":

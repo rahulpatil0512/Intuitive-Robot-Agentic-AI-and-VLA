@@ -397,7 +397,11 @@ class VLARuntime:
             return None
         try:
             import csv
-            f = self.log_dir / f"trace_{self.run_stamp}_step{step}_{hole.replace(' ', '_')}_bin{bin_}.csv"
+            # one runtime = many moves: number them, or a second "top right -> bin 2"
+            # overwrites the first one's trace
+            self._trace_n = getattr(self, "_trace_n", 0) + 1
+            f = self.log_dir / (f"trace_{self.run_stamp}_move{self._trace_n:02d}_step{step}_"
+                                f"{hole.replace(' ', '_')}_bin{bin_}.csv")
             with open(f, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 w.writerow(["t", *JOINTS, "gripper", *[f"cmd_{j}" for j in JOINTS + ["gripper"]], "phase", "away"])

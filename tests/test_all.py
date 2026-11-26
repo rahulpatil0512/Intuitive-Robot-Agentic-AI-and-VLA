@@ -500,3 +500,30 @@ def test_auto_stop():
     off.update(home, 0)
     off.update([40, 0, 0, 0, 0], 3)
     assert not off.update(home, 20)
+
+
+def test_plural_colour_means_all_of_them():
+    agent, arm, mouth, _ = make_agent(["red", "red", "blue", "red"])
+    agent.handle("put the red pill in bin 2")
+    assert not arm.moves and "which one" in mouth.lines[-1].lower()
+    agent.handle("put the red pills in bin 2")
+    assert [m[1] for m in arm.moves] == ["top left", "top right", "bottom right"]
+    assert "First, the red pill in the top left hole." in mouth.lines
+
+
+def test_wrong_bin_number_keeps_the_question_open():
+    agent, arm, mouth, _ = make_agent(["", "", "green", ""])
+    agent.handle("put green bottom left")
+    assert "which bin" in mouth.lines[-1].lower()
+    agent.handle("3")
+    assert not arm.moves and "only 2 bins" in mouth.lines[-1]
+    agent.handle("2")
+    assert arm.moves == [("green", "bottom left", 2)]
+
+
+def test_not_found_names_the_hole_and_what_is_there():
+    agent, arm, mouth, _ = make_agent(["", "red", "blue", ""])
+    agent.handle("put the red pill in the top left hole in bin 1")
+    assert not arm.moves
+    assert mouth.lines[-1] == ("I do not see a red pill in the top left hole. I see a red pill in "
+                               "the top right hole and a blue pill in the bottom left hole.")
