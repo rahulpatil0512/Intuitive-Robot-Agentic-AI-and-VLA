@@ -157,3 +157,28 @@ def test_whisper_process_ignores_ctrl_c():
     import inspect
     from robot import ears
     assert "SIG_IGN" in inspect.getsource(ears._whisper_main)
+
+
+# ======================================================= compare-models ===
+def test_compare_finds_every_checkpoint_in_step_order(tmp_path):
+    from robot.check_model import _label, expand_policies
+    run = tmp_path / "smolvla_intuitive_pills_48_target_trim2"
+    for step in ("020000", "005000", "last", "010000"):
+        d = run / "checkpoints" / step / "pretrained_model"
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+    single = tmp_path / "other" / "pretrained_model"
+    single.mkdir(parents=True)
+    (single / "config.json").write_text("{}")
+    got = expand_policies([str(run), str(single), str(tmp_path / "nothing")])
+    assert [p.parent.name for p in got[:3]] == ["005000", "010000", "020000"]   # 'last' skipped
+    assert got[3] == single and len(got) == 4
+    assert _label(got[0]) == "target_trim2 005000"
+
+
+def test_messages_name_the_v2_env():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for f in ("main.py", "robot/lerobot_cli.py"):
+        text = (root / f).read_text(encoding="utf-8")
+        assert "conda activate gpu' first" not in text and "(conda activate gpu)" not in text, f

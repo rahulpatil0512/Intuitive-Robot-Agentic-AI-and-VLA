@@ -16,6 +16,7 @@
     python main.py train              train the VLA   (--resume to continue, --dry-run to print)
     python main.py check-labels       offline: does every episode's movement fit its target?
     python main.py check-model        offline: does the model follow the target? (no robot)
+    python main.py compare-models     Phase 5: old model vs every checkpoint of the new training, one table
     python main.py test-vla           run all 8 hole/bin tests and write the accuracy table
 
   USE
@@ -160,7 +161,7 @@ def cmd_check(cfg) -> int:
                         + lr.rollout_args("test", lr.find_policy() or fake_policy))):
         unknown = unknown_flags(cmd)
         if unknown is None:
-            print(f"  [FAIL] {label}: could not be started. Run 'conda activate gpu' first, "
+            print(f"  [FAIL] {label}: could not be started. Run 'conda activate robot_v2' (v1: gpu) first, "
                   "or put the full path in config.yaml.")
         elif unknown:
             print(f"  [WARN] {label}: not found in its --help: {unknown}")
@@ -1064,6 +1065,11 @@ def main() -> int:
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
     sp.add_argument("--episodes", type=int, default=16)
     sp.add_argument("--num-steps", type=int, default=0, help="flow-matching steps (0 = as trained, 10)")
+    sp = sub.add_parser("compare-models", help="Phase 5: offline numbers of several models in one table")
+    sp.add_argument("models", nargs="*", help="pretrained_model folders or training output folders "
+                    "(default: the model in use + every checkpoint of the trimmed training)")
+    sp.add_argument("--episodes", type=int, default=16)
+    sp.add_argument("--num-steps", type=int, default=5, help="flow-matching steps (5 = as the runtime)")
     sp = sub.add_parser("test-vla")
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: newest)")
     sp.add_argument("--hole", default="", help="test only this hole")
@@ -1183,6 +1189,9 @@ def main() -> int:
         if args.cmd == "check-model":
             from robot.check_model import main_from_config as check_model
             return check_model(cfg, args.policy, args.episodes, args.num_steps)
+        if args.cmd == "compare-models":
+            from robot.check_model import compare_from_config
+            return compare_from_config(cfg, args.models, args.episodes, args.num_steps)
         if args.cmd == "test-vla":
             return cmd_test_vla(cfg, args.policy, args.hole)
         if args.cmd == "chat":

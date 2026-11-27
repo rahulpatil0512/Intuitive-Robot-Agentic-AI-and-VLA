@@ -103,7 +103,7 @@ def run(cmd: List[str]) -> int:
         return subprocess.run([exe] + cmd[1:], env=env).returncode
     except FileNotFoundError:
         print(f"[ERROR] Could not start '{cmd[0]}'. Activate the conda env that has LeRobot "
-              "(conda activate gpu) or put the full path in config.yaml (lerobot section).")
+              "(conda activate robot_v2; v1: gpu) or put the full path in config.yaml (lerobot section).")
         return 127
     except KeyboardInterrupt:
         print("\n[stopped by Ctrl+C]")

@@ -17,7 +17,7 @@ EYES (live camera + OpenCV, 10x/s)  "which pill is in which hole?"  (VLM names u
 AGENT decides                        unclear? -> asks you.  clear? -> goes on
    |
    v
-VLA (smolVLA, trained on your 40 episodes) moves the arm
+VLA (smolVLA, trained on your 48 recorded episodes) moves the arm
    |
    v
 EYES look again -> AGENT checks the result -> robot tells you what happened
@@ -29,7 +29,7 @@ Everything runs on your own PC. No API key, no cloud, no cost.
 
 ## Two versions on this PC
 
-| | v1 (tag `v1-working`) | v2 (in progress, Phase 3 of 6 built) |
+| | v1 (tag `v1-working`) | v2 (Phases 1 to 5 built; the retrained model is tested in Phase 5) |
 |---|---|---|
 | conda env | `gpu` | `robot_v2` |
 | LeRobot | 0.6.2 in `lerobot\` | 0.7.0 in `lerobot_latest\` |
@@ -38,6 +38,7 @@ Everything runs on your own PC. No API key, no cloud, no cost.
 | eyes | one photo per question ("Let me take a look") | **live**: camera window, detection on every frame, tells you when pills change |
 
 The same `python main.py ...` commands work in both envs. The env decides the version.
+What changed and the measured numbers: `CHANGES_v2.md`. A live demo, step by step: `DEMO_CHECKLIST.md`.
 
 ### v2 runtime: what happens when you start it
 
@@ -157,7 +158,7 @@ about **1.6 s** after your last word (about 2.3 s including the 0.7 s of quiet i
 before it moves (Phase 3: 2 to 18 s; Phase 5 trains this away).
 
 ```
-python main.py eval-agent                    # 38 test sentences against the real LLM (no arm)
+python main.py eval-agent                    # 45 test sentences against the real LLM (no arm)
 python main.py eval-agent --model qwen2.5:3b # compare another pulled model
 python main.py latency                       # reply times of ears, brain and mouth (pretend arm)
 python main.py chat --sim                    # try everything above by typing, NO arm
@@ -178,16 +179,17 @@ after the move.
 
 ### What is finished and what is not
 
-| Part | State |
+| Part | State (27 Nov 2026) |
 |---|---|
-| Understanding sentences, asking back, deciding, explaining | Built and tested (31 automatic tests) |
-| Eyes: OpenCV + VLM, checking the result | Built. Tested on drawn test pictures, **not on your camera** |
-| Recording plan + recording tool | Built. Tested with a stand-in for LeRobot, **not on your arm** |
-| Training and running the VLA | Commands built from the current LeRobot source. **Not run on your PC** |
-| The trained model itself | **Does not exist yet.** You record 40 episodes and train it |
+| Recording: 48 episodes (`intuitive_pills_48`) with the target numbers (`_target`) | Done |
+| Trained model (`outputs\train\smolvla_intuitive_pills_48_target`, 020000) | Works: 81 to 88 % offline, 7 of 8 on the robot (v1), 3 pills in a row without reload (v2) |
+| v2 runtime: model loaded once, RTC, stall detector, Esc stop | Built and tested on the arm (Phase 2) |
+| Live eyes: camera window, OpenCV 10 times per second, spoken changes | Built and tested on the arm (Phase 3) |
+| Agent: LLM plans, fixed code checks, talking during moves, queue, barge-in | Built; desk-tested, eval set 43 of 45, 0 wrong moves (Phase 4) |
+| Retraining without the learned wait at rest (trimmed data) | Training started 27 Nov; robot test next (Phase 5) |
+| Automatic tests | 122 passed (`python -m pytest tests -q`) |
 
-So: this is the complete code. But the robot only moves after you record and
-train. Nobody can promise the success rate before that.
+The numbers before and after v2: `CHANGES_v2.md`.
 
 ### Who does what
 
@@ -246,8 +248,9 @@ in the holder and changes the target hole each time.
   the 40 you have.
 - **Do not move** the holder, bins, lamps or cameras between recording and use.
 - **Same camera names** everywhere: `camera1` (overhead), `camera2` (wrist).
-- **Speed**: before every move the VLA model is loaded again. That takes about
-  20 to 40 seconds. It is the safe way with LeRobot today. Plan it into the video.
+- **Speed**: in v1 the VLA model is loaded again before every move (20 to 40 s). In v2 it is
+  loaded once at the start; the arm moves at the speed of your demonstrations (about 17 s of
+  motion per pill), plus the wait at rest the model learned (Phase 5 trains it away).
 
 ---
 
@@ -258,9 +261,11 @@ in the holder and changes the target hole each time.
 | Lab PC with Windows and the NVIDIA GPU | The one you use now |
 | SO-101 follower + leader arm, calibrated | ids `follower` and `leader` |
 | Overhead camera + wrist camera | Fixed, not loose |
-| LeRobot in the conda env `gpu` | Already installed |
+| conda env `robot_v2` with LeRobot 0.7.0 (v2) | Already installed; how: 2.2 |
+| conda env `gpu` with LeRobot 0.6.2 (v1, your backup) | Already installed; **do not change it** |
 | Microphone + speakers | A USB headset is best |
 | Ollama | Free local AI models |
+| 2 NVIDIA GPUs (RTX 2080 Ti, 11 GB) | GPU 0: LLM + Whisper (+ screens). GPU 1: VLA + VLM. `config.yaml` section `gpus` |
 
 ---
 
@@ -274,12 +279,32 @@ Open **Anaconda Prompt**.
 git clone https://github.com/<your-user>/Intuitive-Robot-Agentic-AI-and-VLA.git E:\Rahul\Intuitive_Robot
 ```
 
-### 2.2 LeRobot (exact version this project was built with)
+### 2.2 v2: env `robot_v2` with LeRobot 0.7.0 (use this)
 
-This version (v1) needs **LeRobot 0.6.2, commit `ef88d4e52b9f3a16638e4b73202d619b7606fd41`
-(6 Aug 2026)**, plus a few local changes. LeRobot itself is not in this
-repository; the local changes are in
-`third_party/lerobot-v0.6.2-ef88d4e-local-changes.patch`.
+**LeRobot 0.7.0, commit `410c095eacc0011d998a73383eb94abed2715af0` (5 Nov 2026)**, not changed.
+LeRobot itself is not in this repository. Every other package is pinned in `requirements_v2.txt`.
+
+```
+conda create -n robot_v2 python=3.12
+conda activate robot_v2
+cd E:\Rahul\Intuitive_Robot
+pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+git clone --branch v0.7.0 https://github.com/huggingface/lerobot.git lerobot_latest
+cd lerobot_latest
+pip install -e ".[smolvla,feetech,training,hardware]" --extra-index-url https://download.pytorch.org/whl/cu128
+cd ..
+pip install -r requirements_v2.txt --extra-index-url https://download.pytorch.org/whl/cu128
+pip install --no-deps -e plugins/so101_target
+```
+
+The last line installs the project's robot plugin `so101_target` (the arm with the 6 target
+numbers). Check: `python main.py check` must show `Runtime: persistent, LeRobot 0.7.0` and
+`Robot plugin so101_target`.
+
+### 2.3 v1 only: env `gpu` with LeRobot 0.6.2 (your backup, do not change it)
+
+v1 needs **LeRobot 0.6.2, commit `ef88d4e52b9f3a16638e4b73202d619b7606fd41` (6 Aug 2026)**, plus a
+few local changes in `third_party/lerobot-v0.6.2-ef88d4e-local-changes.patch`.
 
 ```
 conda activate gpu
@@ -290,13 +315,10 @@ git checkout ef88d4e52b9f3a16638e4b73202d619b7606fd41
 git apply ..\third_party\lerobot-v0.6.2-ef88d4e-local-changes.patch
 pip install -e ".[smolvla,feetech]"
 cd ..
-```
-
-### 2.3 Python packages (in the same env)
-
-```
 pip install -r requirements.txt
 ```
+
+Do not mix `requirements.txt` (v1) and `requirements_v2.txt` (v2).
 
 ### 2.4 Ollama and the two models
 
@@ -596,7 +618,7 @@ python main.py trim-dataset --analyse     # A0: only the numbers (seconds per ep
 python main.py trim-dataset               # A: write datasets\intuitive_pills_48_target_trim2 (~35 min)
 python main.py train --trimmed --gpu 1 --dry-run    # B0: shows the command, starts nothing
 python main.py train --trimmed --gpu 1              # B: YOU start the training (hours)
-python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
+python main.py compare-models             # C: old model vs every new checkpoint, one table (no robot)
 ```
 
 - The copy's name comes from `trim.name` in `config.yaml` (now `..._trim2`). Each copy keeps its
@@ -632,7 +654,11 @@ python main.py test-vla
 
 ## 12. The full demo
 
+For a live demo, follow `DEMO_CHECKLIST.md` (the day before, setup, start, a 5-minute script,
+safety, what to do if something goes wrong).
+
 ```
+conda activate robot_v2
 python main.py chat       # typing
 python main.py voice      # speaking
 ```
@@ -658,7 +684,12 @@ Wait for `[listening all the time ...]`, then speak whenever you want, also whil
 | "What do you see?" | describes the holder |
 | "Why did you do that?" | explains its last decision |
 | "Never mind" | cancels the open question |
-| "Stop" | stops the arm at once |
+| "Stop" (also inside a longer sentence) | stops the arm at once |
+| "What are you doing?" (while it moves) | answers; the arm keeps going |
+| "And then the blue one to bin 2" (while it moves) | queued after the current pill |
+| "Wait" / "Continue" | pauses after this pill / goes on |
+| "Go home" | after a stop: drives slowly back to the rest pose |
+| something that is not about the pills | "Sorry, I can only help with the pills on this table." |
 | "Goodbye" / "Quit" | ends |
 
 ### How it stays safe
@@ -671,7 +702,7 @@ Wait for `[listening all the time ...]`, then speak whenever you want, also whil
   once more, then stops and tells you. It never says "done" without looking.
   Faster but less smart: `agent.verify_with_vlm: false`.
 - Want a question before every move? Set `agent.confirm_before_moving: true`.
-- Emergency: power switch. Ctrl+C stops the program.
+- Emergency: **Esc** (the arm stops and holds), "stop", or the power switch. Ctrl+C ends the program.
 
 ### The log (for your thesis)
 
@@ -685,19 +716,26 @@ time. This is your explainability and evaluation data.
 
 Work through this in order. Change one thing at a time.
 
-1. **Wrong hole picked** -> check `python main.py look` first. If the eyes are
-   right, the hand ignored the hole in the sentence: record 20 more episodes.
-   Set `dataset.episodes: 60` in `config.yaml`, run `python main.py plan --force`
-   (your 40 recorded episodes stay exactly valid), then `record` and `train`
-   again (rename the old `outputs\train\smolvla_intuitive_pills` folder first).
+1. **Wrong hole picked** -> check `python main.py live` (or `look`) first. If the eyes are
+   right, check the model offline: `python main.py check-model` (target accuracy; 81 to 88 % is
+   the current model). Low -> the hand ignores the target: record more episodes.
+   Set `dataset.episodes` higher in `config.yaml`, run `python main.py plan --force`
+   (the recorded episodes stay exactly valid), then `record`, `make-target-dataset` and `train`
+   again (a new output folder; the old model stays).
 2. **Right pill, misses by 1-2 cm** -> camera moved, or too few episodes for that
    hole. Check `scene_check.png`, then record 10 more for that hole.
-3. **Arm does not move at all** -> run `python main.py move ... --dry-run`, copy
-   the command, run it by hand and send me the text it prints.
-4. **Jerky movement** -> add to `vla.extra_args`:
-   `["--inference.type=rtc", "--inference.rtc.execution_horizon=10", "--inference.rtc.max_guidance_weight=10.0"]`
-5. **Try an earlier checkpoint** -> set `vla.policy_path` to e.g.
-   `outputs/train/smolvla_intuitive_pills/checkpoints/010000/pretrained_model`
+3. **Waits and jitters at rest before it moves** -> the wait it learned from the recordings
+   (Phase 5). `check-model` prints the "start check". Retrain on the trimmed copy:
+   `python main.py trim-dataset`, then `python main.py train --trimmed --gpu 1`. Meanwhile the stall
+   detector restarts it after `runtime.stall_leave_s` (20 s).
+4. **Arm does not move at all** -> `python main.py runtime-test --mock` (no arm) must finish its
+   moves; then look at `logs\runtime_*.log`. (v1: `python main.py move ... --dry-run`, run the
+   printed command by hand.)
+5. **Jerky movement** -> v2 uses RTC already (`runtime.rtc.execution_horizon: 30`, 5 flow steps
+   in `runtime.policy_overrides`). (v1: add RTC to `vla.extra_args`.)
+6. **Try an earlier checkpoint** -> set `vla.policy_path` to e.g.
+   `outputs/train/smolvla_intuitive_pills_48_target/checkpoints/010000/pretrained_model`,
+   or test one without changing the config: `python main.py test-vla --policy <path>`.
 
 ---
 
@@ -717,15 +755,18 @@ Work through this in order. Change one thing at a time.
 | `python main.py make-target-dataset` | add the target numbers to the recording |
 | `python main.py train` | train (`--resume`, `--dry-run`) |
 | `python main.py check-model` | offline: does the model follow the target? (`--policy`) |
+| `python main.py compare-models` | offline: the model in use + every checkpoint of the new training in one table (Phase 5) |
 | `python main.py test-vla` | robot test of all 8 targets, accuracy table (`--policy`, `--hole`) |
 | `python main.py move --color red --bin 2` | one move without voice (`--hole "top left"`, `--dry-run`) |
 | `python main.py chat` | type to the robot (`--sim` = no robot) |
 | `python main.py voice` | speak to the robot (`--sim` = no robot) |
-| `python main.py eval-agent` | 38 test sentences against the real LLM, no arm (`--model` = another model) |
+| `python main.py runtime-test` | v2 runtime: several moves without reload (`--mock` = no arm, `--steps`, `--switch rest/release`, `--policy`) |
+| `python main.py phase-check` | arm-phase detection on the 48 recordings |
+| `python main.py eval-agent` | 45 test sentences against the real LLM, no arm (`--model` = another model) |
 | `python main.py latency` | reply times of ears, brain, mouth; pretend arm (`--play` = audible) |
 | `python main.py gpu-report` | memory and speed of every model, and the VLA's speed while the others work |
 | `python main.py trim-dataset` | idle time of the recordings + a trimmed copy (`--analyse` = only the numbers) |
-| `python main.py train --trimmed --gpu 0` | train on the trimmed copy, on one GPU (`--dry-run` first) |
+| `python main.py train --trimmed --gpu 1` | train on the trimmed copy, on one GPU (`--dry-run` first, `--resume`) |
 | `python -m pytest tests -q` | self-tests |
 
 ---
@@ -734,12 +775,18 @@ Work through this in order. Change one thing at a time.
 
 | Problem | Fix |
 |---|---|
-| `Could not start 'lerobot-record'` | `conda activate gpu`. Or put the full path of the .exe in `config.yaml` (`lerobot` section). |
+| `Could not start 'lerobot-record'` | Activate the env first: `conda activate robot_v2` (v1: `gpu`). Or put the full path of the .exe in `config.yaml` (`lerobot` section). |
+| `This needs LeRobot 0.7` | You are in env `gpu`. `conda activate robot_v2`. |
+| GPU out of memory / everything slow | Is a training running? `nvidia-smi`. `chat`/`voice` need GPU 0 (LLM, Whisper) and GPU 1 (VLA, VLM). |
+| The robot stops talking in the middle of a sentence | It thought you were talking (barge-in). Lower the speakers, use a headset, or raise `listen.barge_factor`; `listen.barge_in: false` switches it off. |
+| The robot answers its own voice | Same as above. |
+| The arm waits long at rest before a pick | The learned wait (Phase 5); see section 13, point 3. |
+| `Ready? Arm will move.` | Type `y` only when you stand at the robot with a hand near the power switch. |
 | `Could not open camera 0` | Another program uses it (close LeRobot, Teams, camera app). Or wrong `overhead_index`. |
 | Follower jumps when recording starts | Wrong `id`, or the leader was not in the same pose as the follower. |
 | Record says the folder already exists | A first try broke. The tool moves it to `datasets\_old`. Run `record` again. |
 | VLM is slow | Normal on the first call (model loads). Faster: `python main.py look --no-vlm` to compare. You can set `vlm.enabled: false`; then only OpenCV is used. |
-| GPU out of memory during a move | Keep `vla.free_gpu_before_move: true`. Set `stt.device: cpu` and `stt.model_size: small`. |
+| v1: GPU out of memory during a move | Keep `vla.free_gpu_before_move: true`. Set `stt.device: cpu` and `stt.model_size: small`. |
 | Robot hears nothing | Set `audio.input_device` to your microphone number. Lower `audio.min_rms` to `0.005`. |
 | Robot cuts you off | Raise `audio.silence_s` to `1.5`. |
 | "red" is heard as "read" | Already handled. Other slips: speak a bit slower, keep `stt.model_size: medium`. |
@@ -752,27 +799,45 @@ Work through this in order. Change one thing at a time.
 
 ```
 Intuitive_Robot/
-  main.py               start here
+  main.py               start here (all commands)
   config.yaml           every setting
-  requirements.txt
+  requirements.txt      v1 packages (env gpu)
+  requirements_v2.txt   v2 packages (env robot_v2), with the install steps
+  README.md             this file
+  CHANGES_v2.md         what changed in v2, with measured numbers
+  DEMO_CHECKLIST.md     a live demo, step by step
+  PHASE1..5_REPORT.md   what was built and measured in each phase
   robot/
-    agent.py            the brain: understand -> look -> decide -> act (LangGraph)
-    language.py         rule reader + LLM prompt + cross-check
+    agent.py            the brain: understand -> plan (LLM) -> check -> act (LangGraph)
+    planner.py          the LLM's instructions, the fixed safety checks, the guard before the LLM
+    session.py          joins ears, brain and hands; stop / wait / continue without the LLM
+    hands.py            the task queue (one pill at a time)
+    ears.py             always-on microphone, barge-in, Whisper in its own process
+    mouth.py            one speech queue with priorities (safety first)
+    speech.py           the voice (Kokoro), made sentence by sentence
+    language.py         rule reader (used when Ollama is down)
     llm.py              Ollama client (LLM and VLM)
-    perception.py       camera, OpenCV colour check, VLM colour naming, scene setup
+    perception.py       OpenCV pill check, VLM colour naming, scene setup
     live.py             live eyes: one camera owner, detection, scene events, live window
-    lerobot_cli.py      record / train / run-the-VLA commands
+    runtime.py          v2: the VLA loaded once, RTC, stall detector, watchdog
+    arm_phases.py       rest / reach / grasp / carry / release / return from the joint values
+    estop.py            the Esc emergency stop key
+    gpu_plan.py         which model on which GPU; one Ollama server per GPU
     target.py           the six target numbers (which hole, which bin)
     target_dataset.py   adds those numbers to a recorded dataset
-    vla_runner.py       runs the VLA once with the target numbers + auto stop
-    check_model.py      offline check: does the model follow the target?
-    plan.py             the 40-episode recording plan
-    speech.py           microphone + Whisper, and the voice
-  data/                 scene.json, plan, check pictures
-  datasets/             your recorded episodes
-  outputs/              trained models
-  logs/                 one file per session
-  models/               voice files and models\smolvla_base
+    trim_dataset.py     Phase 5: idle time of the recordings, the trimmed copy
+    check_model.py      offline check: does the model follow the target? does it start at rest?
+    eval_agent.py       the 45 test sentences against the real LLM
+    latency_report.py   reply times; gpu_report.py: memory and speed of every model
+    lerobot_cli.py      record / train commands
+    vla_runner.py       v1: runs the VLA once per pill (new process)
+    plan.py             the recording plan
+  plugins/so101_target/ v2 robot plugin for LeRobot 0.7 (the arm + the 6 target numbers)
+  data/                 scene.json, eval_sentences.json, plan, check pictures
+  datasets/             trimmed dataset copies (git-ignored)
+  outputs/              trained models (git-ignored)
+  logs/                 session, runtime, trace, eval and latency logs (git-ignored)
+  models/               voice files and models\smolvla_base (git-ignored)
   tests/                self-tests
 ```
 

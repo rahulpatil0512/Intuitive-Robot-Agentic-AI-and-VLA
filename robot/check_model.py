@@ -176,6 +176,85 @@ def start_check(policy_path: Path, dataset_root: Path, repo_id: str, episodes: i
             "expected_wait_chunks": (1 / share) if share else None}
 
 
+def expand_policies(items: List[str]) -> List[Path]:
+    """Each item: a pretrained_model folder, a checkpoint folder, or a training output folder
+    (then every checkpoints/<step>/pretrained_model in it, in step order; 'last' is skipped)."""
+    from robot.config import resolve
+    out: List[Path] = []
+    for item in items:
+        p = resolve(item)
+        if (p / "config.json").is_file():
+            out.append(p)
+        elif (p / "pretrained_model" / "config.json").is_file():
+            out.append(p / "pretrained_model")
+        elif (p / "checkpoints").is_dir():
+            steps = sorted((d for d in (p / "checkpoints").iterdir() if d.name.isdigit()), key=lambda d: int(d.name))
+            out += [d / "pretrained_model" for d in steps if (d / "pretrained_model" / "config.json").is_file()]
+        else:
+            print(f"  [skip] no model in {p}")
+    return out
+
+
+def _label(path: Path) -> str:
+    """outputs/train/<run>/checkpoints/<step>/pretrained_model -> '<run> <step>'"""
+    parts = Path(path).parts
+    if len(parts) >= 4 and parts[-3] == "checkpoints":
+        return f"{parts[-4].replace('smolvla_intuitive_pills_48_', '')} {parts[-2]}"
+    return Path(path).name
+
+
+def compare_from_config(cfg: Dict[str, Any], items: List[str], episodes: int = 16, num_steps: int = 5) -> int:
+    """Phase 5 part 2: the offline numbers of several models in ONE table (no robot).
+    Default: the model in use now + every checkpoint of the trimmed training."""
+    import json
+    import time
+    from robot.config import resolve
+    from robot.lerobot_cli import LeRobot
+    lr = LeRobot(cfg)
+    if not items:
+        now = lr.find_policy()
+        name = str((cfg.get("trim") or {}).get("name") or f"{cfg['dataset']['name']}_trim")
+        items = ([str(now)] if now else []) + [f"outputs/train/smolvla_{name}"]
+    policies = expand_policies(items)
+    if not policies:
+        print("[ERROR] No models found.")
+        return 1
+    src_root = Path(str(cfg["dataset"]["dir"])) / str(cfg["dataset"].get("start_check_name") or cfg["dataset"]["name"])
+    src_repo = f"{cfg['dataset'].get('repo_prefix', 'local')}/{src_root.name}"
+    device = str(cfg["training"].get("device", "cuda"))
+    print(f"Comparing {len(policies)} model(s), {num_steps or 'trained'} flow steps, {episodes} episodes "
+          f"(a few minutes each, no robot):")
+    rows = []
+    for p in policies:
+        print(f"  {_label(p)} ...", flush=True)
+        r = run_check(p, lr.root, lr.repo_id, list(cfg["scene"]["holes"]), int(cfg["scene"]["bins"]),
+                      episodes=episodes, device=device, overrides={"num_steps": num_steps} if num_steps else None)
+        s = start_check(p, src_root, src_repo, device=device, num_steps=num_steps)
+        rows.append({"model": _label(p), "path": str(p), "accuracy": r["accuracy"], "tries": r["tries"],
+                     "target_effect": r["target_effect"], "start_share": s["share"], "start_go": s["go"],
+                     "start_draws": s["draws"], "wait_chunks": s["expected_wait_chunks"],
+                     "change_median": s["change_median"]})
+    lines = ["| model | target accuracy | target effect | starts at rest | expected wait | wiggle at rest |",
+             "|---|---|---|---|---|---|"]
+    for r in rows:
+        wait = f"{r['wait_chunks']:.1f} chunks" if r["wait_chunks"] else "never starts"
+        lines.append(f"| {r['model']} | {100 * r['accuracy']:.0f} % ({r['tries']}) | {r['target_effect']:.3f} | "
+                     f"{100 * r['start_share']:.0f} % ({r['start_go']} of {r['start_draws']}) | {wait} | "
+                     f"{r['change_median']:.1f} units |")
+    table = "\n".join(lines)
+    print("\n" + table)
+    print("\nWant: target accuracy as high as the old model (81 to 88 %) AND many more starts at rest.\n"
+          "Note: both are measured on recorded frames (the training data), so they are optimistic; the\n"
+          "robot test (test-vla) decides.")
+    out = resolve("logs") / f"compare_models_{time.strftime('%Y%m%d_%H%M%S')}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.with_suffix(".json").write_text(json.dumps({"num_steps": num_steps, "episodes": episodes, "rows": rows},
+                                                   indent=1), encoding="utf-8")
+    out.with_suffix(".md").write_text(table + "\n", encoding="utf-8")
+    print(f"Saved: {out.with_suffix('.md')} (+ .json)")
+    return 0
+
+
 def main_from_config(cfg: Dict[str, Any], policy: str = "", episodes: int = 16, num_steps: int = 0) -> int:
     from robot.config import resolve
     from robot.lerobot_cli import LeRobot

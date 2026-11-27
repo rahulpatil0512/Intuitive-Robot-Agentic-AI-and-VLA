@@ -37,6 +37,33 @@ all 48 episodes:
 
 No new recording is needed. The copy is made from the same 48 recordings.
 
+**Baseline for next week** (`python main.py compare-models outputs/train/smolvla_intuitive_pills_48_target`,
+the OLD training's 4 checkpoints, 5 flow steps, run on GPU 0 while your training ran on GPU 1):
+
+| old model | target accuracy | target effect | starts at rest | expected wait | wiggle at rest |
+|---|---|---|---|---|---|
+| 005000 | 38 % (32) | 0.068 | 13 % (17 of 128) | 7.5 chunks | 9.3 units |
+| 010000 | 75 % (32) | 0.069 | 9 % (11 of 128) | 11.6 chunks | 4.7 units |
+| 015000 | 88 % (32) | 0.076 | 14 % (18 of 128) | 7.1 chunks | 5.7 units |
+| 020000 (in use) | 88 % (32) | 0.078 | 11 % (14 of 128) | 9.1 chunks | 4.1 units |
+
+- Target accuracy grows with training (38 -> 88 %) and is flat from 015000 on.
+- The start share stays at 9 to 14 % at **every** step: more training alone did not remove the
+  wait. So if the new checkpoints start much more often, that comes from the trimmed data.
+- The 020000 row equals the separate `check-model` runs (88 %, 11 %), so the tool measures the same.
+
+## Phase 6 started (27 Nov, while the training runs)
+
+Built without the new model:
+- `CHANGES_v2.md`: what changed, why, measured numbers (the Phase 5 rows marked "next week").
+- `DEMO_CHECKLIST.md`: day before, setup, start, a 13-step demo script, safety, problems.
+- README: v2 install from zero, status, demo, troubleshooting, commands, folders brought up to date.
+- `python main.py compare-models` (above) for part 2.
+- Messages that said `conda activate gpu` now name `robot_v2`.
+
+Left for after your robot test: the new model's numbers in `CHANGES_v2.md` and the README,
+`vla.policy_path` (only with your OK), the switch-point decision, final tests and push.
+
 ## What I did (26 Nov)
 
 ### 1. The idle time in the recordings (section 3.3, cause 2)
@@ -183,11 +210,13 @@ cd E:\Rahul\Intuitive_Robot
    If it stops anyway: `python main.py train --trimmed --gpu 1 --resume` goes on from the last
    checkpoint (every 5000 steps).
    Checkpoints: `outputs\train\smolvla_intuitive_pills_48_target_trim2\checkpoints\005000 ... 020000`.
-3. **Offline comparison** (no robot), old vs new, already at 005000 / 010000 while training runs:
+3. **Offline comparison** (no robot), after the training (it needs GPU 1):
    ```
-   python main.py check-model --num-steps 5
-   python main.py check-model --num-steps 5 --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
+   python main.py compare-models
    ```
+   One table: the model in use now + every checkpoint of the new training (005000 ... 020000),
+   5 flow steps like the runtime, a few minutes per model. Saved as `logs\compare_models_*.md`.
+   (One model only: `python main.py check-model --num-steps 5 --policy <path>`.)
    Want: target accuracy as high as before (81 to 88 %) **and** a much higher start share than 11 %.
 4. **On the robot** (the program asks "Ready? Arm will move."), only if step 3 looks good:
    - `python main.py test-vla --policy <new model>`: the 8 targets, accuracy table; watch how long it
