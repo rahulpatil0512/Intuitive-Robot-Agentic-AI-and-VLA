@@ -390,7 +390,9 @@ def test_wake_word_mode():
 def test_quick_commands():
     for text, kind in (("Stop!", "stop"), ("stop the arm", "stop"), ("please stop now", "stop"),
                        ("wait", "pause"), ("hold on", "pause"), ("continue", "resume"), ("go on please", "resume"),
-                       ("don't stop", None), ("put it in bin 2 and stop", None), ("wait, put red in bin 1", None)):
+                       ("don't stop", "stop"), ("put it in bin 2 and stop", "stop"), ("Start. Stop.", "stop"),
+                       ("Put the red pill in bin 2, no, halt!", "stop"), ("I stopped.", None),
+                       ("put the red pill in bin 2", None), ("wait, put red in bin 1", None)):
         assert quick_command(text) == kind, text
 
 

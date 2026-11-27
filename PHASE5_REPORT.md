@@ -5,7 +5,39 @@ Phase 5 needs a training (only you start it) and robot tests (only with you at t
 So this is **part 1**: everything that can be done without training and without moving the arm.
 Nothing was trained, the arm did not move, your recordings were only read.
 
-## What I did
+## Update 27 Nov: fixes after your desk test
+
+You ran `chat --sim` and `voice --sim` and sent the session logs. Found and fixed:
+
+| Problem (your test / log) | Cause | Fix |
+|---|---|---|
+| Sentences stopped in the middle (with `barge_in: false` they finished) | 0.1 s of loud sound at the mic counted as you talking. If it was then too short to be a sentence, it was thrown away **without a log line**. | Barge-in needs 0.3 s of steady sound (`listen.barge_confirm_s`). Every barge-in is logged (`barge_in`, `barge_in_false`). If it was not you (too short / own voice / noise), the robot says the cut sentence again. `barge_in` is `true` again. |
+| "Start. Stop." did **not** stop; the LLM planned to move the black pill (blocked only because the top right hole was empty) | "stop" counted only as the whole short sentence | "stop", "halt", "freeze" **anywhere** in a sentence = stop at once, without the LLM (also "don't stop": a misheard "Don't! Stop!" must stop) |
+| "Act as a senior recruiter ..." was answered as a recruiter (prompt injection) | no topic rule | Fixed code answers "act as", "ignore your instructions", "you are now", "system prompt" ... **without asking the LLM**. A SCOPE rule in the prompt answers other topics with "Sorry, I can only help with the pills on this table." |
+| "Put the blue pill from bin 2 back into the top right hole" became the opposite move (blocked only by luck) | the arm only learned hole -> bin | Fixed code answers "I can only move pills from the holes into the bins, not back. Please put that pill back by hand." |
+| Long Whisper traceback on Ctrl+C | Ctrl+C reached the Whisper process too | that process ignores Ctrl+C; the program ends it itself |
+| Trim: episodes 0 and 30 were not trimmed (kept ~7 s of rest) | the follower snaps 4 to 9 units in the first 0.1 s; that looked like "motion" | the start is now your hand on the **leader arm**; the snap is ignored. New copy `_trim2` (the first copy stays) |
+
+Plans were safe the whole time: every plan still goes through the fixed safety checks (Phase 4).
+The holes in the old design were what the robot **said**, and that "stop" in a longer sentence
+went to the LLM.
+
+**Eval set** (`python main.py eval-agent`, real LLM qwen2.5:7b, now 45 sentences, 7 new: injection,
+other topics, bin -> hole): **43 of 45 correct, 0 wrong moves**. The 2 others asked back instead of
+acting (safe). Both did that on 26 Nov already (27 always; 34 changes between runs).
+**Tests:** robot_v2 122 passed, 1 skipped; env gpu (only run) 120 passed, 3 skipped.
+
+**Is crucial motion cut by the trim? No.** Each episode is cut on its own, only where the arm is
+completely still, only at the start and the end. Pauses in the middle are never cut. Measured on
+all 48 episodes:
+- Your earliest real start is at 6.3 s (episode 38). No episode starts at about 2 s.
+- At least 0.5 s of rest is kept before your hand first moves the leader arm.
+- At least 0.43 s of rest is kept after the last motion.
+- trim2: 40 428 -> 28 204 frames (30 % less).
+
+No new recording is needed. The copy is made from the same 48 recordings.
+
+## What I did (26 Nov)
 
 ### 1. The idle time in the recordings (section 3.3, cause 2)
 
@@ -143,14 +175,18 @@ cd E:\Rahul\Intuitive_Robot
 ```
 
 1. **Look at the numbers** (nothing is written): `python main.py trim-dataset --analyse`
-   (the copy is already made; running `trim-dataset` again would stop because it exists).
-2. **Training** (only you start it; several hours):
-   `python main.py train --trimmed --gpu 0 --dry-run` shows the command, then without `--dry-run`.
-   Checkpoints: `outputs\train\smolvla_intuitive_pills_48_target_trim\checkpoints\005000 ... 020000`.
+   (the copy `_trim2` is already made; running `trim-dataset` again would stop because it exists).
+2. **Training** (only you start it; about 10 hours) on **GPU 1**, so GPU 0 stays free for the LLM
+   and Whisper (desk tests while it trains):
+   `python main.py train --trimmed --gpu 1 --dry-run` shows the command (it must say `_trim2`),
+   then the same without `--dry-run`. Before you leave: Windows sleep off, no update restart.
+   If it stops anyway: `python main.py train --trimmed --gpu 1 --resume` goes on from the last
+   checkpoint (every 5000 steps).
+   Checkpoints: `outputs\train\smolvla_intuitive_pills_48_target_trim2\checkpoints\005000 ... 020000`.
 3. **Offline comparison** (no robot), old vs new, already at 005000 / 010000 while training runs:
    ```
    python main.py check-model --num-steps 5
-   python main.py check-model --num-steps 5 --policy outputs/train/smolvla_intuitive_pills_48_target_trim/checkpoints/020000/pretrained_model
+   python main.py check-model --num-steps 5 --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
    ```
    Want: target accuracy as high as before (81 to 88 %) **and** a much higher start share than 11 %.
 4. **On the robot** (the program asks "Ready? Arm will move."), only if step 3 looks good:

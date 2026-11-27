@@ -62,7 +62,9 @@ trim:
   keep_s: 0.5                 # seconds of rest kept at the start and the end of every episode
   threshold: 1.0              # "moving" = a joint this far (joint units) from its rest value
   dir: datasets               # inside the project (git-ignored)
-  name: ""                    # empty = <dataset name>_trim
+  # trim2 (27 Nov): start from the leader arm, the follower's start snap ignored (episodes 0, 30).
+  # The first copy (_trim) stays as it is; empty = <dataset name>_trim
+  name: intuitive_pills_48_target_trim2
 
 # ---------------------------------------------------------------- training --
 training:
@@ -250,7 +252,10 @@ listen:
   silence_s: 0.7              # this much quiet ends your sentence (shorter = faster replies)
   start_factor: 3.0           # speech = this many times louder than the room (motor noise raises the room level)
   barge_in: true              # you may interrupt the robot: it stops talking and listens
+                              # (27 Nov: it cut sentences off; with false they finished -> fixed below)
   barge_factor: 2.5           # ... if you are this many times louder than its voice at the microphone
+  barge_confirm_s: 0.3        # ... for this long without a break (was 0.1 s). Not you after all
+                              # (too short / own voice / noise): it says the cut sentence again
                               # (the robot answers its own voice? lower the speaker, raise this, or use a headset)
 tts:
   engine: auto                # auto | kokoro | pyttsx3

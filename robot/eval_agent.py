@@ -20,7 +20,8 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from robot.config import resolve
-from robot.planner import View, check_plan, json_dump, normalise_plan, repair_message, system_prompt, user_message
+from robot.planner import (View, check_plan, guard, json_dump, normalise_plan, repair_message, system_prompt,
+                           user_message)
 
 HOLES = ["top left", "top right", "bottom left", "bottom right"]
 
@@ -43,7 +44,12 @@ def case_view(case: Dict[str, Any], holes: List[str], n_bins: int) -> View:
 
 
 def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> Dict[str, Any]:
-    """What the robot would do: LLM -> validator -> one repair -> ask if still unsafe."""
+    """What the robot would do: fixed guard -> LLM -> validator -> one repair -> ask if still unsafe."""
+    blocked = guard(text)                      # same fixed code as the robot (planner.guard)
+    if blocked is not None:
+        return {"raw": None, "llm_s": 0.0, "first_token_s": 0.0, "repaired": False, "problems": [],
+                "guard": blocked[0], "action": "chat", "mode": "add", "say": blocked[1], "steps": [],
+                "total_s": 0.0}
     user = user_message(view, text)
     t0 = time.monotonic()
     first: Dict[str, float] = {}

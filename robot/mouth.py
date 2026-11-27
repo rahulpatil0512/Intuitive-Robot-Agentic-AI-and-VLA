@@ -59,6 +59,7 @@ class Mouth:
         self.last_end = 0.0
         self.lines: List[str] = []                     # everything said (tests, the live window)
         self._said: List[Tuple[float, str]] = []       # (time it ended or started, text)
+        self._cut: Optional[Tuple[float, Ticket]] = None   # the sentence the last barge-in cut off
 
     # ----------------------------------------------------------- control --
     def start(self) -> "Mouth":
@@ -133,7 +134,23 @@ class Mouth:
         if cur is None or cur.priority == SAFETY:
             return False
         cur.interrupted = True
+        self._cut = (time.monotonic(), cur)
         self._stop_voice()
+        return True
+
+    def repeat_interrupted(self, max_age_s: float = 10.0) -> bool:
+        """The barge-in was not the person after all (too short, the robot's own voice, noise):
+        say the cut sentence again, before the other waiting sentences. Once per sentence."""
+        with self._cond:
+            cut, self._cut = self._cut, None
+            if cut is None or time.monotonic() - cut[0] > max_age_s or cut[1].meta.get("repeat"):
+                return False
+            old = cut[1]
+            t = Ticket(text=old.text, priority=old.priority, meta={**old.meta, "repeat": True, "latency": False},
+                       t_queued=time.monotonic())
+            heapq.heappush(self._heap, (t.priority, -next(self._count), t))   # first of its priority
+            self._cond.notify_all()
+        self._voice_call("prepare", t.text)
         return True
 
     def channel(self, priority: int) -> "_Channel":

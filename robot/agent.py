@@ -34,7 +34,7 @@ from robot.hands import Hands
 from robot.language import Item, Parsed, combine, parse
 from robot.mouth import Mouth, say_safety
 from robot.perception import Hole, Scene, _join
-from robot.planner import (Plan, View, ask_llm, check_plan, json_dump, normalise_plan, repair_message,
+from robot.planner import (Plan, View, ask_llm, check_plan, guard, json_dump, normalise_plan, repair_message,
                            system_prompt, user_message)
 
 log = logging.getLogger(__name__)
@@ -261,6 +261,11 @@ class Agent:
                 self._say(state, "Okay, I will not do that.")
                 return state
             self.pending = None                          # something else: a new topic
+        blocked = guard(text)                            # fixed code, before any LLM (planner.guard)
+        if blocked is not None:
+            state["trace"]["guard"] = blocked[0]
+            self._say(state, blocked[1])
+            return state
         state["next"] = "plan" if self.use_llm() else "rules"
         return state
 

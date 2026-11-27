@@ -8,7 +8,8 @@ copies that: on the robot it waits (and jitters) 2 to 18 s before it moves. The 
 only `keep_s` (0.5 s) of rest before the first motion and after the last one.
 
 "Moving" = any of the 6 joints (gripper included) is more than `threshold` (1.0, in the dataset's
-joint units) away from where it was in the first frame (start) / the last frame (end). At rest the
+joint units) away from where it was in the first frame (start) / the last frame (end), on the leader
+arm (the action) or the follower (the state); see motion_bounds() for the follower's start snap. At rest the
 recorded joints are completely still (speed 0 apart from single encoder steps), so the measure does
 not depend much on the threshold (1.0 and 2.0 give the same seconds within 0.15 s).
 
@@ -36,6 +37,42 @@ def _frames(root: Path):
     return df.sort_values(["episode_index", "frame_index"]).reset_index(drop=True)
 
 
+def _first(moving) -> Optional[int]:
+    import numpy as np
+    return int(np.argmax(moving)) if moving.any() else None
+
+
+def motion_bounds(state, action, threshold: float = 1.0, settle: int = 15):
+    """(first, last, first_by) moving frame of one episode, or None if nothing moves.
+
+    START: your hand on the leader arm (the action) is the real motion. The follower (the state)
+    moves 0.1 to 0.23 s after it. But in episodes 0 and 30 the follower SNAPS 4 to 9 units in the
+    first 0.1 s (it jumps to where the leader is) and then stands still ~6.5 s; measured against
+    frame 0 that snap looked like "motion" and nothing was trimmed (found 27 Nov). So the follower
+    counts only against where it is after `settle` frames (0.5 s); whichever arm moves first wins.
+    END: whichever arm stops last (the follower lags behind the leader).
+    """
+    import numpy as np
+    s, a = np.asarray(state, dtype=float), np.asarray(action, dtype=float)
+    n = len(s)
+    k = min(settle, n - 1)
+    fa = _first(np.abs(a - a[0]).max(axis=1) > threshold)
+    fs = _first(np.abs(s[k:] - s[k]).max(axis=1) > threshold)
+    fs = None if fs is None else fs + k
+    if fa is None and fs is None:
+        return None
+    if fs is None or (fa is not None and fa <= fs):
+        first, by = fa, "leader"
+    else:
+        first, by = fs, "follower"
+    la = _first((np.abs(a - a[-1]).max(axis=1) > threshold)[::-1])
+    ls = _first((np.abs(s - s[-1]).max(axis=1) > threshold)[::-1])
+    last = max(n - 1 - x for x in (la, ls) if x is not None)
+    if last < first:
+        return None
+    return first, last, by
+
+
 def idle_table(root: Path, threshold: float = 1.0, keep_s: float = 0.5, joints: int = 6) -> List[Dict[str, Any]]:
     """Per episode: frames, first/last moving frame, idle seconds, and the frames a trim keeps."""
     import numpy as np
@@ -45,17 +82,16 @@ def idle_table(root: Path, threshold: float = 1.0, keep_s: float = 0.5, joints: 
     rows = []
     for ep, g in _frames(root).groupby("episode_index"):
         s = np.stack(g[STATE].to_numpy())[:, :joints]
+        act = np.stack(g[ACTION].to_numpy())[:, :joints]
         n = len(s)
-        from_start = np.abs(s - s[0]).max(axis=1) > threshold
-        from_end = np.abs(s - s[-1]).max(axis=1) > threshold
-        if not from_start.any() or not from_end.any():
+        b = motion_bounds(s, act, threshold, settle=keep)
+        if b is None:
             rows.append({"episode": int(ep), "frames": n, "seconds": round(n / fps, 2), "moves": False})
             continue
-        first = int(np.argmax(from_start))
-        last = n - 1 - int(np.argmax(from_end[::-1]))
+        first, last, by = b
         a, b = max(0, first - keep), min(n - 1, last + keep)
         rows.append({"episode": int(ep), "frames": n, "seconds": round(n / fps, 2), "moves": True,
-                     "first_motion": first, "last_motion": last,
+                     "first_motion": first, "last_motion": last, "first_motion_by": by,
                      "idle_start_s": round(first / fps, 2), "idle_end_s": round((n - 1 - last) / fps, 2),
                      "active_s": round((last - first + 1) / fps, 2),
                      "keep_from": a, "keep_to": b, "kept_s": round((b - a + 1) / fps, 2)})

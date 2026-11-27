@@ -45,11 +45,22 @@ def _plain(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+_STOP_ANYWHERE = re.compile(r"\b(?:stop|halt|freeze|emergency)\b")
+
+
 def quick_command(text: str) -> Optional[str]:
-    """'stop' / 'pause' / 'resume' for SHORT commands, else None. Decided here, without the
-    LLM, so "stop" works at once even if the LLM is slow or Ollama is down."""
+    """'stop' / 'pause' / 'resume', else None. Decided here, without the LLM, so "stop" works
+    at once even if the LLM is slow or Ollama is down.
+    STOP: the word ANYWHERE in the sentence ("Start. Stop.", "put it in bin 2 and stop", even
+    "don't stop" - a misheard "Don't! Stop!" must stop, an extra stop is harmless). Found 27 Nov:
+    "Start. Stop." went to the LLM, which planned a move. 'pause' / 'resume' only as short
+    commands ("wait, put red in bin 1" is a normal request)."""
     t = _plain(text)
-    if not t or len(t.split()) > 5:
+    if not t:
+        return None
+    if _STOP_ANYWHERE.search(t):
+        return "stop"
+    if len(t.split()) > 5:
         return None
     if _STOP.match(t):
         return "stop"
@@ -115,6 +126,8 @@ class VADConfig:
     start_blocks: int = 3           # ~100 ms of loud sound to start
     barge_in: bool = True           # allow interrupting the robot
     barge_factor: float = 2.5       # while the robot talks: this much louder than its own voice
+    barge_confirm_s: float = 0.3    # ... for this long without a break (27 Nov: 0.1 s cut sentences
+                                    # off on the robot's own louder words / short noises)
 
 
 def vad_config(cfg: Dict[str, Any]) -> VADConfig:
@@ -125,6 +138,7 @@ def vad_config(cfg: Dict[str, Any]) -> VADConfig:
                      max_s=float(a.get("max_utterance_s", 14)), min_rms=float(a.get("min_rms", 0.010)),
                      barge_in=bool(li.get("barge_in", True)),
                      barge_factor=float(li.get("barge_factor", 2.5)),
+                     barge_confirm_s=float(li.get("barge_confirm_s", 0.3)),
                      start_factor=float(li.get("start_factor", 3.0)))
 
 
@@ -149,6 +163,8 @@ class VAD:
         self.barge_started = False
         self.talk_blocks = 0
         self.warm_blocks = max(1, int(0.4 * per_s))   # 0.4 s of the robot's voice before a barge-in counts
+        self.barge_blocks = max(c.start_blocks, int(round(c.barge_confirm_s * per_s)))
+        self.last_drop = ""                       # why the last started sound was not an utterance
         self.peak = 0.0
         self.threshold = c.min_rms
 
@@ -187,7 +203,7 @@ class VAD:
                 return None
             self.pre.append(chunk)
             self.loud = self.loud + 1 if rms > thr else 0
-            if self.loud >= self.c.start_blocks:
+            if self.loud >= (self.barge_blocks if talking else self.c.start_blocks):
                 self.started, self.frames = True, list(self.pre)
                 self.quiet, self.peak, self.threshold = 0, rms, thr
                 self.t_start = now - len(self.frames) * self.c.block / self.c.rate
@@ -205,7 +221,9 @@ class VAD:
             self.started, self.frames, self.loud, self.quiet = False, [], 0, 0
             self.pre.clear()
             if speech_blocks < self.min_blocks:
+                self.last_drop = "too short"
                 return None
+            self.last_drop = ""
             import numpy as np
             return Utterance(np.concatenate(frames), t0, now, barge, peak)
         return None
@@ -214,6 +232,13 @@ class VAD:
 # ============================================================ Whisper ===
 def _whisper_main(stt: Dict[str, Any], gpu: Optional[int], req: "mp.Queue", res: "mp.Queue") -> None:
     """Runs in its OWN process: load Whisper once, then transcribe whatever comes in."""
+    import signal
+    # Ctrl+C in the console reaches this process too and printed a long traceback (27 Nov).
+    # The main program ends this process itself, so ignore Ctrl+C here.
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
     if gpu is not None:
         os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
@@ -347,7 +372,8 @@ class ListeningEars:
                  is_talking: Callable[[], bool] = lambda: False,
                  robot_said: Callable[[], List[str]] = lambda: [],
                  on_barge_in: Optional[Callable[[], None]] = None,
-                 log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> None:
+                 log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+                 on_false_barge_in: Optional[Callable[[], None]] = None) -> None:
         self.cfg = cfg
         self.vc = vad_config(cfg)
         self.transcriber = transcriber
@@ -355,6 +381,9 @@ class ListeningEars:
         self.is_talking = is_talking
         self.robot_said = robot_said
         self.on_barge_in = on_barge_in
+        # a barge-in that was not you after all (too short, own voice, noise): the robot says
+        # the cut sentence again (mouth.repeat_interrupted)
+        self.on_false_barge_in = on_false_barge_in
         self.log_event = log_event
         self.vad = VAD(self.vc)
         self.active = False                       # True while the person is speaking
@@ -397,13 +426,33 @@ class ListeningEars:
         utt = self.vad.feed(chunk, rms, talking, now)
         if self.vad.started and not self.active:
             self.active = True
-            if getattr(self.vad, "barge_started", False) and self.on_barge_in is not None:
-                self.on_barge_in()                       # you started talking: the robot stops
+            if getattr(self.vad, "barge_started", False):
+                self._event("barge_in", {"rms": round(rms, 4), "robot_voice_rms": round(self.vad.echo, 4),
+                                         "threshold": round(self.vad.threshold, 4)})
+                if self.on_barge_in is not None:
+                    self.on_barge_in()                   # you started talking: the robot stops
         if utt is not None:
             self.active = False
             self._work.put(utt)
         elif not self.vad.started:
+            if self.active and self.vad.barge:          # a barge-in that ended too short to be speech
+                self._event("barge_in_false", {"why": self.vad.last_drop or "too short"})
+                self._false_barge()
             self.active = False
+
+    def _event(self, kind: str, data: Dict[str, Any]) -> None:
+        if self.log_event is not None:
+            try:
+                self.log_event(kind, data)
+            except Exception:  # noqa: BLE001
+                log.exception("log failed")
+
+    def _false_barge(self) -> None:
+        if self.on_false_barge_in is not None:
+            try:
+                self.on_false_barge_in()
+            except Exception:  # noqa: BLE001
+                log.exception("repeating the cut sentence failed")
 
     def _stt_loop(self) -> None:
         while not self._stop.is_set():
@@ -420,6 +469,8 @@ class ListeningEars:
                 self.log_event("heard", {"text": heard.text, "stt_s": heard.stt_s, "barge_in": heard.barge_in,
                                          "dropped": heard.dropped,
                                          "speech_s": round(utt.t_end - utt.t_start, 2)})
+            if heard.dropped and heard.barge_in:         # it stopped the robot, but it was not you
+                self._false_barge()
             if not heard.dropped:
                 self.on_heard(heard)
 

@@ -137,8 +137,14 @@ the LLM gets one chance to repair it. If it still fails, the robot asks you inst
 
 - `mode: always` (default): you just talk. The LLM ignores sentences meant for other people
   ("Anna, are you coming to lunch?"). With `mode: wake_word` only sentences starting with "robot"
-  or "hey robot" count. "Stop" always counts.
-- **Barge-in**: start talking while the robot talks, and it stops and listens.
+  or "hey robot" count. "Stop" always counts, also inside a longer sentence ("Start. Stop.",
+  even "don't stop"): it never goes to the LLM.
+- **Barge-in**: start talking while the robot talks (at least 0.3 s, `barge_confirm_s`), and it
+  stops and listens. If it was not you after all (too short, its own voice, a noise), it says the
+  cut sentence again.
+- **Only its job**: "act as ...", "ignore your instructions" and "put it from the bin back into
+  the hole" are answered by fixed code, without the LLM. Other topics (jobs, poems, facts) get
+  "Sorry, I can only help with the pills on this table."
 - **Its own voice**: the robot ignores what it just said. With loud speakers next to the microphone a
   **headset** is best; otherwise lower the speaker volume or raise `barge_factor`.
 - `silence_s: 0.7`: this much quiet ends your sentence. Shorter = faster replies, but long pauses
@@ -587,13 +593,19 @@ the last motion. Your recordings are not changed.
 conda activate robot_v2
 cd E:\Rahul\Intuitive_Robot
 python main.py trim-dataset --analyse     # A0: only the numbers (seconds per episode)
-python main.py trim-dataset               # A: write datasets\intuitive_pills_48_target_trim (~25 min)
-python main.py train --trimmed --gpu 0 --dry-run    # B0: shows the command, starts nothing
-python main.py train --trimmed --gpu 0              # B: YOU start the training (hours)
-python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_target_trim/checkpoints/020000/pretrained_model
+python main.py trim-dataset               # A: write datasets\intuitive_pills_48_target_trim2 (~35 min)
+python main.py train --trimmed --gpu 1 --dry-run    # B0: shows the command, starts nothing
+python main.py train --trimmed --gpu 1              # B: YOU start the training (hours)
+python main.py check-model --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
 ```
 
-- Output: `outputs\train\smolvla_intuitive_pills_48_target_trim\...` (the old model stays as it is).
+- The copy's name comes from `trim.name` in `config.yaml` (now `..._trim2`). Each copy keeps its
+  own folder; an existing folder is never overwritten.
+- Where a recording "starts" is your hand on the **leader arm**. The follower moves 0.1 to 0.2 s later,
+  and in episodes 0 and 30 it snaps a few units in the first 0.1 s before the long wait; that snap
+  is ignored (the first copy `_trim` missed it, so those 2 episodes kept their 7 s wait). Pauses
+  in the middle of a recording are never cut.
+- Output: `outputs\train\smolvla_intuitive_pills_48_target_trim2\...` (the old model stays as it is).
 - **Only one GPU per training.** On this Windows PC one model cannot be trained on two GPUs
   (PyTorch has no NCCL on Windows, and its fallback "gloo" crashes on GPU data, tested 26 Nov).
   The second GPU can run a second training at the same time: `--gpu 1`.

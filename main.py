@@ -735,7 +735,8 @@ def cmd_dialog(cfg, voice_mode, sim, live_on=True) -> int:
                 print(f"\nyou  > {h.text}" + ("   (you interrupted me)" if h.barge_in else ""))
                 session.submit(h.text, "voice", h.t_end)
             ears = ListeningEars(cfg, whisper, heard, is_talking=mouth.is_talking, robot_said=mouth.recent,
-                                 on_barge_in=mouth.interrupt, log_event=agent.log_event)
+                                 on_barge_in=mouth.interrupt, log_event=agent.log_event,
+                                 on_false_barge_in=mouth.repeat_interrupted)
             holder["ears"] = ears.start()
             mode = str((cfg.get("listen") or {}).get("mode", "always"))
             print(f"\n[listening all the time ({mode}) - speak whenever you want. Ctrl+C ends]")
