@@ -440,6 +440,12 @@ def cmd_train(cfg, resume, dry, trimmed=False, gpu=None) -> int:
         return 1
     print(f"Training on {len(episodes) if episodes else lr.total_episodes()} episodes. "
           "This takes hours. Ctrl+C stops it; --resume continues later.")
+    if cfg.get("_v2") and sys.platform == "win32" and Path(cmd[0]).stem.lower() == "lerobot-train":
+        # LeRobot 0.7 makes checkpoints/last a symlink: Windows refused it after checkpoint 005000
+        # (WinError 1314, 27 Nov). The launcher runs the same lerobot-train with a junction instead.
+        print("(started through robot/train_launcher.py: the same lerobot-train, with a Windows-safe "
+              "checkpoints\\last link)")
+        cmd = [sys.executable, "-m", "robot.train_launcher"] + cmd[1:]
     return run(cmd)
 
 

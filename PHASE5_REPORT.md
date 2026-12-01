@@ -52,6 +52,20 @@ the OLD training's 4 checkpoints, 5 flow steps, run on GPU 0 while your training
   wait. So if the new checkpoints start much more often, that comes from the trimmed data.
 - The 020000 row equals the separate `check-model` runs (88 %, 11 %), so the tool measures the same.
 
+## Training stopped at step 5000 (27 Nov) and the fix (1 Dec)
+
+The training saved checkpoint 005000 (2 h 13 min, loss 0.105) and then stopped with
+`WinError 1314: A required privilege is not held by the client`. LeRobot 0.7 makes
+`checkpoints\last` a **symlink**, which Windows only allows with admin rights or Developer Mode.
+v1 had a local patch inside LeRobot 0.6.2 for this; v2 keeps LeRobot unchanged.
+
+Fix: `python main.py train` now starts the same lerobot-train through `robot/train_launcher.py`,
+which replaces only that one function: a symlink if allowed, otherwise a **directory junction**
+(no rights needed; tested on this PC: made, read, replaced; the checkpoint files untouched; a real
+folder named `last` is never replaced). Checkpoint 005000 is complete (model + optimizer, scheduler,
+random state, step 5000), so the training **continues from step 5000**:
+`python main.py train --trimmed --gpu 1 --resume` (about 6 h 40 min left, 1.59 s per step).
+
 ## Phase 6 started (27 Nov, while the training runs)
 
 Built without the new model:

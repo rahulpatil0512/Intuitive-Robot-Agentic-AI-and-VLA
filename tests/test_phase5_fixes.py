@@ -182,3 +182,47 @@ def test_messages_name_the_v2_env():
     for f in ("main.py", "robot/lerobot_cli.py"):
         text = (root / f).read_text(encoding="utf-8")
         assert "conda activate gpu' first" not in text and "(conda activate gpu)" not in text, f
+
+
+# ======================================== training: checkpoints/last on Windows ===
+def test_last_link_without_symlink_rights(tmp_path):
+    """27 Nov: lerobot-train stopped after checkpoint 005000 (WinError 1314: a symlink needs rights).
+    The launcher makes a symlink if allowed, else a junction; only the LINK is ever replaced."""
+    import pytest
+    from robot.train_launcher import update_last_checkpoint
+    c = tmp_path / "checkpoints"
+    for step, text in (("005000", "five"), ("010000", "ten")):
+        (c / step / "pretrained_model").mkdir(parents=True)
+        (c / step / "pretrained_model" / "x.txt").write_text(text)
+    update_last_checkpoint(c / "005000")
+    assert (c / "last" / "pretrained_model" / "x.txt").read_text() == "five"
+    update_last_checkpoint(c / "010000")
+    assert (c / "last" / "pretrained_model" / "x.txt").read_text() == "ten"
+    assert (c / "005000" / "pretrained_model" / "x.txt").read_text() == "five"    # target untouched
+    real = tmp_path / "other" / "checkpoints"
+    (real / "last").mkdir(parents=True)                       # a REAL folder named last
+    (real / "020000").mkdir()
+    with pytest.raises(FileExistsError):
+        update_last_checkpoint(real / "020000")
+    assert (real / "last").is_dir()
+
+
+def test_launcher_patches_lerobot_train():
+    import pytest
+    try:
+        import lerobot.common.train_utils  # noqa: F401
+        import lerobot.scripts.lerobot_train as lt
+    except Exception:                                          # env gpu (LeRobot 0.6.2): not used there
+        pytest.skip("LeRobot 0.7 not installed")
+    from robot.train_launcher import patch, update_last_checkpoint
+    patch()
+    assert lt.update_last_checkpoint is update_last_checkpoint
+
+
+def test_train_uses_the_launcher_on_windows():
+    import inspect
+    import sys
+    import main
+    src = inspect.getsource(main.cmd_train)
+    assert "robot.train_launcher" in src and "win32" in src
+    assert sys.platform != "win32" or "_v2" in src              # only LeRobot 0.7 (v2) is patched
