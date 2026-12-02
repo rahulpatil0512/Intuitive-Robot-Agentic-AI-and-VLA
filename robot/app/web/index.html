@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intuitive Robot</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#818cf8"/></linearGradient></defs>
+</svg>
+
+<!-- ================================================= start / loading / ready === -->
+<section id="stage" class="stage" aria-live="polite">
+  <div class="aurora" aria-hidden="true"></div>
+  <div class="stage-card" id="stage-card">
+
+    <div class="brand-big">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#lg)" opacity=".16"/>
+        <path d="M18 46h28M24 46l6-14 10-8 6 4M30 32l-4-8" stroke="url(#lg)" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="46" cy="28" r="4.5" fill="url(#lg)"/><circle cx="26" cy="24" r="3.5" fill="url(#lg)"/>
+      </svg>
+      <div>
+        <h1>Intuitive Robot</h1>
+        <p class="tagline">Voice-controlled pill sorting &middot; LLM agent &middot; smolVLA arm</p>
+      </div>
+    </div>
+
+    <!-- start -->
+    <div id="view-start" class="view">
+      <div class="mode-row"><span id="start-mode" class="chip">Real arm</span></div>
+      <h2 class="view-title">Before we start</h2>
+      <p class="muted" id="start-hint">Tick each point. The arm only moves when you ask it to move a pill.</p>
+      <ul class="checklist" id="checklist">
+        <li><button class="check" data-k="1" aria-pressed="false"><span class="box"></span>The table is clear around the arm</button></li>
+        <li><button class="check" data-k="2" aria-pressed="false"><span class="box"></span>Both bins are empty</button></li>
+        <li><button class="check" data-k="3" aria-pressed="false"><span class="box"></span>The arm is in its rest pose</button></li>
+        <li><button class="check" data-k="4" aria-pressed="false"><span class="box"></span>One hand can reach the power switch</button></li>
+      </ul>
+      <button id="btn-start" class="btn btn-primary btn-lg" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <span id="btn-start-text">Start the robot</span>
+      </button>
+      <p class="fine">Loading takes about a minute. Everything loads once, then it stays ready.</p>
+    </div>
+
+    <!-- loading -->
+    <div id="view-loading" class="view hidden">
+      <div class="loading-head">
+        <div>
+          <h2 class="view-title">Getting ready</h2>
+          <p class="muted">Loading every part once. Nothing reloads later.</p>
+        </div>
+        <div class="elapsed" id="elapsed">0 s</div>
+      </div>
+      <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
+      <ul class="parts" id="parts"></ul>
+    </div>
+
+    <!-- ready -->
+    <div id="view-ready" class="view hidden center">
+      <svg class="big-check" viewBox="0 0 80 80" aria-hidden="true">
+        <circle cx="40" cy="40" r="34" class="ring"/><path d="M25 41l10 10 20-22" class="tick"/>
+      </svg>
+      <h2 class="view-title">Ready</h2>
+      <p class="muted" id="ready-text">Everything is loaded.</p>
+      <p class="fine">Say a command, or type it.</p>
+    </div>
+
+    <!-- failed -->
+    <div id="view-failed" class="view hidden">
+      <h2 class="view-title danger-text">Could not start</h2>
+      <p class="error-box" id="error-text"></p>
+      <ul class="parts" id="parts-failed"></ul>
+      <button id="btn-close-failed" class="btn btn-ghost">Close</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ console === -->
+<div id="console" class="console hidden">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo sm" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#lg)" opacity=".18"/>
+        <path d="M18 46h28M24 46l6-14 10-8 6 4M30 32l-4-8" stroke="url(#lg)" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="46" cy="28" r="5" fill="url(#lg)"/>
+      </svg>
+      <span class="brand-name">Intuitive Robot</span>
+    </div>
+    <div class="chips">
+      <span class="chip" id="chip-mode">Real arm</span>
+      <span class="chip chip-model" id="chip-model" title="VLA policy"></span>
+      <span class="chip chip-mic" id="chip-mic"><span class="dot"></span><span id="chip-mic-text">Listening</span></span>
+    </div>
+    <div class="top-actions">
+      <span class="clock" id="uptime" title="Time since ready">0:00</span>
+      <button class="btn btn-stop" id="btn-stop" title="Emergency stop (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.3 2h7.4L22 8.3v7.4L15.7 22H8.3L2 15.7V8.3z"/></svg>
+        STOP <kbd>Esc</kbd>
+      </button>
+      <button class="btn btn-ghost" id="btn-end">End session</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- left: camera + arm -->
+    <section class="col">
+      <div class="card camera-card">
+        <div class="camera" id="camera">
+          <img id="video" alt="Live overhead camera">
+          <svg id="overlay" class="overlay" viewBox="0 0 640 480" preserveAspectRatio="xMidYMid meet"></svg>
+          <div class="cam-badge"><span class="live-dot"></span><span id="eyes-text">Live</span></div>
+          <div class="cam-switch hidden" id="cam-switch">
+            <button class="seg active" data-cam="overhead">Overhead</button>
+            <button class="seg" data-cam="wrist">Wrist</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card arm-card">
+        <div class="card-head">
+          <h3>Arm</h3>
+          <span class="badge" id="arm-badge">Idle</span>
+        </div>
+        <ol class="phases" id="phases">
+          <li data-p="REACH"><span class="pdot"></span>Reach</li>
+          <li data-p="GRASP"><span class="pdot"></span>Grasp</li>
+          <li data-p="CARRY"><span class="pdot"></span>Carry</li>
+          <li data-p="RELEASE"><span class="pdot"></span>Release</li>
+          <li data-p="RETURN"><span class="pdot"></span>Return</li>
+        </ol>
+        <div class="now" id="now"><span class="muted">Waiting for your command.</span></div>
+        <div class="next" id="next"></div>
+        <div class="arm-actions">
+          <button class="btn btn-soft" id="btn-pause">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg><span>Pause</span></button>
+          <button class="btn btn-soft" id="btn-cancel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg><span>Cancel the rest</span></button>
+          <button class="btn btn-soft" id="btn-home">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg><span>Go home</span></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- right: table + conversation -->
+    <section class="col">
+      <div class="card table-card">
+        <div class="card-head">
+          <h3>Table</h3>
+          <span class="muted small" id="table-note"></span>
+        </div>
+        <div class="table-row">
+          <div class="holder" id="holder"></div>
+          <div class="bins" id="bins"></div>
+        </div>
+      </div>
+
+      <div class="card chat-card">
+        <div class="card-head">
+          <h3>Conversation</h3>
+          <span class="muted small" id="stats"></span>
+        </div>
+        <div class="feed" id="feed" aria-live="polite"></div>
+        <div class="activity" id="activity">
+          <span class="act act-hear hidden" id="act-hear"><span class="bars"><i></i><i></i><i></i><i></i><i></i></span>Hearing you&hellip;</span>
+          <span class="act act-think hidden" id="act-think"><span class="dots"><i></i><i></i><i></i></span>Thinking</span>
+          <span class="act act-speak hidden" id="act-speak"><span class="wave"><i></i><i></i><i></i></span>Speaking</span>
+        </div>
+        <form class="composer" id="composer" autocomplete="off">
+          <button type="button" class="icon-btn" id="btn-mic" title="Microphone on/off" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="mic-on"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12z"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="mic-off"><path d="M15 11.2V6a3 3 0 0 0-5.9-.8zM4.3 3 3 4.3l6 6V12a3 3 0 0 0 4.4 2.6l1.5 1.5A5 5 0 0 1 7 12H5a7 7 0 0 0 6 6.9V21h2v-2.1a7 7 0 0 0 3.4-1.4l3.3 3.3 1.3-1.3zM19 12h-2a5 5 0 0 1-.4 2l1.5 1.5A7 7 0 0 0 19 12z"/></svg>
+          </button>
+          <input id="input" type="text" placeholder="Type a command, or just speak &hellip;" aria-label="Command">
+          <button type="submit" class="icon-btn send" title="Send (Enter)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20.5 21 12 3 3.5 3 10l12 2-12 2z"/></svg>
+          </button>
+        </form>
+        <div class="hints" id="hints">
+          <button class="hint">Put the red pill in bin 1</button>
+          <button class="hint">What do you see?</button>
+          <button class="hint">Put all pills in bin 2</button>
+          <button class="hint">What are you doing?</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ================================================================ dialog === -->
+<div class="modal hidden" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-card">
+    <h3 id="modal-title">End the session?</h3>
+    <p class="muted">The arm goes back to its rest pose, its motors switch off, and every model is stopped.</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="modal-cancel">Keep working</button>
+      <button class="btn btn-danger" id="modal-ok">End session</button>
+    </div>
+  </div>
+</div>
+
+<div class="ended hidden" id="ended">
+  <div class="aurora" aria-hidden="true"></div>
+  <div class="stage-card center">
+    <h2 class="view-title">Session ended</h2>
+    <p class="muted">The arm is back in its rest pose and switched off. You can close this window.</p>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

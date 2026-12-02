@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 from robot.config import load_config
-from robot.live import Announcer, LivePerception, LiveView, SimTable, describe_change
-from robot.perception import Eyes
+from robot.senses.live import Announcer, LivePerception, LiveView, SimTable, describe_change
+from robot.senses.perception import Eyes
 
 HOLES = ["top left", "top right", "bottom left", "bottom right"]
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,7 +219,8 @@ def test_live_view_draws_without_a_screen():
 
 # ===================================================== agent with live ===
 def test_agent_uses_live_scene_no_photo_and_checks_after_move():
-    from robot.agent import Agent, SimArm
+    from robot.brain.agent import Agent
+    from robot.body.sim import SimArm
     cfg, table, eyes = setup({"top left": "red", "top right": "blue"}, detect_hz=50, stable_frames=3,
                              after_move_quiet_s=0.5, announce_delay_s=0.1)
     arm = SimArm(table, move_s=0.3)
@@ -252,7 +253,7 @@ def test_agent_uses_live_scene_no_photo_and_checks_after_move():
 
 # ============================================================== voice ===
 def test_one_sentence_at_a_time_and_talking_flag():
-    from robot.speech import Silent
+    from robot.senses.speech import Silent
     v = Silent()
     order, flags = [], []
 

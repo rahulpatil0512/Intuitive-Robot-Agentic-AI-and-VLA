@@ -58,6 +58,6 @@ build/
 # --- keep empty folders ---
 !.gitkeep
 
-# local copy of config.yaml with the VLA on GPU 0 (offline checks while a training uses GPU 1)
-config_gpu0.yaml
-config_trim2.yaml
+
+# moved-aside old backups (config_old.yaml, *.bak_beforemove ...): delete when you are sure
+archive/

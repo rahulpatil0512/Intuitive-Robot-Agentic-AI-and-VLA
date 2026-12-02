@@ -1,0 +1,320 @@
+"""Build the running robot ONCE: arm runtime, eyes, brain, hands, live detection.
+
+Everything is loaded at the start (in parallel where possible) and nothing is reloaded
+later. Used by the app window (robot/app/robot_app.py), the terminal (chat / voice) and
+the latency report.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from robot.brain.llm import Ollama
+from robot.config import resolve
+
+log = logging.getLogger(__name__)
+
+SAFETY = ("Before the arm moves: table clear, bins empty, arm in its rest pose, "
+          "one hand near the power switch.")
+WHISPER_HINT = ("Pick the red pill and put it in bin 2. Top left, top right, bottom left, bottom right. "
+                "Blue pill, green pill, black pill, white pill, yellow pill. Bin 1, bin 2. "
+                "Stop. Wait. Continue. Go home.")
+
+Progress = Callable[[str, str, str], None]          # (part, "loading" | "ok" | "failed", detail)
+
+
+def _no_progress(part: str, status: str, detail: str = "") -> None:
+    return None
+
+
+def ask_arm_moves(what: str = "") -> bool:
+    """The rule: before the arm moves, ask and wait for a yes (terminal)."""
+    print("\n" + SAFETY)
+    if what:
+        print(what)
+    return input("Ready? Arm will move. Type y and ENTER: ").strip().lower() in ("y", "yes")
+
+
+def config_mock(cfg) -> bool:
+    return bool((cfg.get("runtime") or {}).get("mock", False))
+
+
+def make_runtime(cfg, mock=None, policy=None, quiet=False, on_event=None):
+    """Load the arm runtime once: policy + arm (or mock) + warm-up. Prints what takes how long."""
+    mock = config_mock(cfg) if mock is None else bool(mock)
+    from robot.body.runtime import VLARuntime, persistent_available
+    from robot.gpu_plan import plan
+    if not persistent_available():
+        raise RuntimeError("This needs LeRobot 0.7 (conda activate robot_v2).")
+
+    def printer(kind, d):
+        if on_event is not None:
+            on_event(kind, d)
+        if quiet:
+            return
+        if kind == "phase":
+            print(f"   [arm] step {d['step']}: {d['phase']:<8} after {d['t']:5.1f} s   gripper {d['gripper']}")
+        elif kind == "move_started":
+            print(f"   [arm] step {d['step']} of {d['of']}: {d['hole']} -> bin {d['bin']}"
+                  + ("   (switching while moving)" if d.get("continuing") else ""))
+        elif kind == "move_done":
+            print(f"   [arm] step {d['step']}: {d['outcome']} in {d['seconds']} s"
+                  f"   pill in gripper: {d['pill_held']}   restarts: {d['restarts']}")
+        elif kind in ("restart", "stalled", "stuck", "timeout", "watchdog", "estop", "home", "finish_home",
+                      "recover"):
+            print(f"   [arm] {kind.upper()}: { {k: v for k, v in d.items() if k != 'time'} }")
+
+    dev = plan(cfg)["devices"]["vla"] if cfg.get("gpus") else "cuda"
+    rt = VLARuntime(cfg, mock=mock, policy_path=policy, on_event=printer, device=dev, log_dir=resolve("logs"))
+    if not quiet:
+        print(f"Loading the VLA once ({'MOCK arm, no hardware' if mock else 'real arm'}, device {dev}) ...")
+    t = rt.load()
+    if not quiet:
+        print(f"  loaded in {t['total_load_s']} s  (policy + connect {t['load_policy_and_connect_s']} s, "
+              f"warm-up {t.get('warmup_s', 0)} s, inferences {t.get('warmup_inferences_ms')} ms)")
+        print(f"  model: {rt.policy_used}")
+        if t.get("vla_gpu"):
+            print(f"  VLA GPU: {t['vla_gpu']}, {t.get('vla_gpu_mem_mib')} MiB for the model")
+    return rt
+
+
+def make_models(cfg):
+    """The LLM and the VLM, each on the Ollama server of its GPU (config.yaml gpus)."""
+    if cfg.get("gpus") and (cfg["gpus"] or {}).get("manage_ollama", True):
+        from robot.gpu_plan import model_url
+        return Ollama(cfg["llm"], base_url=model_url(cfg, "llm")), Ollama(cfg["vlm"], base_url=model_url(cfg, "vlm"))
+    return Ollama(cfg["llm"]), Ollama(cfg["vlm"], base_url=cfg["llm"].get("base_url"))
+
+
+def overhead_frame(cfg, runtime):
+    """The newest overhead picture from the robot's own camera (BGR for OpenCV)."""
+    import cv2
+    name = str(cfg["cameras"].get("overhead_name", "camera1"))
+    return lambda: cv2.cvtColor(runtime.robot.latest_frame(name), cv2.COLOR_RGB2BGR)
+
+
+class Warmup:
+    """Load several parts at the same time (threads) and remember how long each took."""
+
+    def __init__(self, progress: Optional[Progress] = None) -> None:
+        self.threads: List[threading.Thread] = []
+        self.times: Dict[str, float] = {}
+        self.errors: Dict[str, str] = {}
+        self.progress = progress or _no_progress
+
+    def run(self, name: str, fn: Callable[[], Any]) -> None:
+        self.progress(name, "loading", "")
+
+        def go() -> None:
+            t0 = time.monotonic()
+            try:
+                fn()
+                self.times[name] = round(time.monotonic() - t0, 1)
+                self.progress(name, "ok", f"{self.times[name]} s")
+            except Exception as exc:  # noqa: BLE001
+                self.errors[name] = f"{type(exc).__name__}: {exc}"
+                self.progress(name, "failed", self.errors[name])
+        t = threading.Thread(target=go, name=f"warm-{name}", daemon=True)
+        t.start()
+        self.threads.append(t)
+
+    def join(self, timeout: float = 240.0) -> None:
+        end = time.monotonic() + timeout
+        for t in self.threads:
+            t.join(max(0.0, end - time.monotonic()))
+        self.threads = [t for t in self.threads if t.is_alive()]
+
+    def report(self) -> str:
+        parts = [f"{k} {v} s" for k, v in self.times.items()]
+        parts += [f"{k} FAILED ({v})" for k, v in self.errors.items()]
+        parts += [f"{t.name[5:]} still loading" for t in self.threads]
+        return "Loaded: " + (", ".join(parts) or "nothing to load")
+
+
+def warm_models(cfg, llm, vlm, warm: Warmup) -> None:
+    """Load the LLM (with the planner's fixed instructions, so Ollama keeps them in its prompt
+    cache) and the VLM into their GPUs now. First VLM answer cold: 36 s."""
+    from robot.brain.planner import View, system_prompt, user_message
+    holes = [h.lower() for h in cfg["scene"]["holes"]]
+    n_bins = int(cfg["scene"]["bins"])
+    if getattr(llm, "enabled", False):
+        view = View(holes=holes, n_bins=n_bins, table={h: {"occupied": False} for h in holes})
+        warm.run("Language model", lambda: llm.chat_json(system_prompt(holes, n_bins), user_message(view, "hello")))
+    if getattr(vlm, "enabled", False):
+        def vlm_warm() -> None:
+            import cv2
+            import numpy as np
+            png = cv2.imencode(".png", np.full((64, 64, 3), 200, np.uint8))[1].tobytes()
+            vlm.chat_json("Reply {}", "Reply {}", [png])
+        warm.run("Vision model", vlm_warm)
+
+
+def sim_command(table, text: str, holes) -> str:
+    """Simulation only: change the pretend table, e.g. '!put red top left', '!take top left'."""
+    words = text[1:].strip().lower().split()
+    if not words:
+        return "Commands: !put <colour> <hole>   !take <hole>   !table"
+    hole = " ".join(words[2:] if words[0] == "put" else words[1:])
+    if words[0] == "put" and len(words) >= 3 and hole in holes:
+        table.put(words[1], hole)
+        return f"(pretend table: {words[1]} pill put into the {hole} hole)"
+    if words[0] == "take" and hole in holes:
+        table.take(hole)
+        return f"(pretend table: the {hole} hole is empty now)"
+    if words[0] == "table":
+        return f"(pretend table: {table.layout}, bins {table.bins})"
+    return "Commands: !put <colour> <hole>   !take <hole>   !table"
+
+
+def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
+    """Continuous detection + spoken scene changes (+ the OpenCV/Tk live window). Returns
+    (closers, live perception)."""
+    from robot.senses.live import Announcer, LivePerception, LiveView, live_cfg
+    from robot.senses.mouth import LOW, Mouth
+    lc = live_cfg(cfg)
+    window = lc["window"] if window is None else bool(window)
+    closers: List[Callable[[], None]] = []
+    live = LivePerception(eyes, frames, cfg, busy=busy).start()
+    closers.append(live.stop)
+    eyes.live = live                       # the agent now always uses the live scene
+
+    def can_speak() -> bool:               # never while busy, moving or while the person talks
+        talking = isinstance(agent.voice, Mouth) and agent.voice.busy()
+        return (not agent.busy and not busy() and not talking
+                and not (ears is not None and getattr(ears(), "active", False)))
+
+    mouth = isinstance(agent.voice, Mouth)
+
+    def said(text: str) -> None:
+        agent.last_said = text
+        if getattr(agent, "typing", False) and not mouth:
+            print()
+
+    def reprompt(text: str) -> None:
+        if getattr(agent, "typing", False) and not mouth:
+            print("you  > ", end="", flush=True)
+
+    voice = agent.voice.channel(LOW) if mouth else agent.voice
+    ann = Announcer(cfg, live, voice, can_speak=can_speak, on_said=said,
+                    log_event=agent.log_event, after_said=reprompt)
+    closers.insert(0, ann.start().stop)
+    if window:
+        view = LiveView(cfg, frames, eyes, live, status=status,
+                        chat=lambda: (agent.last_heard, agent.last_said)).start()
+        closers.insert(0, view.stop)
+    return closers, live
+
+
+def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
+                confirm: Optional[Callable[[], bool]] = None, progress: Optional[Progress] = None,
+                window: Optional[bool] = None):
+    """Make every part and wire them together. Returns the agent (brain), with
+    agent.closers, agent.frames, agent.live, agent.runtime, agent.sim_table set.
+
+    sim: None = the real arm and camera; "red,blue,..." = a pretend table (no hardware).
+    ears: a function returning the ears (they are made after the agent), or None.
+    warm: a Warmup; the LLM/VLM load in it while the arm loads (join it before the greeting).
+    confirm: asked before the real arm is connected (terminal: "Ready? Arm will move.").
+    window: show the OpenCV/Tk live window (None = config.yaml live.window).
+    """
+    from robot.brain.agent import Agent
+    from robot.body.sim import SimArm, SimEyes
+    from robot.gpu_plan import OllamaServers
+    from robot.senses.live import live_cfg
+    progress = progress or _no_progress
+    closers: List[Callable[[], None]] = []
+    live_on = bool(live_on and live_cfg(cfg)["enabled"])
+    live_parts = None                      # (eyes, frames, busy, status) for attach_live
+    sim_table = None
+    runtime = None
+    key_ok = False                         # the system-wide Esc key stop runs
+    warm = warm if warm is not None else Warmup(progress)
+    progress("Ollama servers", "loading", "")
+    servers = OllamaServers(cfg)
+    started = servers.start()
+    closers.append(servers.stop)
+    progress("Ollama servers", "ok", ", ".join(f"GPU {k}: {v}" for k, v in (started or {}).items())
+             if isinstance(started, dict) else str(started or ""))
+    llm, vlm = make_models(cfg)
+    for label, model in (("Language model", llm), ("Vision model", vlm)):
+        st = model.status()
+        if st != "ok":
+            log.warning("%s %s - the robot still works with its fixed rules%s", label, st,
+                        " and OpenCV" if label == "Vision model" else "")
+            progress(label, "failed", f"{st} (fixed rules are used instead)")
+            model.enabled = False
+    warm_models(cfg, llm, vlm, warm)       # in the background, while the arm loads
+    stop_holder: Dict[str, Callable[[str], None]] = {}
+    if sim is not None:
+        colors = [c.strip() for c in sim.split(",")]
+        holes = list(cfg["scene"]["holes"])
+        layout = {h: (colors[i] if i < len(colors) and colors[i] not in ("empty", "-", "") else "")
+                  for i, h in enumerate(holes)}
+        progress("Arm", "loading", "simulation")
+        if live_on:
+            # the pretend table is DRAWN as a camera picture, so the real detection code runs
+            from robot.senses.live import SimTable
+            from robot.senses.perception import Eyes
+            table = sim_table = SimTable(holes, layout)
+            eyes = Eyes(cfg, vlm, frame_source=table.render, scene_map=table.scene_map(cfg),
+                        reference=table.reference())
+            arm = SimArm(table, move_s=float(live_cfg(cfg)["sim_move_s"]))
+            live_parts = (eyes, table, arm.busy, arm.status)
+        else:
+            eyes = SimEyes(layout)
+            arm = SimArm(eyes)
+        progress("Arm", "ok", "simulation (no motors, no camera)")
+    else:
+        from robot.body.estop import KeyStop
+        from robot.body.runtime import PersistentArm
+        from robot.senses.live import RobotFrames
+        from robot.senses.perception import Eyes
+        mock = config_mock(cfg)
+        if not mock and confirm is not None and not confirm():
+            raise RuntimeError("Not started: the arm needs your OK.")
+        progress("Arm", "loading", "policy + motors + cameras + warm-up")
+        runtime = make_runtime(cfg, quiet=progress is not _no_progress)
+        closers.insert(0, runtime.close)
+        t = runtime.timings
+        progress("Arm", "ok", f"{t.get('total_load_s')} s - model {runtime.policy_name}"
+                 + (" (MOCK arm)" if mock else ""))
+        eyes = Eyes(cfg, vlm, frame_source=overhead_frame(cfg, runtime))
+        if not eyes.ready:
+            raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
+        arm = PersistentArm(cfg, runtime)
+        live_on = True                     # the live scene is how the agent sees the table
+        live_parts = (eyes, RobotFrames(cfg, runtime),
+                      lambda: runtime.state.get("state") in ("moving", "estop", "needs_home"), runtime.status)
+        key = str((cfg.get("runtime") or {}).get("estop_key", "esc"))
+
+        def on_key(reason: str) -> None:
+            fn = stop_holder.get("stop")
+            (fn or runtime.estop)(reason)
+        ks = KeyStop(key, on_key)
+        why = ks.start()
+        closers.insert(0, ks.stop)
+        key_ok = not why
+        if why:
+            log.warning("Emergency stop key %s not available: %s", key, why)
+    agent = Agent(cfg, eyes, arm, voice, llm, log_dir=resolve("logs"), sync=sync)
+    closers.insert(0, agent.close)
+
+    def stop_by_key(reason: str) -> None:
+        agent.stop_now(reason)
+    stop_holder["stop"] = stop_by_key
+    agent.live = None
+    agent.frames = live_parts[1] if live_parts is not None else None
+    if live_parts is not None:
+        progress("Live eyes", "loading", "")
+        live_closers, agent.live = attach_live(cfg, agent, *live_parts, ears=ears, window=window)
+        closers[:0] = live_closers
+        progress("Live eyes", "ok", "detection running")
+    agent.sim_table = sim_table
+    agent.runtime = runtime
+    agent.key_stop_active = key_ok
+    agent.closers = closers
+    agent.warmup = warm
+    agent.models = (llm, vlm)
+    return agent

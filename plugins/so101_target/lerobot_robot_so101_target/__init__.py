@@ -11,7 +11,7 @@ Robot types (use them like any LeRobot robot, e.g. --robot.type=so101_target):
 What it adds to the normal SO-101 follower:
 
   * 6 extra state numbers (target_top_left.pos ... target_bin_2.pos): which hole
-    and which bin, exactly as in the converted training data (robot/target.py).
+    and which bin, exactly as in the converted training data (robot/body/target.py).
     The names end in ".pos" on purpose: LeRobot's rollout only passes ".pos"
     and ".vel" values of a real robot to the policy as state.
   * set_target(hole, bin): thread-safe, changes the numbers from the next frame on.
@@ -19,7 +19,7 @@ What it adds to the normal SO-101 follower:
   * Listeners: the program gets every observation (joints, gripper, pictures)
     without opening the cameras a second time.
 
-Replaces the monkeypatching of LeRobot's SO-101 class in v1 (robot/vla_runner.py).
+Replaces v1's monkeypatching of LeRobot's SO-101 class (one rollout process per pick).
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def slug(text: str) -> str:
 
 
 def target_names(holes: List[str], n_bins: int) -> List[str]:
-    """Same names and order as robot/target.py (the training data)."""
+    """Same names and order as robot/body/target.py (the training data)."""
     return ([f"{TARGET_PREFIX}{slug(h)}.pos" for h in holes]
             + [f"{TARGET_PREFIX}bin_{b}.pos" for b in range(1, n_bins + 1)])
 

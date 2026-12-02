@@ -40,7 +40,6 @@ cameras:
 lerobot:
   record_executable: lerobot-record
   train_executable: lerobot-train
-  rollout_executable: lerobot-rollout
 
 dataset:
   # The dataset the model is trained on. intuitive_pills_48_target is the copy of
@@ -95,15 +94,9 @@ vla:
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
   prompt: "Pick the pill from the {hole} hole and place it in bin {bin}."
-  # The model gets the target hole and bin as 6 extra numbers (robot/target.py).
-  # Needs a model trained on the converted dataset (make-target-dataset).
-  target_conditioning: true
-  auto_stop: true             # stop when the arm is back in its start pose
-  auto_stop_min_s: 6          # never stop before this many seconds
-  duration_s: 60              # hard time limit for one pick-and-place
+  # The model gets the target hole and bin as 6 extra numbers (robot/body/target.py and the
+  # robot plugin plugins/so101_target). Needs a model trained on the converted dataset.
   retries: 1                  # try again once if the pill is still in its hole
-  free_gpu_before_move: true  # v1 only (env gpu). The v2 runtime keeps every model loaded.
-  extra_args: []             # e.g. ["--inference.type=rtc"]
   # Arm phases (robot/arm_phases.py), measured on the 48 recordings: python main.py phase-check
   phases:
     leave: 15          # degrees away from rest = the arm left its rest pose
@@ -121,7 +114,6 @@ vla:
 # ------------------------------------------- persistent runtime (env robot_v2) --
 # Used with LeRobot 0.7+ (env robot_v2). Env gpu (LeRobot 0.6.2) keeps the v1 way.
 runtime:
-  mode: auto              # auto | persistent | subprocess (= v1: one lerobot-rollout per pick)
   inference: rtc          # rtc = next chunk is computed while the arm moves | sync
   rtc:
     # How far a new action chunk is pulled toward the plan of the previous one.
@@ -171,7 +163,7 @@ runtime:
 # ---------------------------------------------------------------- GPUs --
 # Numbers as in nvidia-smi. This PC: 4 x RTX 2080 Ti, but only GPU 0 and 1 work
 # (2 cards show Windows error code 43). GPU 0 also drives the screens.
-# Measured plan: python main.py gpu-report  (see PHASE2_REPORT.md)
+# Measured plan: python main.py gpu-report  (see docs/PHASE2_REPORT.md)
 gpus:
   vla: 1                  # smolVLA (1.2 GB)
   whisper: 0              # speech to text, medium (2 GB), in its OWN process (Phase 4). "cpu" = no GPU
@@ -241,7 +233,6 @@ stt:
 audio:
   sample_rate: 16000
   input_device: null          # null = Windows default microphone
-  silence_s: 1.0              # v1 (env gpu) only; v2 uses listen.silence_s
   max_utterance_s: 14
   min_rms: 0.010
 # Phase 4 (voice): the microphone is ALWAYS on, also while the arm moves and the robot talks.
