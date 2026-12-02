@@ -222,12 +222,22 @@ def compare_from_config(cfg: Dict[str, Any], items: List[str], episodes: int = 1
     src_root = Path(str(cfg["dataset"]["dir"])) / str(cfg["dataset"].get("start_check_name") or cfg["dataset"]["name"])
     src_repo = f"{cfg['dataset'].get('repo_prefix', 'local')}/{src_root.name}"
     device = str(cfg["training"].get("device", "cuda"))
+    # Target accuracy on the TRIMMED frames when they exist (1 Dec): at 15 % of an untrimmed
+    # episode the arm often still rests, so a model trained without idle looked bad there
+    # (41-47 %) while on moving frames it scores like the old model (81 %).
+    acc_root, acc_repo = lr.root, lr.repo_id
+    trim = cfg.get("trim") or {}
+    if trim.get("name"):
+        t_root = resolve(str(trim.get("dir", "datasets"))) / str(trim["name"])
+        if (t_root / "meta" / "info.json").is_file():
+            acc_root, acc_repo = t_root, f"{cfg['dataset'].get('repo_prefix', 'local')}/{t_root.name}"
+    print(f"Target accuracy measured on: {acc_root.name}")
     print(f"Comparing {len(policies)} model(s), {num_steps or 'trained'} flow steps, {episodes} episodes "
           f"(a few minutes each, no robot):")
     rows = []
     for p in policies:
         print(f"  {_label(p)} ...", flush=True)
-        r = run_check(p, lr.root, lr.repo_id, list(cfg["scene"]["holes"]), int(cfg["scene"]["bins"]),
+        r = run_check(p, acc_root, acc_repo, list(cfg["scene"]["holes"]), int(cfg["scene"]["bins"]),
                       episodes=episodes, device=device, overrides={"num_steps": num_steps} if num_steps else None)
         s = start_check(p, src_root, src_repo, device=device, num_steps=num_steps)
         rows.append({"model": _label(p), "path": str(p), "accuracy": r["accuracy"], "tries": r["tries"],
