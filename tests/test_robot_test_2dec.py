@@ -263,7 +263,8 @@ def test_app_loads_runs_and_closes(sim_app):
     assert st["sim"] and st["arm"]["state"] == "idle" and len(st["table"]["holes"]) == 4
     assert app.say("put the red pill in bin 2") == "queued"
     assert wait_for(lambda: any(i.get("kind") == "step" and i.get("outcome") == "done" for i in app.feed.since(0)), 8)
-    assert wait_for(lambda: app.state()["table"]["bins"].get("2") == ["red"], 5)
+    # bin 2 as the CAMERA sees it (whole-table search, 2 Dec) and as the arm filled it
+    assert wait_for(lambda: app.state()["table"]["bins"].get("2") == {"seen": ["red"], "moved": 1}, 8)
     assert any(i["who"] == "person" and i["text"] == "put the red pill in bin 2" for i in app.feed.since(0))
     app.stop()
     assert any(i.get("kind") == "estop" for i in app.feed.since(0)) or \
@@ -296,7 +297,7 @@ def test_app_server_api(sim_app):
         assert post("/api/start")["ok"] is True
         assert wait_for(lambda: json.loads(get("/api/state"))["stage"] == "ready", 30)
         assert post("/api/say", {"text": "put the blue pill in bin 1"})["result"] == "queued"
-        assert wait_for(lambda: json.loads(get("/api/state"))["table"]["bins"].get("1") == ["blue"], 10)
+        assert wait_for(lambda: json.loads(get("/api/state"))["table"]["bins"].get("1", {}).get("seen") == ["blue"], 10)
         feed = json.loads(get("/api/feed?since=0"))
         assert any(i["who"] == "person" for i in feed) and any(i["who"] == "robot" for i in feed)
         with urllib.request.urlopen(base + "/video?cam=overhead", timeout=5) as r:

@@ -126,7 +126,53 @@
       : "Tick each point. The arm only moves when you ask it to move a pill.";
     $("btn-start-text").textContent = sim ? "Start the simulation" : "Start the robot";
     $("btn-start").disabled = !sim && checks.size < 4;
+    renderModels(S.models || []);
   }
+
+  // which trained arm model runs this session (robot/body/models.py)
+  let modelsKey = "";
+  function renderModels(models) {
+    const box = $("model-pick");
+    box.classList.toggle("hidden", !models.length);
+    const key = models.map((m) => m.path + m.usable).join("|");
+    if (!models.length || key === modelsKey) return;
+    modelsKey = key;
+    const sel = $("model-select");
+    sel.textContent = "";
+    const groups = {};
+    for (const m of models) (groups[m.name] = groups[m.name] || []).push(m);
+    let remembered = "";
+    try { remembered = localStorage.getItem("robot.model") || ""; } catch (e) { /* private window */ }
+    const def = models.find((m) => m.default && m.usable) || models.find((m) => m.usable);
+    const pick = models.find((m) => m.path === remembered && m.usable) || def;
+    for (const [name, list] of Object.entries(groups)) {
+      const g = document.createElement("optgroup");
+      g.label = name + (list[0].language ? " (vision-language-action)" : "");
+      for (const m of list) {
+        const o = document.createElement("option");
+        o.value = m.path;
+        o.textContent = m.label.replace(name + " - ", "") + (m.default ? "  (default)" : "")
+          + (m.usable ? "" : "  - cannot drive this arm");
+        o.disabled = !m.usable;
+        g.appendChild(o);
+      }
+      sel.appendChild(g);
+    }
+    if (pick) sel.value = pick.path;
+    aboutModel();
+  }
+  function aboutModel() {
+    const m = (S.models || []).find((x) => x.path === $("model-select").value);
+    if (!m) { $("model-about").textContent = ""; return; }
+    const bits = [m.name, m.inference === "rtc" ? "real-time chunking" : "one chunk at a time",
+      m.trimmed ? "trained on the trimmed recordings (starts at once)" : "trained on the full recordings (waits at rest first)",
+      Math.round(m.size_mb) + " MB"];
+    $("model-about").textContent = bits.join(" \u00b7 ");
+  }
+  $("model-select").addEventListener("change", () => {
+    try { localStorage.setItem("robot.model", $("model-select").value); } catch (e) { /* private window */ }
+    aboutModel();
+  });
   document.querySelectorAll(".check").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.k;
     if (checks.has(k)) checks.delete(k); else checks.add(k);
@@ -136,7 +182,9 @@
   $("btn-start").addEventListener("click", async () => {
     $("btn-start").disabled = true;
     loadingSince = Date.now();
-    const r = await post("/api/start");
+    const model = (S.models || []).length ? $("model-select").value : "";
+    const r = await post("/api/start", { model });
+    if (r && r.error) toast(r.error, 5000);
     if (r && r.ok === false && S.stage === "start") $("btn-start").disabled = false;
   });
   $("btn-close-failed").addEventListener("click", () => post("/api/end").then(() => show("ended")));
@@ -197,7 +245,7 @@
     mode.textContent = st.sim ? "Simulation" : st.mock ? "Mock arm" : "Real arm";
     mode.className = "chip " + (st.sim || st.mock ? "sim" : "real");
     $("chip-model").textContent = st.model || "";
-    $("chip-model").title = "VLA policy: " + (st.model || "");
+    $("chip-model").title = "Arm model: " + (st.model || "") + (st.model_kind ? " (" + st.model_kind + ")" : "");
     $("chip-model").classList.toggle("hidden", !st.model || st.sim);
     const mic = st.mic || {};
     const micChip = $("chip-mic");
@@ -324,15 +372,37 @@
       }
     }
     for (let i = 1; i <= n; i++) {
-      const pills = (t.bins || {})[String(i)] || [];
+      const info = (t.bins || {})[String(i)] || { seen: [], moved: 0 };
+      const pills = info.seen || [];
       const b = bins.children[i - 1];
-      const key = pills.join(",");
+      const key = pills.join(",") + "/" + (info.moved || 0);
       if (b.dataset.key === key) continue;
       b.dataset.key = key;
+      b.title = t.whole_table ? "What the camera sees in this bin" : "Pills the arm put here";
+      let note = b.querySelector(".bin-moved");
+      if (!note) { note = el("div", "bin-moved"); b.appendChild(note); }
+      note.textContent = info.moved ? info.moved + " moved here this session" : "";
       b.querySelector(".cnt").textContent = pills.length ? `${pills.length} pill${pills.length > 1 ? "s" : ""}` : "empty";
       const box = b.querySelector(".bin-pills");
       box.textContent = "";
       pills.forEach((c) => box.appendChild(pillDot(c)));
+    }
+    const loose = t.loose || [];
+    const lb = $("loose");
+    const lkey = loose.map((x) => x.color + x.place).join("|");
+    if (lb.dataset.key !== lkey) {
+      lb.dataset.key = lkey;
+      lb.textContent = "";
+      lb.classList.toggle("hidden", !loose.length);
+      if (loose.length) {
+        lb.appendChild(el("b", null, "On the table"));
+        for (const x of loose) {
+          const it = el("span", "item");
+          it.append(pillDot(x.color), el("span", null, x.place.replace(/^on the table ?/, "") || "loose"));
+          lb.appendChild(it);
+        }
+        lb.appendChild(el("span", "muted", "(seen only: the arm picks from the holder)"));
+      }
     }
     const pillsLeft = holes.filter((h) => h.occupied).length;
     $("table-note").textContent = holes.length ? (pillsLeft ? `${pillsLeft} pill${pillsLeft > 1 ? "s" : ""} in the holder` : "holder empty") : "";
@@ -356,6 +426,13 @@
     const active = (S.queue || {}).active;
     const r = Math.max(8, (layout.radius || 12) + 4);
     let out = "";
+    const area = layout.area || [];
+    if (area.length > 2) out += '<polygon class="area" points="' + area.map((p) => p.join(",")).join(" ") + '"/>';
+    for (const sp of ((S.table || {}).spots || [])) {
+      const rr = Math.max(7, sp.r + 5);
+      out += '<circle class="spot-ring" cx="' + sp.x + '" cy="' + sp.y + '" r="' + rr + '"/>';
+      out += '<circle class="spot" cx="' + sp.x + '" cy="' + sp.y + '" r="' + rr + '" stroke="' + pillColor(sp.color) + '"/>';
+    }
     for (const [n, box] of Object.entries(layout.bins || {})) {
       const [x1, y1, x2, y2] = box;
       const hot = active && String(active.bin) === n;

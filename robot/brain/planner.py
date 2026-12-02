@@ -223,6 +223,8 @@ class View:
     waiting: List[Dict[str, Any]] = field(default_factory=list)
     arm: str = "idle"
     bins: Dict[int, List[str]] = field(default_factory=dict)   # what was put into each bin
+    # pills seen OUTSIDE the holder (bins, table): [{"color": "blue", "place": "in bin 1"}]
+    outside: List[Dict[str, str]] = field(default_factory=list)
     last_done: str = ""
     last_bin: Optional[int] = None
     last_why: str = ""
@@ -260,7 +262,11 @@ def user_message(view: View, text: str) -> str:
     lines = ["STATE", "holes: " + ", ".join(parts) + ".",
              f"bins: {_bin_list(view.n_bins)}." + "".join(
                  f" bin {b} has {len(c)} pill{'s' if len(c) != 1 else ''} ({', '.join(c)})."
-                 for b, c in sorted(view.bins.items()) if c),
+                 for b, c in sorted(view.bins.items()) if c)]
+    if view.outside:
+        lines.append("outside the holder (seen, cannot be picked): "
+                     + ", ".join(f"a {o['color']} pill {o['place']}" for o in view.outside) + ".")
+    lines += [
              f"arm: {view.arm}.",
              "waiting: " + (", ".join(f"{s['hole']} ({s.get('color') or 'pill'}) -> bin {s['bin']}"
                                       for s in view.waiting) or "none") + ".",
@@ -461,6 +467,24 @@ def _join_words(parts: List[str]) -> str:
 _COUNT = {2: "two", 3: "three", 4: "four"}
 
 
+def outside_problem(view: View, text: str) -> Optional[Problem]:
+    """The person asks for a colour that is only OUTSIDE the holder (in a bin, on the table):
+    the arm cannot pick it there (2 Dec). None = not the case."""
+    if not view.outside:
+        return None
+    want, _ = said_colors(text)
+    in_holder = {view.color(h) for h in view.holes if view.has_pill(h)}
+    for c in want:
+        if c in in_holder:
+            continue
+        where = [o["place"] for o in view.outside if o["color"] == c]
+        if where:
+            return Problem(f"There is no {c} pill in the holder. The {c} pill is {where[0]}: it cannot be picked.",
+                           "outside", f"I see the {c} pill {where[0]}, but I can only pick pills from the "
+                                      "holder. Please put it into an empty hole, then ask me again.")
+    return None
+
+
 def scene_words(view: View) -> str:
     """'a red pill in the top left hole and a blue pill in the bottom right hole'"""
     items = [f"a {view.color(h) or ''} pill in the {h} hole".replace("a  pill", "a pill")
@@ -522,6 +546,9 @@ def check_plan(plan: Plan, view: View, text: str, recent_user: Optional[List[str
     waiting = {s["hole"] for s in view.waiting}
     busy = waiting | ({view.active["hole"]} if view.active else set())
     pills = sum(1 for h in view.holes if view.has_pill(h))
+    out = outside_problem(view, text)
+    if out is not None:
+        return [out]
     if pills == 0 and plan.steps:
         return [Problem("There is no pill in the holder at all.", "empty_holder",
                         "I do not see any pill in the holder. Put pills into the holes, "

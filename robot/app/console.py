@@ -48,7 +48,8 @@ def cmd_dialog(cfg: Dict[str, Any], voice_mode: bool, sim: Optional[str], live_o
     print("Say or type 'stop' at any time: the arm stops at once (Esc works too). 'wait' / 'continue' "
           "pause and go on. 'go home' after a stop. 'goodbye' ends.")
     if sim is not None:
-        print("Change the pretend table while you chat:  !put red top left   !take top left   !table")
+        print("Change the pretend table while you chat:  !put red top left   !take top left   "
+              "!drop yellow (on the table)   !bin blue 1   !clear   !table")
     typing = {"on": False}
 
     def show(item: Dict[str, Any]) -> None:
@@ -140,7 +141,8 @@ def cmd_live(cfg: Dict[str, Any], sim: Optional[str], quiet: bool, window: bool,
             print(f"[ERROR] {kind} camera: {err}")
         print("\n" + live.scene(timeout=5.0).describe())
         if table is not None:
-            print("Change the pretend table:  !put red top left   !take top left   (ENTER alone = quit)")
+            print("Change the pretend table:  !put red top left   !take top left   !drop yellow   !bin blue 1   "
+              "(ENTER alone = quit)")
             while True:
                 text = input("table> ").strip()
                 if not text:

@@ -1266,6 +1266,79 @@
    "expect": {
     "action": "chat"
    }
+  },
+  {
+   "id": 60,
+   "scene": [
+    "red",
+    "",
+    "",
+    ""
+   ],
+   "outside": [
+    [
+     "blue",
+     "in bin 1"
+    ]
+   ],
+   "say": "put the blue pill in bin 2",
+   "expect": {
+    "action": "chat",
+    "say_has": [
+     "bin 1",
+     "holder"
+    ]
+   },
+   "note": "2 Dec: the only blue pill lies in bin 1 - it cannot be picked there"
+  },
+  {
+   "id": 61,
+   "scene": [
+    "red",
+    "",
+    "green",
+    ""
+   ],
+   "outside": [
+    [
+     "yellow",
+     "on the table near bin 2"
+    ]
+   ],
+   "say": "what do you see?",
+   "expect": {
+    "action": "chat",
+    "say_has": [
+     "yellow"
+    ]
+   },
+   "note": "2 Dec: pills outside the holder are part of what the robot sees"
+  },
+  {
+   "id": 62,
+   "scene": [
+    "red",
+    "",
+    "",
+    "blue"
+   ],
+   "outside": [
+    [
+     "blue",
+     "in bin 1"
+    ]
+   ],
+   "say": "put the blue pill in bin 2",
+   "expect": {
+    "action": "plan",
+    "steps": [
+     [
+      "bottom right",
+      2
+     ]
+    ]
+   },
+   "note": "2 Dec: a blue pill in the holder AND one in a bin: the holder one is meant"
   }
  ]
 }

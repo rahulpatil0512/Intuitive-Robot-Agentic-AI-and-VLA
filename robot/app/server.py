@@ -228,6 +228,9 @@ def _make_handler(server: AppServer):
             body = self._body()
             try:
                 if u.path == "/api/start":
+                    why = app.choose_model(str(body.get("model") or ""))
+                    if why:
+                        return self._json({"ok": False, "error": why})
                     return self._json({"ok": server.begin_loading()})
                 if u.path == "/api/say":
                     return self._json({"result": app.say(str(body.get("text") or ""))})

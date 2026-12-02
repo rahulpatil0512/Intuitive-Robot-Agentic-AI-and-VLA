@@ -47,10 +47,46 @@ class Hole:
 
 
 @dataclass
+class Spot:
+    """A pill seen OUTSIDE the holes: in a bin or anywhere else on the table.
+    The arm can only pick from the holes, so these are only seen, never picked."""
+    where: str                 # "bin 1", "bin 2", ... or "table"
+    color: str
+    x: int
+    y: int
+    r: int = 6                 # radius in pixels (for drawing)
+    near: str = ""             # table only: "the holder", "bin 1", "" = in the open
+    area: int = 0
+
+    def place(self) -> str:
+        """'in bin 1' | 'on the table near the holder' | 'on the table'"""
+        if self.where.startswith("bin"):
+            return f"in {self.where}"
+        return "on the table" + (f" near {self.near}" if self.near else "")
+
+    def key(self) -> Tuple[str, str]:
+        """(where, colour): what is counted. The landmark ("near the holder") is left out, so a
+        pill between two landmarks does not flicker between two keys."""
+        return self.where, self.color
+
+
+def spots_words(spots: List["Spot"]) -> List[str]:
+    """['a blue pill in bin 1', '2 red pills on the table near the holder']"""
+    count: Dict[Tuple[str, str], int] = {}
+    for s in spots:
+        k = (s.place(), s.color)
+        count[k] = count.get(k, 0) + 1
+    return [(f"a {c} pill" if n == 1 else f"{n} {c} pills") + f" {place}"
+            for (place, c), n in sorted(count.items(), key=lambda kv: (not kv[0][0].startswith("in bin"), kv[0]))]
+
+
+@dataclass
 class Scene:
     holes: List[Hole] = field(default_factory=list)
     bins: Dict[int, Dict[str, int]] = field(default_factory=dict)   # coloured pixels per bin
     used_vlm: bool = False
+    spots: List[Spot] = field(default_factory=list)                 # pills outside the holes
+    spots_known: bool = False        # the whole table was searched (False = only the holes)
 
     def occupied(self) -> List[Hole]:
         return [h for h in self.holes if h.occupied]
@@ -58,15 +94,28 @@ class Scene:
     def hole(self, name: str) -> Optional[Hole]:
         return next((h for h in self.holes if h.name == name), None)
 
+    def in_bin(self, number: int, color: Optional[str] = None) -> List[Spot]:
+        return [s for s in self.spots if s.where == f"bin {int(number)}" and (color is None or s.color == color)]
+
+    def loose(self, color: Optional[str] = None) -> List[Spot]:
+        """Pills on the table (not in the holder, not in a bin)."""
+        return [s for s in self.spots if s.where == "table" and (color is None or s.color == color)]
+
+    def outside(self, color: Optional[str] = None) -> List[Spot]:
+        return [s for s in self.spots if color is None or s.color == color]
+
     def describe(self) -> str:
         occ = self.occupied()
         if not occ:
-            return "The pill holder is empty."
-        parts = [f"a {h.color or 'pill of unknown colour'} pill in the {h.name} hole" for h in occ]
-        text = "I see " + _join(parts) + "."
-        empty = [h.name for h in self.holes if not h.occupied]
-        if empty:
-            text += f" The {_join(empty)} hole{' is' if len(empty) == 1 else 's are'} empty."
+            text = "The pill holder is empty."
+        else:
+            parts = [f"a {h.color or 'pill of unknown colour'} pill in the {h.name} hole" for h in occ]
+            text = "I see " + _join(parts) + "."
+            empty = [h.name for h in self.holes if not h.occupied]
+            if empty:
+                text += f" The {_join(empty)} hole{' is' if len(empty) == 1 else 's are'} empty."
+        if self.spots:
+            text += " Outside the holder I see " + _join(spots_words(self.spots)) + "."
         return text
 
     def summary(self) -> Dict[str, Any]:
@@ -342,6 +391,186 @@ class Eyes:
             cover = float(np.abs(img[idx].astype(np.int16) - ref[idx].astype(np.int16)).mean())
         return holes, bins, cover
 
+    # -- the whole table: pills in the bins and anywhere else (OpenCV only, ~5 ms) --
+    def _spot_masks(self, shape) -> Dict[str, Any]:
+        """Fixed masks per picture size: where NOT to search (holes, ignore boxes) and the bins."""
+        import cv2
+        import numpy as np
+        key = ("_spots", (int(shape[0]), int(shape[1])))
+        if key in self._masks:
+            return self._masks[key]
+        h, w = shape[:2]
+        pc = self.cfg.get("perception") or {}
+        r = self.map.radius()
+        skip = np.zeros((h, w), np.uint8)
+        # the holes have their own, better check. A standing pill looks shifted from its hole
+        # centre (seen from above at an angle), so the whole holder plate is left out.
+        for (x, y) in self.map.holes.values():
+            cv2.circle(skip, (int(x), int(y)), int(max(r * 1.8, 0.45 * self.map.spacing())), 255, -1)
+        for box in pc.get("ignore") or []:              # e.g. the arm in its rest pose
+            x1, y1, x2, y2 = [int(v) for v in box]
+            cv2.rectangle(skip, (min(x1, x2), min(y1, y2)), (max(x1, x2), max(y1, y2)), 255, -1)
+        bins: Dict[int, Tuple[int, int, int, int]] = {}
+        in_bin = np.zeros((h, w), np.uint8)
+        grow = float(pc.get("bin_margin", 0.25))
+        for number, (x1, y1, x2, y2) in self.map.bins.items():
+            lx, hx, ly, hy = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
+            mx, my = int((hx - lx) * grow), int((hy - ly) * grow)
+            bins[int(number)] = (lx - mx, ly - my, hx + mx, hy + my)
+            cv2.rectangle(in_bin, (lx - mx, ly - my), (hx + mx, hy + my), 255, -1)
+        area = self._search_area((h, w), bins)
+        ys, xs = np.nonzero(area)
+        crop = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1) if len(ys) else (0, h, 0, w)
+        y0, y1, x0, x1 = crop
+        self._masks[key] = {"skip": ((skip == 0) & area)[y0:y1, x0:x1], "in_bin": (in_bin > 0)[y0:y1, x0:x1],
+                            "bins": bins, "area": area, "crop": crop}
+        return self._masks[key]
+
+    def _search_area(self, hw: Tuple[int, int], bins: Dict[int, Tuple[int, int, int, int]]):
+        """Where pills are searched (perception.search_area):
+          auto : the white board seen in the empty-table picture + the bins + the holder (default).
+                 The desk around it, the floor at the picture's edge and the clutter behind the
+                 arm change all day (people, light): searching there only finds false pills.
+          all  : the whole camera picture.
+          [[x, y], ...] : your own outline (pixels of the overhead picture)."""
+        import cv2
+        import numpy as np
+        h, w = hw
+        how = (self.cfg.get("perception") or {}).get("search_area", "auto")
+        if isinstance(how, (list, tuple)) and len(how) >= 3:
+            m = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(m, [np.array([[int(p[0]), int(p[1])] for p in how], np.int32)], 255)
+            return m > 0
+        ref = self.reference()
+        if str(how).lower() == "all" or ref is None or ref.shape[:2] != (h, w):
+            return np.ones((h, w), bool)
+        hsv = cv2.cvtColor(ref, cv2.COLOR_BGR2HSV)
+        board = ((hsv[..., 1] < 28) & (hsv[..., 2] > 150)).astype(np.uint8)
+        board = cv2.morphologyEx(board, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(board)
+        pts = []
+        if n > 1:
+            big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            if stats[big, cv2.CC_STAT_AREA] > 0.05 * h * w:          # a real board, not a reflection
+                pts.append(cv2.findNonZero((lab == big).astype(np.uint8)).reshape(-1, 2))
+        for (x1, y1, x2, y2) in bins.values():
+            pts.append(np.array([[x1, y1], [x2, y1], [x1, y2], [x2, y2]]))
+        d = int(self.map.spacing())
+        for (x, y) in self.map.holes.values():
+            pts.append(np.array([[x - d, y - d], [x + d, y - d], [x - d, y + d], [x + d, y + d]]))
+        if not pts:
+            return np.ones((h, w), bool)
+        hull = cv2.convexHull(np.vstack(pts).astype(np.int32))
+        m = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(m, [hull], 255)
+        m = cv2.dilate(m, np.ones((15, 15), np.uint8))
+        return m > 0
+
+    def search_outline(self, shape=(480, 640)) -> List[List[int]]:
+        """The search area as a polygon (for drawing it in the app)."""
+        import cv2
+        import numpy as np
+        area = self._spot_masks(shape)["area"].astype(np.uint8)
+        cs, _ = cv2.findContours(area, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cs or int(area.sum()) >= area.size:
+            return []
+        c = cv2.approxPolyDP(max(cs, key=cv2.contourArea), 3, True)
+        return [[int(p[0][0]), int(p[0][1])] for p in c]
+
+    def find_spots(self, img) -> List[Spot]:
+        """Pills OUTSIDE the holes: in the bins and on the rest of the table.
+
+        A pill = a small, compact blob that (a) differs from the picture of the empty table
+        (perception.spot_diff) and (b) has a clear colour. Black pills only count on the light
+        table (in a black bin they are invisible), white pills only in the dark bins (on the
+        white table they are invisible). Size limits come from the hole size, so the arm, a
+        hand or a cable (large or thin) are not taken for a pill."""
+        import cv2
+        import numpy as np
+        pc = self.cfg.get("perception") or {}
+        if not pc.get("whole_table", True) or not self.map.holes or img is None:
+            return []
+        masks = self._spot_masks(img.shape)
+        y0, y1, x0, x1 = masks["crop"]                   # only the search area's box (~2x faster)
+        ref = self.reference()
+        if ref is not None and ref.shape == img.shape:
+            ref = ref[y0:y1, x0:x1]
+        else:
+            ref = None
+        img = img[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        allowed = masks["skip"]
+        if ref is not None:
+            allowed = allowed & (cv2.absdiff(img, ref).max(axis=2) > float(pc.get("spot_diff", 35)))
+        colourful = (sat >= int(pc.get("spot_sat", 90))) & (val >= 50)
+        in_bin = masks["in_bin"]
+        classes = {
+            "red": colourful & ((hue < 9) | (hue >= 170)),
+            "orange": colourful & (hue >= 9) & (hue < 21),
+            "yellow": colourful & (hue >= 21) & (hue < 35),
+            "green": colourful & (hue >= 35) & (hue < 88),
+            "blue": colourful & (hue >= 88) & (hue < 131),
+            "purple": colourful & (hue >= 131) & (hue < 150),
+            "pink": colourful & (hue >= 150) & (hue < 170),
+            "black": (val < 50) & ~in_bin,
+            "white": (sat < 45) & (val >= 170) & in_bin,
+        }
+        r = self.map.radius()
+        a_min = max(20, int(float(pc.get("spot_min_area", 0.8)) * r * r))
+        a_max = int(float(pc.get("spot_max_area", 18.0)) * r * r)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        found: List[Spot] = []
+        for color, m in classes.items():
+            m = (m & allowed).astype(np.uint8)
+            if int(m.sum()) < a_min:
+                continue
+            m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
+            n, _, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+            strict = color in ("black", "white")         # no colour to go by: shape must be pill-like
+            for i in range(1, n):
+                x, y, w, h, area = (int(v) for v in stats[i])
+                if not a_min <= area <= a_max:
+                    continue
+                aspect = max(w, h) / max(1, min(w, h))
+                fill = area / float(max(1, w * h))
+                if aspect > (3.0 if strict else 4.0) or fill < (0.45 if strict else 0.3):
+                    continue
+                cx, cy = int(cents[i][0]) + x0, int(cents[i][1]) + y0
+                found.append(Spot(where=self._where(cx, cy, masks["bins"]), color=color, x=cx, y=cy,
+                                  r=max(4, int(max(w, h) / 2)), area=area))
+        # one pill can show two colour classes (red + pink in a highlight): keep the bigger part
+        found.sort(key=lambda s: -s.area)
+        spots: List[Spot] = []
+        for s in found:
+            if all((s.x - o.x) ** 2 + (s.y - o.y) ** 2 > (1.3 * max(s.r, o.r, r)) ** 2 for o in spots):
+                spots.append(s)
+        for s in spots:
+            if s.where == "table":
+                s.near = self._near(s.x, s.y, masks["bins"])
+        return sorted(spots, key=lambda s: (s.where, s.color, s.y, s.x))
+
+    def _where(self, x: int, y: int, bins: Dict[int, Tuple[int, int, int, int]]) -> str:
+        for number, (x1, y1, x2, y2) in sorted(bins.items()):
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return f"bin {number}"
+        return "table"
+
+    def _near(self, x: int, y: int, bins: Dict[int, Tuple[int, int, int, int]]) -> str:
+        """The closest landmark, if close: 'the holder', 'bin 2' or '' (no left/right: the hole
+        names follow the camera picture, which may be mirrored for the person at the table)."""
+        cands: List[Tuple[float, str]] = []
+        if self.map.holes:
+            cx, cy = self.map.centre()
+            cands.append((((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 / (2.5 * self.map.spacing()), "the holder"))
+        for number, (x1, y1, x2, y2) in bins.items():
+            dx = max(x1 - x, 0, x - x2)
+            dy = max(y1 - y, 0, y - y2)
+            size = max(x2 - x1, y2 - y1, 1)
+            cands.append((((dx * dx + dy * dy) ** 0.5) / size, f"bin {number}"))
+        best = min(cands, default=(9.0, ""))
+        return best[1] if best[0] <= 1.0 else ""
+
     # -- main --
     def look(self, use_vlm: bool = True, source: Any = None, save_as: str = "last_look.png",
              fresh_after: Optional[float] = None, vlm_all: bool = False) -> Scene:
@@ -366,7 +595,7 @@ class Eyes:
             else:
                 img = grab_frame(self.cfg, source)
             holes, bins, _ = self.measure(img)
-            scene = Scene(holes=holes, bins=bins)
+            scene = Scene(holes=holes, bins=bins, spots=self.find_spots(img), spots_known=True)
         if use_vlm and img is not None and self.vlm_ok():
             for hole in scene.occupied():
                 if not (vlm_all or hole.uncertain or not hole.color):
@@ -400,10 +629,20 @@ class Eyes:
             cv2.rectangle(out, (x1, y1), (x2, y2), (255, 120, 0), 2)
             cv2.putText(out, f"bin {number}", (min(x1, x2), min(y1, y2) - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 120, 0), 2)
+        for sp in (scene.spots if scene else []):       # pills outside the holder
+            cv2.circle(out, (sp.x, sp.y), sp.r + 4, (0, 0, 0), 3)
+            cv2.circle(out, (sp.x, sp.y), sp.r + 4, (0, 220, 255), 2)
+            cv2.putText(out, sp.color, (sp.x + sp.r + 6, sp.y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
+            cv2.putText(out, sp.color, (sp.x + sp.r + 6, sp.y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (0, 220, 255), 1)
         return out
 
     def bin_gained(self, before: Scene, after: Scene, bin_: int, color: Optional[str]) -> Optional[bool]:
         """True/False if we can tell that a pill of this colour arrived in the bin, else None."""
+        # Best: one more pill of this colour found in the bin (the whole-table search). White
+        # pills show well in the black bins, so they count here too; black ones never do.
+        if before.spots_known and after.spots_known and color not in (None, "black")                 and len(after.in_bin(bin_, color)) > len(before.in_bin(bin_, color)):
+            return True
         # Black bins, a cream table seen through the mesh (reads as orange/yellow in
         # shadow): for these colours the camera cannot tell, so we do not pretend.
         if color in (None, "black", "white", "grey", "orange", "yellow", "brown") \

@@ -10,10 +10,16 @@
 #   cd lerobot_latest
 #   pip install -e ".[smolvla,feetech,training,hardware]" --extra-index-url https://download.pytorch.org/whl/cu128
 #   cd ..
-#   pip install -r requirements_v2.txt --extra-index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
 #   pip install --no-deps -e plugins/so101_target      (our robot plugin, Phase 2)
 #
-# The env "gpu" (v1, LeRobot 0.6.2) uses requirements.txt instead. Do not mix them.
+# Optional, only for Diffusion Policy (other LeRobot policies, 2 Dec). WITH --no-deps: a normal
+# install would downgrade huggingface_hub 2.4.0 -> 1.33.0 (diffusers wants < 2), which the rest
+# of the env needs. diffusers 0.39 works with hub 2.4 for what Diffusion Policy uses (tested):
+#   pip install --no-deps diffusers==0.39.0 lazy-importer==0.1.0
+# ACT, pi0 / pi0.5 and X-VLA need nothing extra (transformers 5.22 is already here).
+#
+# v1 (env "gpu", LeRobot 0.6.2) is the Git tag v1-working. Do not mix the two envs.
 accelerate==1.16.0
 annotated-doc==0.0.7
 annotated-types==0.8.0

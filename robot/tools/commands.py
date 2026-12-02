@@ -272,6 +272,24 @@ def use_trimmed_dataset(cfg) -> str:
     return ""
 
 
+def cmd_models(cfg) -> int:
+    """Every trained model: which LeRobot policy, which checkpoint, can it drive this arm."""
+    from robot.body.models import list_models
+    models = list_models(cfg)
+    if not models:
+        print("No trained model found in", cfg["training"].get("output_dir", "outputs/train"))
+        return 1
+    print(f"{'':2}{'model':<58}{'runs':<6}{'MB':>6}  note")
+    for m in models:
+        mark = "*" if m.default else " "
+        note = m.why_not if not m.usable else ("trimmed data, starts at once" if m.trimmed else "waits at rest first")
+        print(f"{mark} {m.label:<58}{m.inference:<6}{m.size_mb:>6.0f}  {note}")
+        print(f"    {m.path}")
+    print("\n* = default (vla.policy_path). Pick another one on the app's start screen, or:\n"
+          "  start_robot.bat --policy <path>")
+    return 0
+
+
 def cmd_train(cfg, resume, dry, trimmed=False, gpu=None) -> int:
     import os as _os
     if trimmed:

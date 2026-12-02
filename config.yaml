@@ -67,14 +67,29 @@ trim:
 
 # ---------------------------------------------------------------- training --
 training:
-  policy: smolvla             # which entry of "policies" below to train
+  policy: smolvla             # which entry of "policies" below to train (or: train --model act)
+  # Every LeRobot policy type can be trained and then run on the arm (the app's start screen
+  # lists every trained model). All get the target hole/bin as the 6 extra numbers.
+  # Fits this PC (RTX 2080 Ti, 11 GB): smolvla, act, diffusion. pi05 and xvla are set up but
+  # NOT tested here: pi0.5 needs a 24+ GB GPU, X-VLA is tuned for bfloat16 (not native on a 2080 Ti).
   policies:
-    smolvla:
+    smolvla:                  # vision-language-action, 450 M parameters, RTC at runtime
       # Local copy of the base model (LeRobot on Windows breaks "lerobot/smolvla_base").
       # Download once:  hf download lerobot/smolvla_base --local-dir models/smolvla_base
       args: ["--policy.path={project}/models/smolvla_base", "--policy.scheduler_decay_steps=20000"]
-    act:                      # baseline for comparison. Gets the target via the 6 numbers too.
-      args: ["--policy.type=act"]
+    act:                      # Action Chunking Transformer, ~52 M, from scratch, sync at runtime
+      args: ["--policy.type=act", "--policy.n_action_steps=50"]
+    diffusion:                # Diffusion Policy, ~260 M, from scratch, sync at runtime
+      # pictures made smaller first (640x480 -> 320x240), then a 95 % random crop
+      args: ["--policy.type=diffusion", "--policy.resize_shape=[240,320]", "--policy.crop_ratio=0.95"]
+    pi05:                     # pi0.5 VLA, 3.3 B. Needs a GPU with 24+ GB. Base model, once:
+      # hf download lerobot/pi05_base --local-dir models/pi05_base
+      args: ["--policy.path={project}/models/pi05_base", "--policy.dtype=bfloat16",
+             "--policy.gradient_checkpointing=true", "--policy.train_expert_only=true",
+             "--policy.freeze_vision_encoder=true"]
+    xvla:                     # X-VLA, 0.9 B. Base model, once:
+      # hf download lerobot/xvla-base --local-dir models/xvla-base
+      args: ["--policy.path={project}/models/xvla-base", "--policy.action_mode=auto"]
   steps: 20000
   batch_size: 16              # RTX 2080 Ti: 16 is safe. Out of memory -> 8
   save_freq: 5000
@@ -87,9 +102,13 @@ training:
 
 # ------------------------------------------------- running the trained VLA --
 vla:
-  # empty = newest checkpoint in outputs/train/smolvla_intuitive_pills_48_target.
-  # To use another checkpoint, put the path of its pretrained_model folder here.
-  policy_path: ""
+  # The model the arm runs by default (the app's start screen lists every trained model and
+  # lets you pick another one for the session). empty = newest checkpoint of the training run
+  # named by training.policy + dataset.name.
+  # 2 Dec: trim2 (trained on the trimmed recordings) is the default: on the arm (2 Dec) it left
+  # its rest pose after 1.9 to 2.8 s instead of 1.8 to 18.3 s. The old model is
+  # outputs/train/smolvla_intuitive_pills_48_target/checkpoints/020000/pretrained_model
+  policy_path: "outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model"
   # The sentence the VLA gets. It MUST be the same in recording and at runtime.
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
@@ -114,7 +133,9 @@ vla:
 # ------------------------------------------- persistent runtime (env robot_v2) --
 # Used with LeRobot 0.7+ (env robot_v2). Env gpu (LeRobot 0.6.2) keeps the v1 way.
 runtime:
-  inference: rtc          # rtc = next chunk is computed while the arm moves | sync
+  inference: auto         # auto = rtc for models that support it (smolVLA, pi0, pi0.5, GR00T, ...),
+                          #        sync for the others (ACT, Diffusion, VQ-BeT, ...)
+                          # rtc = next chunk is computed while the arm moves | sync
   rtc:
     # How far a new action chunk is pulled toward the plan of the previous one.
     # Must be clearly LARGER than the inference delay in actions (5 flow steps: ~14,
@@ -135,13 +156,14 @@ runtime:
   # (safe, like the training data). release = right after it let go of the pill over the
   # bin (faster, but the model never saw that in training: test it first, Phase 5).
   switch_point: rest
-  # Stall detector (changed after the robot test 2026-11-24). The current model waits
-  # about 9 s at rest before it moves (it learned that from the recordings), so
-  # stall_leave_s must stay well above 9 until Phase 5.
+  # Stall detector. The old model waited about 9 s at rest before it moved (learned from the
+  # recordings), so this was 20. trim2 leaves rest after about 2 s (robot test 2 Dec): 8 s is
+  # plenty and a pick that does not start is restarted after 8 s instead of 20 (2 Dec).
+  # With the OLD model put 20 back (or pick it in the app: models with "slow start" get 20).
   # A restart is ONLY allowed while the arm never went out to the board ("far").
   # Once it went out, the same target is never started again (that sent the arm back
   # into an emptied hole); instead it goes home smoothly and the next pill follows.
-  stall_leave_s: 20       # still at rest after this -> restart the policy (no reload)
+  stall_leave_s: 8        # still at rest after this -> restart the policy (no reload)
   stall_retries: 2        # such restarts per move, then report "stalled"
   stall_still_s: 15       # arm away from rest and not moving for this long -> home, "stuck"
   return_limit_s: 25      # pill released but not back home after this -> smooth return home
@@ -157,6 +179,11 @@ runtime:
   # so it often waited ~0.7 s (stop-and-go). Robot test 2026-11-24: 5 felt smoother.
   # Offline target accuracy: 10 steps 81 %, 5 steps 88 %. {} = as trained (10).
   policy_overrides: {num_steps: 5}
+  # Per policy type (other LeRobot policies, 2 Dec). Diffusion Policy: 100 DDPM steps took
+  # 1.1 s per chunk on the 2080 Ti (control loop 13 Hz instead of 30, mock test); DDIM with
+  # 10 steps samples the same trained model about 10x faster.
+  policy_overrides_by_type:
+    diffusion: {noise_scheduler_type: DDIM, num_inference_steps: 10}
   mock: false             # true = no arm, pretend motors (python main.py runtime-test --mock)
   mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
 
@@ -204,6 +231,20 @@ perception:
   occupied_diff: 22           # how different a hole must look from "empty"
   hole_radius_factor: 0.16    # size of the checked circle (x hole distance)
   bin_min_pixels: 60
+  # Pills OUTSIDE the holder (2 Dec): in the bins and anywhere on the table. Only seen and
+  # named, never picked (the arm picks from the holes only).
+  whole_table: true
+  search_area: auto           # auto = the white board + bins + holder (from the empty-table picture)
+                              # all = the whole picture (also the desk and floor at the edges:
+                              # more false pills there, people and light change all day)
+  spot_diff: 35               # a pill must look this different from the empty-table picture
+  spot_sat: 90                # ... and be this colourful (black pills: only on the table,
+                              # white pills: only in the black bins)
+  spot_min_area: 0.8          # pill size limits, x (hole circle radius)^2
+  spot_max_area: 18.0
+  bin_margin: 0.25            # a pill counts as "in bin N" up to this much outside its box
+  ignore:                     # boxes [x1, y1, x2, y2] never searched: the arm in its rest pose
+    - [265, 0, 375, 195]
 
 # ------------------------------------------------- live eyes (Phase 3) --
 # Live window + OpenCV on every camera picture + spoken scene changes.

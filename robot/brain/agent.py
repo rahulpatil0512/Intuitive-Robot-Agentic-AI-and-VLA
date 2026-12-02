@@ -35,7 +35,8 @@ from robot.brain.language import Item, Parsed, combine, parse
 from robot.senses.mouth import Mouth, say_safety
 from robot.senses.perception import Hole, Scene, _join
 from robot.brain.planner import (Plan, View, ask_llm, check_action, check_plan, check_promise, guard, json_dump,
-                                 negation_only, normalise_plan, repair_message, scene_words, speed_note,
+                                 negation_only, normalise_plan, outside_problem, repair_message,
+                                 scene_words, speed_note,
                                  system_prompt, user_message)
 
 log = logging.getLogger(__name__)
@@ -305,12 +306,14 @@ class Agent:
     def _view(self, text: str = "") -> View:
         snap = self.hands.snapshot()
         table: Dict[str, Dict[str, Any]] = {}
+        outside: List[Dict[str, str]] = []
         try:
             scene = self.eyes.look(use_vlm=True)
             gone = set(self.hands.recent_done())
             for h in scene.holes:
                 table[h.name] = {"occupied": h.occupied and h.name not in gone,
                                  "color": h.color if h.occupied else None, "uncertain": h.uncertain}
+            outside = [{"color": s.color, "place": s.place()} for s in getattr(scene, "spots", [])]
         except Exception as exc:  # noqa: BLE001
             log.warning("Looking failed: %s", exc)
         active = snap["active"]
@@ -342,13 +345,21 @@ class Agent:
                     active={"hole": active["hole"], "bin": active["bin"], "color": active.get("color")}
                     if active else None,
                     waiting=[{"hole": s["hole"], "bin": s["bin"], "color": s.get("color")} for s in snap["pending"]],
-                    arm=arm, bins=bins, last_done=self.last_move, last_bin=self.last_bin,
+                    arm=arm, bins=bins, outside=outside, last_done=self.last_move, last_bin=self.last_bin,
                     last_why=self.last_why, question=self.question, history=history)
 
     def _plan(self, state: Dict[str, Any]) -> Dict[str, Any]:
         state["next"] = "end"
         view = self._view(state["text"])
         state["view"] = view
+        out = outside_problem(view, state["text"]) if parse(state["text"]).items else None
+        if out is not None:
+            # a pill that lies in a bin or on the table: fixed answer, no LLM (2 Dec: the LLM
+            # copied its "I do not see a yellow pill" example although it saw it on the table)
+            state["trace"]["answer"] = "outside"
+            self.question, self.dialog = "", []
+            self._say(state, out.say)
+            return state
         user = user_message(view, state["text"])
         state["user_msg"] = user
         t0 = time.monotonic()
@@ -381,7 +392,7 @@ class Agent:
         state["next"] = "end"
         kinds = {getattr(p, "kind", "other") for p in problems}
         # Answered at once, without a second LLM round (the fixed answer is better and faster):
-        for kind in ("empty_holder", "negated", "which", "which_bin"):
+        for kind in ("outside", "empty_holder", "negated", "which", "which_bin"):
             if kind in kinds:
                 p = next(x for x in problems if getattr(x, "kind", "") == kind)
                 state["trace"]["answer"] = kind
@@ -727,8 +738,16 @@ class Agent:
             self._say(state, speech)
             return state
 
+        def outside(color: Optional[str]) -> Optional[str]:
+            spots = [s for s in getattr(scene, "spots", []) if color and s.color == color]
+            if not spots:
+                return None
+            return (f"I see the {color} pill {spots[0].place()}, but I can only pick pills from the holder. "
+                    "Please put it into an empty hole, then ask me again.")
+
         if not occupied:
-            self._say(state, "The pill holder is empty. There is nothing to move.")
+            said = next((outside(it.color) for it in items if outside(it.color)), None)
+            self._say(state, said or "The pill holder is empty. There is nothing to move.")
             return state
 
         for it in items:
@@ -744,6 +763,9 @@ class Agent:
             if it.where:
                 words = it.where.split()
                 cands = [h for h in cands if all(w in h.name.split() for w in words)]
+            if not cands and outside(it.color) and not it.where:
+                self._say(state, outside(it.color) or "")
+                return state
             if not cands:
                 seen = _join([f"a {h.color or 'pill of unknown colour'}"
                               f"{' pill' if h.color else ''} in the {h.name} hole" for h in occupied])

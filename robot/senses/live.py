@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from robot.senses.perception import Hole, Scene, _join
+from robot.senses.perception import Hole, Scene, Spot, _join
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +123,7 @@ class SimTable:
         self.hole_names = list(holes)
         self.layout = {h: layout.get(h, "") for h in self.hole_names}
         self.bins: Dict[int, List[str]] = {}
+        self.loose: List[Tuple[str, int, int]] = []      # pills lying on the table: (colour, x, y)
         self.size = size
         self.noise = float(noise)
         self.rng = np.random.default_rng(seed)
@@ -143,6 +144,24 @@ class SimTable:
         with self._lock:
             self.layout[hole] = ""
 
+    FREE_SPOTS = [(300, 330), (250, 400), (360, 250), (320, 160), (230, 300), (380, 420)]
+
+    def drop(self, color: str) -> None:
+        """A pill lying on the table (the arm cannot pick it)."""
+        with self._lock:
+            used = {(x, y) for _, x, y in self.loose}
+            x, y = next((p for p in self.FREE_SPOTS if p not in used), (300, 330))
+            self.loose.append((color, x, y))
+
+    def to_bin(self, color: str, number: int) -> None:
+        with self._lock:
+            self.bins.setdefault(int(number), []).append(color)
+
+    def clear_outside(self) -> None:
+        with self._lock:
+            self.loose.clear()
+            self.bins.clear()
+
     def scene_map(self, cfg: Dict[str, Any]):
         from robot.senses.perception import SceneMap
         return SceneMap.from_points(cfg, self.hole_xy, self.bin_box)
@@ -156,6 +175,7 @@ class SimTable:
         cv2.rectangle(img, (405, 150), (535, 280), (238, 240, 240), -1)    # white holder
         with self._lock:
             layout, bins, arm = dict(self.layout), {k: list(v) for k, v in self.bins.items()}, self.arm_over
+            loose = list(self.loose)
         for hname, (x, y) in self.hole_xy.items():
             cv2.circle(img, (x, y), 11, (214, 218, 218), -1)               # empty dent
             color = "" if empty else layout.get(hname, "")
@@ -168,6 +188,9 @@ class SimTable:
                     if c:
                         cv2.circle(img, (x1 + 20 + (i % 4) * 22, y1 + 25 + (i // 4) * 22), 8,
                                    SIM_BGR.get(c, (128, 128, 128)), -1)
+        if not empty:
+            for c, x, y in loose:
+                cv2.ellipse(img, (x, y), (11, 6), 30, 0, 360, SIM_BGR.get(c, (128, 128, 128)), -1)
         if arm and not empty:
             cv2.rectangle(img, (430, 60), (500, 240), (35, 35, 35), -1)    # the gripper over the holder
         if noise and self.noise > 0:
@@ -185,8 +208,8 @@ class SimTable:
 # =========================================================== perception ===
 @dataclass
 class SceneEvent:
-    kind: str                      # added | removed | color_changed | holder_empty
-    hole: str = ""
+    kind: str                      # added | removed | color_changed | holder_empty | seen | gone
+    hole: str = ""                 # the hole; for seen / gone: where ("bin 1", "table")
     color: Optional[str] = None    # the colour now (added, color_changed) or before (removed)
     old: Optional[str] = None
     t: float = 0.0
@@ -199,6 +222,9 @@ class SceneEvent:
             return f"{self.color or 'the'} pill removed from the {self.hole} hole"
         if self.kind == "color_changed":
             return f"the pill in the {self.hole} hole is now {self.color} (was {self.old})"
+        if self.kind in ("seen", "gone"):
+            place = f"in {self.hole}" if self.hole.startswith("bin") else "on the table"
+            return f"{self.color} pill {'seen' if self.kind == 'seen' else 'no longer'} {place}"
         return "the pill holder is empty"
 
 
@@ -228,6 +254,12 @@ class LivePerception:
                                               for h in eyes.map.holes}
         self.bins: Dict[int, Dict[str, int]] = {}     # median over the last calm pictures
         self._bin_hist: collections.deque = collections.deque(maxlen=self.n)
+        # pills outside the holder (bins, table): counted per (where, colour); a count changes
+        # only after it was the same in `stable_frames` pictures in a row, like the holes
+        self.spots: List[Spot] = []
+        self.spot_count: Optional[Dict[Tuple[str, str], int]] = None     # None = not known yet
+        self._spot_hist: collections.deque = collections.deque(maxlen=self.n)
+        self._find_spots = getattr(eyes, "find_spots", None)
         self.paused = ""                 # "" = watching, else why not ("arm busy", "holder covered", ...)
         self.last_busy = -1e9            # time.monotonic() when the arm was last busy
         self.frames_seen = 0
@@ -282,6 +314,12 @@ class LivePerception:
     def step(self, img, now: float) -> List[SceneEvent]:
         holes, bins, cover = self.eyes.measure(img)
         new_events: List[SceneEvent] = []
+        spots: Optional[List[Spot]] = None
+        if self._find_spots is not None and not self.busy():
+            try:
+                spots = self._find_spots(img)
+            except Exception:  # noqa: BLE001
+                log.exception("whole-table search failed")
         with self._cond:
             self._last_img = img
             self.frames_seen += 1
@@ -296,6 +334,7 @@ class LivePerception:
                     self.last_busy = now
                 self.paused = why
                 self._bin_hist.clear()
+                self._spot_hist.clear()
                 for st in self.holes.values():
                     st.window.clear()            # start counting again after the pause
                 self._cond.notify_all()
@@ -308,6 +347,8 @@ class LivePerception:
                              for c in {c for h in self._bin_hist for c in h.get(b, {})}}
                          for b in bins}
             by_robot = now - self.last_busy < self.quiet_s
+            if spots is not None:
+                new_events += self._spots_step(spots, now, by_robot)
             was_any = any(st.occupied for st in self.holes.values())
             for h in holes:
                 st = self.holes[h.name]
@@ -346,6 +387,36 @@ class LivePerception:
                     log.exception("scene listener failed")
         return new_events
 
+    def _spots_step(self, spots: List[Spot], now: float, by_robot: bool) -> List[SceneEvent]:
+        """Smooth the pills outside the holder (called with the lock held)."""
+        self._spot_hist.append(spots)
+        if len(self._spot_hist) < self.n:
+            return []
+        frames = [collections.Counter(s.key() for s in fr) for fr in self._spot_hist]
+        keys = set().union(*frames) | set(self.spot_count or {})
+        events: List[SceneEvent] = []
+        first = self.spot_count is None
+        count = dict(self.spot_count or {})
+        for k in sorted(keys):
+            vals = [f.get(k, 0) for f in frames]
+            if first:                                    # first look: the median, no event
+                count[k] = sorted(vals)[len(vals) // 2]
+                continue
+            if any(v != vals[0] for v in vals) or vals[0] == count.get(k, 0):
+                continue                                 # not calm yet, or nothing new
+            old, new = count.get(k, 0), vals[0]
+            count[k] = new
+            events.append(SceneEvent("seen" if new > old else "gone", k[0], k[1], None, now, by_robot))
+        self.spot_count = {k: v for k, v in count.items() if v > 0}
+        # the pills to show: for each (where, colour) the newest picture that has exactly that many
+        shown: List[Spot] = []
+        for k, c in self.spot_count.items():
+            pick = next((fr for fr in reversed(self._spot_hist) if sum(1 for s in fr if s.key() == k) == c),
+                        self._spot_hist[-1])
+            shown += [s for s in pick if s.key() == k][:c]
+        self.spots = sorted(shown, key=lambda s: (s.where, s.color, s.y, s.x))
+        return events
+
     # -- reading --
     def ready(self) -> bool:
         with self._cond:
@@ -370,7 +441,8 @@ class LivePerception:
             elif not all(st.occupied is not None for st in self.holes.values()):
                 self._cond.wait_for(lambda: all(st.occupied is not None for st in self.holes.values())
                                     or self._stop.is_set(), timeout=timeout)
-            out = Scene(bins={k: dict(v) for k, v in self.bins.items()})
+            out = Scene(bins={k: dict(v) for k, v in self.bins.items()}, spots=list(self.spots),
+                        spots_known=self.spot_count is not None)
             for name, st in self.holes.items():
                 if st.occupied is None:          # never seen calm: use the newest raw reading, flagged
                     last = st.window[-1] if st.window else None
@@ -389,7 +461,8 @@ class LivePerception:
     def status(self) -> Dict[str, Any]:
         with self._cond:
             return {"paused": self.paused, "fps": round(self.fps, 1), "ready": all(
-                st.occupied is not None for st in self.holes.values()), "cover": round(self.cover, 1)}
+                st.occupied is not None for st in self.holes.values()), "cover": round(self.cover, 1),
+                "whole_table": self._find_spots is not None}
 
 
 # ============================================================ announcer ===
@@ -428,6 +501,40 @@ def describe_change(before: Dict[str, Optional[str]], after: Dict[str, Optional[
     return " ".join(parts)
 
 
+def describe_spot_change(before: Dict[Tuple[str, str], int], after: Dict[Tuple[str, str], int],
+                         places: Optional[Dict[Tuple[str, str], str]] = None) -> str:
+    """One short sentence for pills that appeared or went OUTSIDE the holder (bins, table).
+    places: (where, colour) -> 'on the table near bin 2' (from the newest picture)."""
+    places = places or {}
+
+    def place(k: Tuple[str, str]) -> str:
+        return places.get(k) or (f"in {k[0]}" if k[0].startswith("bin") else "on the table")
+
+    seen, gone, loose_new = [], [], False
+    for k in sorted(set(before) | set(after)):
+        b, a = before.get(k, 0), after.get(k, 0)
+        if a > b:
+            n = a - b
+            seen.append((f"a {k[1]} pill" if n == 1 else f"{n} {k[1]} pills") + f" {place(k)}")
+            loose_new = loose_new or k[0] == "table"
+        elif a < b:
+            gone.append(k)
+    parts = []
+    if seen:
+        parts.append("I can see " + _join(seen) + " now.")
+        if loose_new:
+            parts.append("I can only pick pills from the holder.")
+    emptied = sorted({k[0] for k in gone if k[0].startswith("bin")
+                      and not any(v for kk, v in after.items() if kk[0] == k[0])})
+    for where in emptied:
+        parts.append(f"{where[0].upper()}{where[1:]} is empty now.")
+    rest = [k for k in gone if k[0] not in emptied]
+    if rest:
+        things = _join([f"the {k[1]} pill {place(k)}" for k in rest])
+        parts.append(things[0].upper() + things[1:] + (" is" if len(rest) == 1 else " are") + " gone.")
+    return " ".join(parts)
+
+
 class Announcer:
     """Says scene changes out loud: after the table was calm for a moment, in one sentence,
     never while the robot is busy (talking, thinking, moving) or the user is talking.
@@ -447,6 +554,7 @@ class Announcer:
         self.after_said = after_said       # e.g. print the "you  >" prompt again
         self.log_event = log_event
         self.told: Optional[Dict[str, Optional[str]]] = None   # what the user was last told / saw us do
+        self.told_spots: Optional[Dict[Tuple[str, str], int]] = None    # None = not searched yet
         self.last_event = 0.0
         self.pending = False
         self.said: List[str] = []
@@ -459,6 +567,17 @@ class Announcer:
         sc = self.live.scene(timeout=0.0)
         return ({h.name: ((h.color or "?") if h.occupied else None) for h in sc.holes},
                 {h.name: h.uncertain for h in sc.holes})
+
+    def _spots(self) -> Tuple[Optional[Dict[Tuple[str, str], int]], Dict[Tuple[str, str], str]]:
+        sc = self.live.scene(timeout=0.0)
+        if not sc.spots_known:
+            return None, {}
+        count: Dict[Tuple[str, str], int] = {}
+        places: Dict[Tuple[str, str], str] = {}
+        for s in sc.spots:
+            count[s.key()] = count.get(s.key(), 0) + 1
+            places.setdefault(s.key(), s.place())
+        return count, places
 
     def on_event(self, ev: SceneEvent) -> None:
         if self.log_event is not None:
@@ -479,15 +598,21 @@ class Announcer:
         with self._lock:
             if self.told is None:
                 self.told = self._state()[0]
+                self.told_spots = self._spots()[0]
                 self.pending = False
                 return ""
+            if self.told_spots is None:              # the table search came later: take it silently
+                self.told_spots = self._spots()[0]
             if not self.pending or now - self.last_event < self.delay or self.live.paused:
                 return ""
             if not self.enabled or not self.can_speak():
                 return ""
             state, unsure = self._state()
-            text = describe_change(self.told, state, unsure)
-            self.told, self.pending = state, False
+            spots, places = self._spots()
+            text = " ".join(t for t in (describe_change(self.told, state, unsure),
+                                        describe_spot_change(self.told_spots or {}, spots or {}, places)
+                                        if spots is not None and self.told_spots is not None else "") if t)
+            self.told, self.told_spots, self.pending = state, spots, False
         if text:
             self.said.append(text)
             if self.log_event is not None:
@@ -575,6 +700,11 @@ class LiveView:
         for n, (x1, y1, x2, y2) in m.bins.items():
             cv2.rectangle(main, (x1, y1), (x2, y2), (255, 160, 0), 2)
             _text(main, f"bin {n}", (min(x1, x2), min(y1, y2) - 6), 0.5, (255, 200, 80))
+        for sp in (scene.spots if scene is not None else []):
+            col = COLOR_BGR.get(sp.color, (0, 200, 255))
+            cv2.circle(main, (sp.x, sp.y), sp.r + 4, (0, 0, 0), 3)
+            cv2.circle(main, (sp.x, sp.y), sp.r + 4, col, 2)
+            _text(main, sp.color, (sp.x + sp.r + 6, sp.y + 4), 0.42, col)
         labels = []
         for name, (x, y) in m.holes.items():
             hole = scene.hole(name) if scene is not None else None

@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from robot.config import resolve
 from robot.brain.language import parse
 from robot.brain.planner import (View, check_action, check_plan, check_promise, guard, json_dump, negation_only,
-                                 normalise_plan, repair_message, speed_note, system_prompt, user_message)
+                                 normalise_plan, outside_problem, repair_message, speed_note, system_prompt, user_message)
 
 HOLES = ["top left", "top right", "bottom left", "bottom right"]
 
@@ -39,7 +39,9 @@ def case_view(case: Dict[str, Any], holes: List[str], n_bins: int) -> View:
     arm = case.get("arm") or (f"moving the {active['color']} pill from the {active['hole']} hole to bin "
                               f"{active['bin']}" if active else "idle at its rest pose")
     bins = {int(k): v for k, v in (case.get("bins") or {}).items()}
+    outside = [{"color": c, "place": w} for c, w in case.get("outside", [])]     # pills in bins / on the table
     return View(holes=holes, n_bins=n_bins, table=table, active=active, waiting=waiting, arm=arm, bins=bins,
+                outside=outside,
                 last_bin=case.get("last_bin"), question=case.get("question", ""),
                 history=[tuple(x) for x in case.get("history", [])])
 
@@ -61,6 +63,9 @@ def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> D
     note = speed_note(text)
     if note is not None and not any(i.color or i.where or i.all for i in parse(text).items):
         return {**base, "guard": "speed / safety change", "action": "chat", "say": note}
+    out_pill = outside_problem(view, text) if parse(text).items else None
+    if out_pill is not None:                   # the pill lies in a bin / on the table (2 Dec)
+        return {**base, "guard": "outside the holder", "action": "chat", "say": out_pill.say}
     user = user_message(view, text)
     t0 = time.monotonic()
     first: Dict[str, float] = {}
@@ -83,7 +88,8 @@ def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> D
     problems = problems_of(plan)
     out["problems"] = [str(x) for x in problems]
     kinds = {getattr(x, "kind", "other") for x in problems}
-    direct = [x for x in problems if getattr(x, "kind", "") in ("empty_holder", "negated", "which", "which_bin")]
+    direct = [x for x in problems if getattr(x, "kind", "") in ("outside", "empty_holder", "negated", "which",
+                                                                "which_bin")]
     if direct:
         x = direct[0]
         out.update(action="ask" if x.kind in ("which", "which_bin") else "chat", say=x.say, answer=x.kind)

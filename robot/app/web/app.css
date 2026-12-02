@@ -333,6 +333,23 @@ kbd {
 .bin-head b { color: #f3f4f6; font-weight: 650; }
 .bin-pills { display: flex; flex-wrap: wrap; gap: 5px; }
 .bin-pills .pill { width: 16px; height: 16px; animation: pop .35s ease; }
+.bin-moved { font-size: 11px; color: #9ca3af; margin-top: 6px; }
+.loose { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 12px; padding-top: 10px;
+  border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
+.loose b { color: var(--text); font-weight: 600; margin-right: 2px; }
+.loose .item { display: inline-flex; align-items: center; gap: 6px; }
+.overlay .spot { fill: none; stroke-width: 2.5; }
+.overlay .spot-ring { fill: none; stroke: rgba(0, 0, 0, .55); stroke-width: 5; }
+.overlay .area { fill: none; stroke: rgba(255, 255, 255, .22); stroke-width: 1.5; stroke-dasharray: 3 6; }
+/* start screen: which arm model */
+.model-pick { margin: 0 0 18px; display: grid; gap: 6px; text-align: left; }
+.model-pick label { font-size: 13px; font-weight: 600; color: var(--muted); }
+.model-pick select {
+  width: 100%; padding: 10px 12px; border-radius: 12px; font: 14px var(--font); color: var(--text);
+  background: var(--card-solid); border: 1px solid var(--card-border); cursor: pointer;
+}
+.model-pick select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.model-about { margin: 0; font-size: 12.5px; color: var(--faint); min-height: 1.2em; }
 
 /* conversation */
 .chat-card { padding: 16px 16px 14px; flex: 1; min-height: 0; display: flex; flex-direction: column; }

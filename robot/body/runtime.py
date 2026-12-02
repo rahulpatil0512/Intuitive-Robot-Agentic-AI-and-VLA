@@ -217,6 +217,8 @@ class VLARuntime:
         self.run_stamp = time.strftime("%Y%m%d_%H%M%S")
         self.policy_used = ""
         self.policy_name = ""
+        self.policy_type = ""                 # LeRobot policy type: smolvla, act, diffusion, pi05, ...
+        self.inference_kind = ""              # rtc | sync (runtime.inference: auto picks by policy type)
 
     # ------------------------------------------------------------- events --
     def _emit(self, kind: str, **data: Any) -> None:
@@ -247,7 +249,9 @@ class VLARuntime:
         self.policy_name = policy_label(policy)
         pcfg = PreTrainedConfig.from_pretrained(policy)
         pcfg.pretrained_path = policy
-        for k, v in (self.rc.get("policy_overrides") or {}).items():
+        # general overrides (only where the policy has that setting), then per policy type
+        by_type = (self.rc.get("policy_overrides_by_type") or {}).get(str(getattr(pcfg, "type", "")), {}) or {}
+        for k, v in {**(self.rc.get("policy_overrides") or {}), **by_type}.items():
             if hasattr(pcfg, k):
                 setattr(pcfg, k, v)
 
@@ -263,7 +267,13 @@ class VLARuntime:
             rcfg = plugin.SO101TargetConfig(port=str(r["port"]), id=str(r["id"]), cameras=cams,
                                             holes=self.holes, n_bins=self.n_bins)
 
-        kind = str(self.rc.get("inference", "rtc")).lower()
+        kind = str(self.rc.get("inference", "auto")).lower()
+        if kind == "auto":
+            # RTC only for policies that support it (flow-matching VLAs); ACT, Diffusion, ... run sync
+            from robot.body.models import RTC_TYPES
+            kind = "rtc" if str(getattr(pcfg, "type", "")) in RTC_TYPES else "sync"
+        self.inference_kind = kind
+        self.policy_type = str(getattr(pcfg, "type", ""))
         if kind == "rtc":
             rtc = dict(self.rc.get("rtc") or {})
             inference = RTCInferenceConfig(
@@ -367,9 +377,16 @@ class VLARuntime:
             batch = prepare_observation_for_inference({k: v.copy() for k, v in frame.items()}, device, task,
                                                       self.robot.robot_type)
             batch["task"] = [task]
-            with torch.inference_mode():
-                pre = ctx.policy.preprocessor(batch)
-                policy.predict_action_chunk(pre)
+            try:
+                with torch.inference_mode():
+                    pre = ctx.policy.preprocessor(batch)
+                    if hasattr(policy, "predict_action_chunk"):
+                        policy.predict_action_chunk(pre)
+                    else:
+                        policy.select_action(pre)
+            except Exception as exc:  # noqa: BLE001 - some policies need a history (Diffusion): skip
+                log.info("warm-up inference skipped for %s: %s", self.policy_type or "this policy", exc)
+                break
             if str(device).startswith("cuda"):
                 torch.cuda.synchronize()
             out.append(round((time.perf_counter() - t) * 1000, 1))

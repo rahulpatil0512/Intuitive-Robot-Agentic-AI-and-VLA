@@ -76,8 +76,40 @@ class RobotApp:
         self.t_ready: Optional[float] = None
         self.load_s: Optional[float] = None
         self._lock = threading.Lock()
+        self._models: Optional[List[Dict[str, Any]]] = None     # trained arm models (start screen)
+        self.model_notes: List[str] = []
         self._closed = threading.Event()
         self.ended = threading.Event()   # the person ended the session (goodbye, button, window closed)
+
+    # ============================================================ models ===
+    def models(self) -> List[Dict[str, Any]]:
+        """Every trained arm model on this PC (robot/body/models.py), read once."""
+        if self._models is None:
+            try:
+                from robot.body.models import list_models
+                self._models = [m.brief() for m in list_models(self.cfg)]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not list the models: %s", exc)
+                self._models = []
+        return self._models
+
+    def choose_model(self, path: str) -> str:
+        """Run this model in this session (config.yaml stays unchanged). '' = fine, else why not."""
+        if not path or self.sim is not None:
+            return ""
+        if self.stage != "start":
+            return "The model can only be chosen before the robot starts."
+        from robot.body.models import find_model, session_settings
+        info = find_model(self.cfg, path)
+        if info is None:
+            return f"No model in {path}"
+        if not info.usable:
+            return f"{info.label}: {info.why_not}"
+        self.cfg["vla"]["policy_path"] = info.path
+        self.model_notes = session_settings(self.cfg, info)
+        log.info("model for this session: %s (%s)%s", info.path, info.inference,
+                 "; " + "; ".join(self.model_notes) if self.model_notes else "")
+        return ""
 
     # =========================================================== loading ===
     def progress(self, part: str, status: str, detail: str = "") -> None:
@@ -253,9 +285,14 @@ class RobotApp:
                 size = [int(img.shape[1]), int(img.shape[0])]
         except Exception:  # noqa: BLE001
             pass
+        area: List[List[int]] = []
+        try:
+            area = eyes.search_outline((size[1], size[0])) if hasattr(eyes, "search_outline") else []
+        except Exception:  # noqa: BLE001
+            pass
         return {"holes": {k: [int(v[0]), int(v[1])] for k, v in m.holes.items()},
                 "bins": {str(k): [int(x) for x in v] for k, v in m.bins.items()},
-                "radius": int(m.radius()), "size": size}
+                "radius": int(m.radius()), "size": size, "area": area}
 
     def state(self) -> Dict[str, Any]:
         with self._lock:
@@ -267,10 +304,16 @@ class RobotApp:
                                "sim": self.sim is not None, "uptime_s": round(time.monotonic() - self.t_start),
                                "ready_for_s": round(time.monotonic() - self.t_ready) if self.t_ready else None}
         agent = self.agent
+        if self.stage == "start":
+            out["models"] = [] if self.sim is not None else self.models()
         if agent is None or self.stage not in ("ready", "closing"):
             return out
         rt = getattr(agent, "runtime", None)
         out["model"] = (rt.policy_name if rt is not None else "simulation (no arm)")
+        if rt is not None:
+            from robot.body.models import NAMES
+            out["model_kind"] = f"{NAMES.get(rt.policy_type, rt.policy_type)}, {rt.inference_kind}"
+
         out["mock"] = bool(rt is not None and getattr(rt, "mock", False))
         out["key_stop"] = bool(getattr(agent, "key_stop_active", False))
         ears = self.ears
@@ -289,19 +332,33 @@ class RobotApp:
         out["queue"] = {"active": brief(snap["active"]), "pending": [brief(p) for p in snap["pending"]]}
         live = getattr(agent, "live", None)
         holes: List[Dict[str, Any]] = []
+        spots: List[Any] = []
+        known = False
         try:
             scene = live.scene(timeout=0.0) if live is not None else agent.eyes.look(use_vlm=False)
             for h in scene.holes:
                 holes.append({"name": h.name, "occupied": bool(h.occupied), "color": h.color if h.occupied else None,
                               "uncertain": bool(h.uncertain)})
+            spots, known = list(getattr(scene, "spots", [])), bool(getattr(scene, "spots_known", False))
         except Exception:  # noqa: BLE001
             pass
-        bins: Dict[str, List[str]] = {}
+        moved: Dict[str, int] = {}
+        bins: Dict[str, Dict[str, Any]] = {}
         for r in list(agent.hands.history):
             if r.get("outcome") in ("done", "dropped?"):
-                bins.setdefault(str(r["bin"]), []).append(r.get("color") or "pill")
+                moved[str(r["bin"])] = moved.get(str(r["bin"]), 0) + 1
+                if not known:                      # no whole-table search: show what the arm put there
+                    bins.setdefault(str(r["bin"]), {"seen": [], "moved": 0})["seen"].append(r.get("color") or "pill")
+        for sp in spots:
+            if sp.where.startswith("bin "):
+                bins.setdefault(sp.where[4:], {"seen": [], "moved": 0})["seen"].append(sp.color)
+        for b, n in moved.items():
+            bins.setdefault(b, {"seen": [], "moved": 0})["moved"] = n
         out["table"] = {"holes": holes, "bins": bins, "n_bins": int(self.cfg["scene"]["bins"]),
-                        "eyes": live.status() if live is not None else {}}
+                        "loose": [{"color": sp.color, "place": sp.place()} for sp in spots if sp.where == "table"],
+                        "spots": [{"x": sp.x, "y": sp.y, "r": sp.r, "color": sp.color, "where": sp.where}
+                                  for sp in spots],
+                        "whole_table": known, "eyes": live.status() if live is not None else {}}
         done = [r for r in agent.hands.history if r.get("outcome") not in ("cancelled", "requeued")]
         out["stats"] = {"moves": len(done), "done": sum(1 for r in done if r.get("outcome") == "done")}
         if rt is not None:

@@ -26,7 +26,7 @@
       </svg>
       <div>
         <h1>Intuitive Robot</h1>
-        <p class="tagline">Voice-controlled pill sorting &middot; LLM agent &middot; smolVLA arm</p>
+        <p class="tagline">Voice-controlled pill sorting &middot; LLM agent &middot; LeRobot arm</p>
       </div>
     </div>
 
@@ -41,6 +41,11 @@
         <li><button class="check" data-k="3" aria-pressed="false"><span class="box"></span>The arm is in its rest pose</button></li>
         <li><button class="check" data-k="4" aria-pressed="false"><span class="box"></span>One hand can reach the power switch</button></li>
       </ul>
+      <div class="model-pick hidden" id="model-pick">
+        <label for="model-select">Arm model</label>
+        <select id="model-select"></select>
+        <p class="model-about" id="model-about"></p>
+      </div>
       <button id="btn-start" class="btn btn-primary btn-lg" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
         <span id="btn-start-text">Start the robot</span>
@@ -158,6 +163,7 @@
           <div class="holder" id="holder"></div>
           <div class="bins" id="bins"></div>
         </div>
+        <div class="loose hidden" id="loose"></div>
       </div>
 
       <div class="card chat-card">

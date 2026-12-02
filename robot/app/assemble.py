@@ -153,9 +153,11 @@ def warm_models(cfg, llm, vlm, warm: Warmup) -> None:
 
 def sim_command(table, text: str, holes) -> str:
     """Simulation only: change the pretend table, e.g. '!put red top left', '!take top left'."""
+    usage = ("Commands: !put <colour> <hole>   !take <hole>   !drop <colour> (on the table)   "
+             "!bin <colour> <bin>   !clear (bins and table)   !table")
     words = text[1:].strip().lower().split()
     if not words:
-        return "Commands: !put <colour> <hole>   !take <hole>   !table"
+        return usage
     hole = " ".join(words[2:] if words[0] == "put" else words[1:])
     if words[0] == "put" and len(words) >= 3 and hole in holes:
         table.put(words[1], hole)
@@ -163,9 +165,18 @@ def sim_command(table, text: str, holes) -> str:
     if words[0] == "take" and hole in holes:
         table.take(hole)
         return f"(pretend table: the {hole} hole is empty now)"
+    if words[0] == "drop" and len(words) == 2 and hasattr(table, "drop"):
+        table.drop(words[1])
+        return f"(pretend table: a {words[1]} pill lies on the table)"
+    if words[0] == "bin" and len(words) == 3 and words[2].isdigit() and hasattr(table, "to_bin"):
+        table.to_bin(words[1], int(words[2]))
+        return f"(pretend table: a {words[1]} pill put into bin {words[2]} by hand)"
+    if words[0] == "clear" and hasattr(table, "clear_outside"):
+        table.clear_outside()
+        return "(pretend table: bins emptied, table cleared)"
     if words[0] == "table":
-        return f"(pretend table: {table.layout}, bins {table.bins})"
-    return "Commands: !put <colour> <hole>   !take <hole>   !table"
+        return f"(pretend table: {table.layout}, bins {table.bins}, on the table {getattr(table, 'loose', [])})"
+    return usage
 
 
 def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):

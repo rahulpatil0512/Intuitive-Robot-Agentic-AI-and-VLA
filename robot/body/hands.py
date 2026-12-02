@@ -369,6 +369,13 @@ class Hands:
                 seen = self.eyes.bin_gained(before, after, s["bin"], s.get("color"))
                 res["bin_px"] = [before.bins.get(s["bin"], {}).get(s.get("color"), 0),
                                  after.bins.get(s["bin"], {}).get(s.get("color"), 0)]
+            if before is not None and seen is not True and getattr(after, "spots_known", False) \
+                    and getattr(before, "spots_known", False) and s.get("color"):
+                # not in the bin, but a new pill of this colour lies on the table: it fell there
+                new = after.loose(s["color"])
+                if len(new) > len(before.loose(s["color"])):
+                    res["fell"] = new[-1].place()
+                    seen = False
             outcome = "dropped?" if seen is False else "done"
             break
         result = {**s, "outcome": outcome, "attempts": attempts, **res}
@@ -381,6 +388,9 @@ class Hands:
         color, out = s.get("color") or "pill", r["outcome"]
         if out == "done":
             self._say(f"Done. The {color} pill is in bin {s['bin']}.")
+        elif out == "dropped?" and r.get("fell"):
+            self._say(f"The {color} pill fell {r['fell']}, not into bin {s['bin']}. "
+                      "Please put it into the bin, or back into a hole.")
         elif out == "dropped?":
             self._say(f"The {color} pill left its hole, but I cannot see it in bin {s['bin']}. Please check.")
         elif out == "missed":

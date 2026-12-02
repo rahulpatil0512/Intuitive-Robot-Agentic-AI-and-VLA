@@ -19,6 +19,8 @@
     python main.py make-target-dataset  add the target hole/bin numbers to the recording
     python main.py trim-dataset       idle time of the recordings + a trimmed copy (--analyse = numbers only)
     python main.py train --trimmed --gpu 1   train the VLA (--resume to continue, --dry-run to print)
+    python main.py train --model act --trimmed --gpu 1   train another LeRobot policy (act, diffusion, ...)
+    python main.py models             every trained model: type, checkpoint, usable on the arm
 
   TESTS AND MEASUREMENTS (no arm unless it says so)
     python main.py check-labels       offline: does every episode's movement fit its target?
@@ -91,6 +93,8 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--trimmed", action="store_true", help="train on the trimmed copy (trim-dataset)")
     sp.add_argument("--gpu", type=int, default=None, help="train on this GPU only (0 or 1)")
+    sp.add_argument("--model", default=None, help="which entry of training.policies (smolvla, act, diffusion, ...)")
+    sub.add_parser("models", help="every trained model on this PC")
     sp = sub.add_parser("check-model")
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: the model in use)")
     sp.add_argument("--episodes", type=int, default=16)
@@ -181,7 +185,15 @@ def _run(args, cfg) -> int:  # noqa: C901 - one plain dispatch
         from robot.tools.trim_dataset import main_from_config as trim_dataset
         return trim_dataset(cfg, analyse_only=args.analyse, keep_s=args.keep)
     if cmd == "train":
+        if args.model:
+            known = list((cfg["training"].get("policies") or {}).keys())
+            if args.model not in known:
+                print(f"[ERROR] --model {args.model}: not in training.policies ({', '.join(known)})")
+                return 2
+            cfg["training"]["policy"] = args.model
         return c.cmd_train(cfg, args.resume, args.dry_run, trimmed=args.trimmed, gpu=args.gpu)
+    if cmd == "models":
+        return c.cmd_models(cfg)
     if cmd == "check-labels":
         from robot.tools.check_labels import main_from_config as check_labels
         return check_labels(cfg)
