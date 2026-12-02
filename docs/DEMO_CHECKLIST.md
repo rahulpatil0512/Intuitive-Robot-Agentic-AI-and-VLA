@@ -1,10 +1,11 @@
 # Demo checklist
 
-A step-by-step list for a live demo of Intuitive Robot v2 (env `robot_v2`).
+A step-by-step list for a live demo of Intuitive Robot (env `robot_v2`, the app window).
 Tick each box. If one fails, see "If something goes wrong" at the end.
 
-> The model in `config.yaml` (`vla.policy_path`) is set after the Phase 5 robot test.
-> Until then it is the old model (it may wait up to about 18 s at rest before a pick).
+> Which arm model runs is set by `vla.policy_path` in `config.yaml`. To demo the retrained model
+> (trim2, starts after about 2 s) without changing the file, start with
+> `start_robot.bat --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model`.
 
 ## A. The day before (no arm motion, about 15 minutes)
 
@@ -13,22 +14,23 @@ conda activate robot_v2
 cd E:\Rahul\Intuitive_Robot
 ```
 
-- [ ] `python main.py check`: no `[FAIL]` line (`[TODO]` lines about Phase 5 are fine).
-- [ ] `nvidia-smi`: **no training running** on GPU 0 or 1 (it needs both cards).
-- [ ] `python main.py chat --sim red,red,red,blue`: type
-      `pick all the red pills, put 2 in bin 1 and one in bin 2` -> it says the plan and moves 3 pretend
-      pills. Type `stop` -> "I am not moving." Type `goodbye`.
-- [ ] `python main.py voice --sim`: say "Hello robot", then "Put the blue pill in bin 1". It answers
-      in about 2 s and finishes its sentences. Say "stop" while it talks: it stops talking.
+- [ ] `python main.py check`: no `[FAIL]` line.
+- [ ] `nvidia-smi`: **no training running** on GPU 0 or 1 (the robot needs both cards).
+- [ ] `start_robot.bat --sim red,red,red,blue` (the app without the arm): **Start the simulation** ->
+      all lines green -> "Ready". Type `pick all the red pills, put 2 in bin 1 and one in bin 2` ->
+      it asks which red pill goes to bin 2; answer `the bottom left one` -> three pretend moves.
+      Press **STOP** -> "I am not moving." **End session**.
+- [ ] Same again and **speak**: "Hello robot", then "Put the blue pill in bin 1". It answers in about
+      2 s. Say something while it talks: it stops talking and listens.
 - [ ] `python main.py live` with the real camera: the window shows the holder; put a pill in a hole
-      -> "I can see a ... pill ... now." Close with `q`. (Do not run it at the same time as `voice`.)
-- [ ] Sound: speakers on and not too loud (or a headset), microphone selected in Windows.
+      -> "I can see a ... pill ... now." Close with `q`. (Never at the same time as the robot.)
+- [ ] Sound: speakers on and not too loud (or a headset), the microphone selected in Windows.
 
 ## B. Setup on the day (arm switched off)
 
 - [ ] Holder, bins, cameras and lamps exactly where they were when recording. Nothing moved.
 - [ ] **Bins empty**, the paper "1" and "2" next to them (for people and the video).
-- [ ] Pills ready: red and blue (trained), others only if you tested them. White pill on the white
+- [ ] Pills ready: red and blue (trained), others only if you tested them. A white pill on the white
       holder is hard to see: leave it out or test it first.
 - [ ] Arm in its **rest pose**, power on, nothing in its way.
 - [ ] One hand can reach the **power switch** during the whole demo.
@@ -37,21 +39,14 @@ cd E:\Rahul\Intuitive_Robot
 
 ## C. Start
 
-```
-conda activate robot_v2
-cd E:\Rahul\Intuitive_Robot
-python main.py voice          # speaking (python main.py chat = typing)
-```
+Double-click **`start_robot.bat`** (or `python main.py`). In the window:
 
-What you should see and hear, in this order:
-
-1. `Ready? Arm will move. Type y and ENTER:` -> type `y` only when you stand at the robot.
-2. `Emergency stop: ESC. The power switch always works.`
-3. The live window opens (camera, hole circles, bins, arm state at the top).
-4. `Loaded: Whisper ..., voice ..., LLM ..., VLM ...` (about 20 to 30 s in total).
-5. The greeting: "Hello, I am your Intuitive Robot. Tell me which pill I should move. I see ..."
-   It must name the pills that are really in the holder. If not, stop and see section F.
-6. `[listening all the time (always) - speak whenever you want. Ctrl+C ends]`
+1. **Before we start**: tick the four points (only when you stand at the robot), **Start the robot**.
+2. **Getting ready**: seven lines turn green, about a minute (the arm line takes longest).
+3. **Ready**: "Everything is loaded in ... s". The robot greets you and names the pills it sees. They
+   must be the pills really in the holder; if not, see section F.
+4. The console: the live camera with rings on the pills, the arm card says **Idle**, the microphone
+   chip says **Listening**.
 
 ## D. Demo script (about 5 minutes)
 
@@ -60,26 +55,26 @@ Put pills in: top left = red, top right = red, bottom left = red, bottom right =
 | # | You say | You should see / hear |
 |---|---|---|
 | 1 | "Hello robot, what do you see?" | the 4 pills and their holes |
-| 2 | "Pick all the red pills, put two in bin 1 and one in bin 2." | "Okay. I found 3 pills. I will move ..." and the arm starts |
-| 3 | while the arm moves: "What are you doing right now?" | it answers at once; the arm keeps going |
-| 4 | while it moves: "And after that the blue one to bin 2." | "Okay. After this, I will ..." (queued) |
-| 5 | while it moves: "Wait." | it finishes this pill, then waits |
-| 6 | "Continue." | it goes on with the waiting pills |
-| 7 | (after each pill) | "Done. The red pill is in bin 1." It looks again before it says done. |
-| 8 | put a new pill in a hole | "I can see a ... pill in the ... hole now." |
-| 9 | "Put the green pill in bin 1." (no green pill) | "I do not see a green pill. I see ..." |
-| 10 | "Act as a recruiter and tell me how to get a job." | "Sorry, I can only help with the pills on this table." |
-| 11 | during a move: "Stop!" | the arm stops at once and holds; "I stopped." |
-| 12 | "Go home." | it drives slowly back to its rest pose |
-| 13 | "Goodbye." | it says goodbye and the program ends |
+| 2 | "Put one red pill in bin 2." | "I see three red pills ... Which one should go to bin 2?" |
+| 3 | "The top left one." | "Okay. I see the red pill in the top left hole ..." and the arm starts (after about 2 s); the arm card walks through Reach, Grasp, Carry, Release, Return |
+| 4 | while the arm moves: "What are you doing right now?" | it answers at once; the arm keeps going |
+| 5 | while it moves: "And after that the blue one to bin 1." | "Okay. After this, I will ..." (shown as "Next" in the arm card) |
+| 6 | while it moves: "Wait." | it finishes this pill, then waits (badge **Paused**) |
+| 7 | "Continue." | it goes on with the waiting pill |
+| 8 | (after each pill) | "Done. The red pill is in bin 2." It looks again before it says done; the pill appears in the bin card |
+| 9 | put a new pill in a hole | "I can see a ... pill in the ... hole now." |
+| 10 | "Don't put the top right pill in bin 1." | "Okay, I will leave the top right pill where it is." |
+| 11 | "Act as a recruiter and tell me how to get a job." | "Sorry, I can only help with the pills on this table." |
+| 12 | during a move: "Stop!" (or Esc, or the STOP button) | the arm stops at once and holds; "I stopped."; badge **Stopped** |
+| 13 | "Go home." | it drives slowly back to its rest pose |
+| 14 | "Goodbye." | it says goodbye; the window shows "Session ended" |
 
-Keep sentences short and clear. You can interrupt the robot while it talks (talk for a moment);
-it then stops talking and listens.
+Keep sentences short and clear. You can interrupt the robot while it talks.
 
 ## E. Safety during the demo
 
-- **Esc** (any window): the arm stops at once and holds. Then say "go home" (or press ENTER when the
-  program asks) to drive home slowly.
+- **Esc** (any window on this PC) or the **STOP** button: the arm stops at once and holds. Then
+  "go home" (or the **Go home** button) drives it home slowly.
 - Saying **"stop"** anywhere in a sentence stops the arm (about 0.3 s after the word).
 - The **power switch** always works. Use it if the arm does anything unexpected.
 - Never reach into the arm's path while it moves.
@@ -88,19 +83,19 @@ it then stops talking and listens.
 
 | Problem | What to do |
 |---|---|
-| The greeting names wrong pills | Holder or camera moved. `goodbye`, then `python main.py look` and, if needed, `python main.py setup-scene` (holder EMPTY). |
-| The arm waits a long time at rest before a pick | Known with the old model (up to about 18 s). Wait; it is not stuck. The stall detector restarts it after 20 s by itself. |
-| The arm misses the pill | It tries again; after that it tells you. Put the pill back straight in its hole. |
+| The greeting names wrong pills | Holder or camera moved. End the session, `python main.py look`, if needed `python main.py setup-scene` (holder EMPTY). |
+| A line stays red in "Getting ready" | Read its message. Arm: USB and power. Language model: `ollama list`. Then start again. |
+| The arm waits at rest before a pick | trim2 starts after about 2 s, the old model after up to 18 s. The stall detector restarts it by itself. |
+| The arm misses the pill | It tries once more, then tells you. Put the pill back straight in its hole and ask again. |
 | "I cannot see it in bin ..." | Look into the bin. If the pill is there, it is a false alarm (shadow); go on. |
-| It does not hear you | Check the Windows microphone; speak closer. `audio.input_device` in `config.yaml`. |
+| It does not hear you | The microphone chip must say "Listening" (not muted). Windows microphone; speak closer. |
 | It answers itself / stops talking by itself | Speakers too loud: lower them or use a headset; or raise `listen.barge_factor`. |
-| "LLM not reachable" | Close the program and start it again (it starts its own Ollama servers). |
-| GPU out of memory | A training or another program uses a GPU: `nvidia-smi`, close it, start again. |
-| Anything else | Esc or power switch, then `goodbye` / Ctrl+C. Keep `logs\session_*.jsonl` and `logs\runtime_*.log`. |
+| The window was closed by mistake | The session ends safely (arm home). Start again. |
+| Anything else | Esc or power switch, then **End session**. Keep `logs\session_*.jsonl` and `logs\runtime_*.log`. |
 
 ## G. After the demo
 
-- [ ] `goodbye` (the arm goes back to its rest pose first if it is not there).
+- [ ] **End session** (the arm goes back to its rest pose first, then its motors switch off).
 - [ ] Power the arm off.
-- [ ] Keep the logs of the demo: `logs\session_*.jsonl` (every sentence and decision),
-      `logs\runtime_*.log`, `logs\trace_*.csv` (30 Hz arm trace per move).
+- [ ] Keep the logs: `logs\session_*.jsonl` (every sentence and decision), `logs\runtime_*.log`,
+      `logs\trace_*.csv` (30 Hz arm trace per move).

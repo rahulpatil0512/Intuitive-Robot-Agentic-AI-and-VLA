@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,12 +21,26 @@ from robot.config import PROJECT_ROOT, resolve
 _HELP_CACHE: Dict[str, Optional[str]] = {}
 
 
+def find_exe(name: str) -> str:
+    """A program of this env (lerobot-train, ...): on PATH, or next to the running Python (the env's
+    Scripts folder), so the tools also work when python.exe is started by its full path."""
+    found = shutil.which(name)
+    if found:
+        return found
+    base = Path(sys.executable).parent
+    for folder in (base / "Scripts", base):
+        for cand in (folder / name, folder / (name + ".exe")):
+            if cand.is_file():
+                return str(cand)
+    return name
+
+
 def help_text(exe: str, type_flags: Optional[List[str]] = None, timeout_s: int = 240) -> Optional[str]:
     """The --help text of a program (plain + with the type flags), or None."""
     key = exe + "|" + " ".join(type_flags or [])
     if key in _HELP_CACHE:
         return _HELP_CACHE[key]
-    path = shutil.which(exe) or exe
+    path = find_exe(exe)
     text = ""
     for extra in ([], type_flags or []):
         try:
@@ -95,7 +110,7 @@ def compat_args(exe: str, args: List[str]) -> List[str]:
 
 
 def run(cmd: List[str]) -> int:
-    exe = shutil.which(cmd[0]) or cmd[0]
+    exe = find_exe(cmd[0])
     try:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")

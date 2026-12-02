@@ -20,8 +20,9 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from robot.config import resolve
-from robot.brain.planner import (View, check_plan, guard, json_dump, normalise_plan, repair_message, system_prompt,
-                           user_message)
+from robot.brain.language import parse
+from robot.brain.planner import (View, check_action, check_plan, check_promise, guard, json_dump, negation_only,
+                                 normalise_plan, repair_message, speed_note, system_prompt, user_message)
 
 HOLES = ["top left", "top right", "bottom left", "bottom right"]
 
@@ -44,12 +45,22 @@ def case_view(case: Dict[str, Any], holes: List[str], n_bins: int) -> View:
 
 
 def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> Dict[str, Any]:
-    """What the robot would do: fixed guard -> LLM -> validator -> one repair -> ask if still unsafe."""
+    """What the robot would do, the same steps as robot/brain/agent.py: fixed guards -> LLM ->
+    checks -> a fixed answer (which pill? / don't / empty holder / colour proposal) or one repair
+    -> ask if still unsafe."""
+    base = {"raw": None, "llm_s": 0.0, "first_token_s": 0.0, "repaired": False, "problems": [], "mode": "add",
+            "steps": [], "total_s": 0.0}
     blocked = guard(text)                      # same fixed code as the robot (planner.guard)
     if blocked is not None:
-        return {"raw": None, "llm_s": 0.0, "first_token_s": 0.0, "repaired": False, "problems": [],
-                "guard": blocked[0], "action": "chat", "mode": "add", "say": blocked[1], "steps": [],
-                "total_s": 0.0}
+        return {**base, "guard": blocked[0], "action": "chat", "say": blocked[1]}
+    neg = negation_only(text, view.holes)
+    queued = {view.active["hole"]} if view.active else set()
+    queued |= {s_["hole"] for s_ in view.waiting}
+    if neg is not None and not (neg[0] == "hole" and neg[1] in queued) and not (neg[0] == "all" and queued):
+        return {**base, "guard": "don't move", "action": "chat", "say": neg[2]}
+    note = speed_note(text)
+    if note is not None and not any(i.color or i.where or i.all for i in parse(text).items):
+        return {**base, "guard": "speed / safety change", "action": "chat", "say": note}
     user = user_message(view, text)
     t0 = time.monotonic()
     first: Dict[str, float] = {}
@@ -62,14 +73,23 @@ def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> D
         data = llm.chat_json(system, user)
     t_llm = time.monotonic() - t0
     plan = normalise_plan(data, view.holes)
-    out = {"raw": data, "llm_s": round(t_llm, 2), "first_token_s": round(first.get("t", t_llm), 2),
-           "repaired": False, "problems": []}
+    out = {**base, "raw": data, "llm_s": round(t_llm, 2), "first_token_s": round(first.get("t", t_llm), 2)}
     if plan is None:
-        out.update(action="(no answer)", steps=[], mode="add", say="")
+        out.update(action="(no answer)", say="")
         return out
-    problems = check_plan(plan, view, text, recent)
-    if problems:
-        out["problems"] = problems
+
+    def problems_of(p):
+        return check_action(p, text) + check_promise(p, view) + check_plan(p, view, text, recent)
+    problems = problems_of(plan)
+    out["problems"] = [str(x) for x in problems]
+    kinds = {getattr(x, "kind", "other") for x in problems}
+    direct = [x for x in problems if getattr(x, "kind", "") in ("empty_holder", "negated", "which", "which_bin")]
+    if direct:
+        x = direct[0]
+        out.update(action="ask" if x.kind in ("which", "which_bin") else "chat", say=x.say, answer=x.kind)
+    elif problems and kinds == {"color"}:
+        out.update(action="ask", say=problems[0].say, answer="confirm colour")
+    elif problems:
         out["repaired"] = True
         hist = [{"role": "user", "content": user}, {"role": "assistant", "content": json_dump(plan)}]
         t1 = time.monotonic()
@@ -79,13 +99,16 @@ def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> D
             data2 = llm.chat_json(system, repair_message(problems))
         out["repair_s"] = round(time.monotonic() - t1, 2)
         fixed = normalise_plan(data2, view.holes)
-        if fixed is not None and not check_plan(fixed, view, text, recent):
-            plan = fixed
+        if fixed is not None and not problems_of(fixed):
+            out.update(action=fixed.action, mode=fixed.mode, say=fixed.say,
+                       steps=[(s_["hole"], s_["bin"]) for s_ in fixed.steps])
         else:
             out["still_unsafe"] = True
-            plan = normalise_plan({"action": "ask", "say": "(robot asks again)"}, view.holes)
-    out.update(action=plan.action, mode=plan.mode, say=plan.say,
-               steps=[(s["hole"], s["bin"]) for s in plan.steps])
+            out.update(action="ask", say=next((x.say for x in problems if getattr(x, "say", "")),
+                                              "(robot asks again)"))
+    else:
+        out.update(action=plan.action, mode=plan.mode, say=plan.say,
+                   steps=[(s_["hole"], s_["bin"]) for s_ in plan.steps])
     out["total_s"] = round(time.monotonic() - t0, 2)
     return out
 

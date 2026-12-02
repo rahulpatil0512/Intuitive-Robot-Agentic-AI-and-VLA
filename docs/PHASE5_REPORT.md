@@ -5,6 +5,46 @@ Phase 5 needs a training (only you start it) and robot tests (only with you at t
 So this is **part 1**: everything that can be done without training and without moving the arm.
 Nothing was trained, the arm did not move, your recordings were only read.
 
+## Part 2 (2 Dec): the retrained model, offline and on the robot
+
+The training on the trimmed copy finished (trim2, 20 000 steps on GPU 1, resumed after the
+checkpoint fix). `python main.py compare-models` (5 flow steps, 16 recordings x 8 draws, offline):
+
+| model | target accuracy | starts at rest | expected wait | wiggle at rest |
+|---|---|---|---|---|
+| old 020000 (26 Nov) | 88 % | 11 % (14 of 128) | 9.1 chunks | 4.1 units |
+| trim2 005000 | 41 % | 99 % (127 of 128) | 1.0 | 54.0 |
+| trim2 010000 | 41 % | 100 % (128 of 128) | 1.0 | 61.5 |
+| trim2 015000 | 41 % | 99 % (127 of 128) | 1.0 | 59.2 |
+| **trim2 020000** | **47 %** | **98 % (125 of 128)** | **1.0** | 57.4 |
+
+- **The learned wait is gone:** at rest the new model starts a real move in 98 % of its chunks
+  (old: 11 %). This was the goal of the trimming.
+- **The offline target score dropped** (88 % -> 47 %). On the robot (below) it still went to the
+  right holes. A guess, not measured: the score looks at the first chunk, and the new model's first
+  chunk is the fast lift away from rest, which looks alike for every target. `test-vla` decides.
+
+**Robot test, 2 Dec (voice, trim2 020000, `config_trim2.yaml`):**
+
+| move | left rest after | result |
+|---|---|---|
+| top right -> bin 1 | 2.5 s | done in 19.3 s, the pill seen in bin 1 |
+| bottom left -> bin 2 | 1.9 s | done in 18.2 s, the pill seen in bin 2 |
+| top left -> bin 2 | 2.8 s | grasped; stopped by you during the carry ("Stop. Continue. Go home.") |
+| bottom right -> bin 2 | about 2 s | **missed**: the gripper opened only half (about 10 instead of 23), closed on nothing, the arm went straight home after 11.5 s |
+| the same, retry | - | did not leave its rest pose: 3 x 20 s (stall restarts), then "missed" |
+
+The old model waited 1.8 to 18.3 s at rest; trim2 waits 1.9 to 2.8 s, and one pick now takes 18 to
+19 s instead of about 30 s. The missed grasp is the model (gripper opened too little); the 60 s wait
+of the retry is the stall setting, which was sized for the old model (20 s) - see
+`docs/PHASE6_REPORT.md`.
+
+**Switch point:** `release` (straight from the bin to the next pill) was not tested on the arm. The
+default stays `rest` (the arm goes home between pills, still without any reload).
+
+**Model in `config.yaml`:** not changed yet. Use `--policy` (app, voice, chat, move, test-vla) until you
+decide; the one-line change is in `docs/PHASE6_REPORT.md`.
+
 ## Update 27 Nov: fixes after your desk test
 
 You ran `chat --sim` and `voice --sim` and sent the session logs. Found and fixed:
