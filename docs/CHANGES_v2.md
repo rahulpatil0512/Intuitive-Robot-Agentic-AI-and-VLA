@@ -167,8 +167,8 @@ Whisper inside the same program slowed the VLA by 62 % (Phase 2); in its own pro
 
 | | v1 | v2 |
 |---|---|---|
-| automatic tests (`python -m pytest tests -q`) | 37 | **142 passed, 1 skipped** (env robot_v2) |
-| test sentences against the real LLM | - | 59 (`data\eval_sentences.json`) |
+| automatic tests (`python -m pytest tests -q`) | 37 | **158 passed, 1 skipped** (env robot_v2) |
+| test sentences against the real LLM | - | 62 (`data\eval_sentences.json`) |
 
 ## 10. Known limits
 
@@ -208,3 +208,13 @@ app mode, so nothing new to install. `--sim` runs it without hardware.
 `main.py` is a few lines; the v1-only code (one LeRobot process per pick, push-to-talk) is gone (v1 is
 the Git tag `v1-working`); reports are in `docs/`; one pinned `requirements.txt`.
 
+## 12. The whole table and other LeRobot policies (2 Dec, second round)
+
+| Wish | Before | Now |
+|---|---|---|
+| See the pills in the bins | bin card = what the arm put there this session; the camera never looked | the camera finds pills in each bin (and the bin card shows them), also pills put in by hand |
+| See pills anywhere on the table | only the 4 holes | every pill on the white board is found, ringed in the camera picture, listed under "On the table", announced; asked to move one: "I can only pick pills from the holder" |
+| Other VLAs from LeRobot | smolVLA only | any LeRobot policy loads (RTC or sync by type); `train --model act / diffusion / pi05 / xvla`; the start screen lists every trained model |
+| Default model, stall time | old model, 20 s | trim2, 8 s |
+
+Details and measurements: `docs/PHASE6_REPORT.md`, section 9. Eval: 60 of 62, 0 wrong moves.

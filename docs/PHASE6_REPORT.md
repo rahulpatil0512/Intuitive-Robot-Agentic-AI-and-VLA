@@ -108,18 +108,19 @@ The terminal modes stay: `python main.py voice` and `chat` run the very same rob
 app (loads in simulation, runs a move, closes; the web API: page, state, feed, video, stop, home,
 mute, pretend table, end).
 
-## 6. Needs your OK (I did not change these)
+## 6. The two settings (set later on 2 Dec, you left the choice to me)
 
-Your rule: motor and safety settings only with your OK. Two lines in `config.yaml`:
+Both are now in `config.yaml` (section 9). What they were:
 
 1. **Which model the arm runs.** Today `vla.policy_path` is empty = the old model. For trim2:
    ```
    policy_path: "outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model"
    ```
-   Until then: `start_robot.bat --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model`
+   **Set**: trim2 is the default. The old model can still be chosen on the app's start screen.
 2. **Stall detector** `runtime.stall_leave_s: 20` was sized for the old model (it waited up to 18 s).
    trim2 starts after about 2 s, so **8** is enough: a pick that does not start is then restarted after
-   8 s and reported after 24 s instead of 60 s. Only with trim2.
+   8 s and reported after 24 s instead of 60 s. Only with trim2. **Set to 8**; choosing a model
+   trained on the untrimmed recordings in the app puts 20 back for that session.
 
 ## 7. What you do now (at the robot)
 
@@ -130,15 +131,16 @@ start_robot.bat --sim                       (1 minute: look at the app, try the 
 ```
 Then, at the robot (the window asks the safety points first):
 ```
-python main.py test-vla --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
-start_robot.bat --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
+python main.py test-vla                    (trim2 is the default now)
+start_robot.bat                            (the start screen preselects trim2)
 ```
 - `test-vla`: all 8 hole/bin pairs, the accuracy table (compare: 7 of 8 with v1).
 - The app: your edge-case list again (groups A to F), especially "one red pill" with two red pills,
   "stop" while the arm moves, "don't ...".
 
-Send me `logs\vla_test_*.csv`, the newest `logs\session_*.jsonl` and `logs\runtime_*.log`, and tell
-me about the two settings of section 6.
+Send me `logs\vla_test_*.csv`, the newest `logs\session_*.jsonl` and `logs\runtime_*.log`.
+Also look at the bins and the table in the app (section 9): put a pill into a bin by hand and one on
+the table; both must get a ring in the camera picture.
 
 ## 8. Honest limits
 
@@ -149,3 +151,107 @@ me about the two settings of section 6.
 - The arm is as fast as your demonstrations (about 17 s of motion per pill).
 - The app was tested in simulation and with the real LLM, not yet on the arm.
 - 2 of 4 GPUs do not work; multi-GPU training of one model needs Linux.
+
+## 9. Second round, 2 Dec: the whole table, other LeRobot policies, the two settings
+
+You asked: see the pills in the bins (your screenshot: the blue pills in the bins were not shown) and
+anywhere on the table, not only in the holder; other VLAs from LeRobot with a choice in the app; and
+you left the two settings of section 6 to me.
+
+### 9.1 Pills in the bins and on the table
+
+Why the bins looked empty: the detection only checked the 4 hole circles. The bin card showed the
+pills **the arm** put there this session (from its history), not what the camera saw; pills you put
+in by hand, or any pill from before the session, never appeared.
+
+Now (`robot/senses/perception.py`, `Eyes.find_spots`), on every live picture (about 10 ms):
+- a pill = a small, compact blob that looks different from the empty-table picture and has a clear
+  colour; black pills only on the white table, white pills only in the black bins (the other way
+  round they are invisible);
+- where: **in bin 1 / bin 2** (inside its box, 25 % margin) or **on the table** (with the nearest
+  landmark: "near the holder", "near bin 2"; no left/right, because the hole names follow the camera
+  picture, which may be mirrored for you);
+- searched area (`perception.search_area: auto`): the white board, the bins and the holder, found in
+  the empty-table picture. Outside it (desk, floor at the picture edge, the clutter behind the arm)
+  light, people and the moving arm change all day: searching there gave false "pills" in 9 of 10
+  recorded pictures. `all`
+  searches the whole picture. The arm's rest position is never searched (`perception.ignore`);
+- smoothed like the holes: a count changes only after 8 equal pictures in a row (0.8 s), no flicker.
+
+What the robot does with it:
+- app: a coloured ring on each pill in the camera picture; the bin cards show what the camera sees
+  in each bin (+ "n moved here this session"); a line "On the table" lists loose pills;
+- it says changes you make: "I can see a blue pill in bin 1 now.", "I can see a yellow pill on the
+  table near bin 2 now. I can only pick pills from the holder."; its own moves stay silent;
+- "what do you see?" includes them; "put the yellow pill in bin 2" when the only yellow pill lies on
+  the table or in a bin: "I see the yellow pill on the table near bin 2, but I can only pick pills
+  from the holder. Please put it into an empty hole, then ask me again." (fixed code, no LLM);
+- after a move: one more pill of that colour in the bin = done; a new pill of that colour on the
+  table instead = "The red pill fell on the table near bin 1, not into bin 1."
+
+Tested: recorded camera pictures (blue pill in bin 1 found in 2 of 2 recordings, no false pill with the
+arm at rest), real pill pictures laid into bin 1 and onto the table, the simulated table (16 tests in
+`tests/test_whole_table.py`), and the running app in simulation with the real LLM:
+
+```
+ROBOT I can see 2 blue pills in bin 1, a red pill in bin 2 and a yellow pill on the table near bin 2 now.
+      I can only pick pills from the holder.
+YOU   put the yellow pill in bin 2
+ROBOT I see the yellow pill on the table near bin 2, but I can only pick pills from the holder. ...
+YOU   what do you see?
+ROBOT I see a red pill in the top left hole, a blue pill in the top right hole, and a green pill in the
+      bottom right hole. The bottom left hole is empty. There is a blue pill in bin 1 and a yellow pill
+      on the table near bin 2.
+YOU   put the blue pill in bin 2                 (a blue one in the holder AND one in bin 1)
+ROBOT Okay. I see the blue pill in the top right hole. I will put it in bin 2.
+```
+
+Limits: a black pill in a black bin cannot be seen. The bin boxes are from `setup-scene` (19 Nov); if
+the bins moved, run it again. Not yet tested with the real camera live (only recorded pictures).
+
+### 9.2 Other LeRobot policies, and the choice in the app
+
+- **Runtime** (`robot/body/runtime.py`): any LeRobot policy type loads the same way. `runtime.inference:
+  auto` uses real-time chunking for the policies that support it (smolVLA, pi0, pi0.5, GR00T, ...) and
+  sync inference for the others (ACT, Diffusion Policy, VQ-BeT, ...). Settings per policy type:
+  `runtime.policy_overrides_by_type`.
+- **Start screen**: a model list (`robot/body/models.py`): every checkpoint under `outputs\train`, grouped
+  by policy, the default preselected, with type, inference, data and size. Models that cannot drive
+  this arm are shown but disabled (the v1 model `smolvla_intuitive_pills_48` was trained without the
+  target numbers). The console's model chip shows the running model. `python main.py models` prints
+  the same list.
+- **Training**: `python main.py train --model act --trimmed --gpu 1` (also `diffusion`, `pi05`, `xvla`;
+  `--dry-run` prints the command). The output folder is `outputs\train\<policy>_<dataset>`, so the app
+  finds it by itself.
+
+Tested on the mock arm (no hardware) with ACT and Diffusion Policy models built from the dataset's
+shapes and statistics but **not trained** (random weights; only to prove loading and running):
+
+| Policy | inference | load | control loop | policy turnaround |
+|---|---|---|---|---|
+| ACT (52 M) | sync | 2.9 s | 29.2 Hz | 47 ms |
+| Diffusion Policy (278 M), 100 DDPM steps | sync | 4.7 s | **13.1 Hz** | 1086 ms |
+| Diffusion Policy, DDIM 10 steps (now the default for it) | sync | 4.8 s | 27.6 Hz | 133 ms |
+
+Both: estop, return home and closing work as with smolVLA. Diffusion Policy needs the package
+`diffusers`; a normal install would downgrade `huggingface_hub` 2.4 -> 1.33, so it was installed with
+`--no-deps` (`requirements.txt` has the line). pi0.5 and X-VLA are set up in `config.yaml` but not
+tested: pi0.5 needs a 24+ GB GPU (this PC: 11 GB), X-VLA is meant for bfloat16 (not native on a
+2080 Ti). **No model was trained** (your rule): to get a real ACT or Diffusion model, say yes and run
+`python main.py train --model act --trimmed --gpu 1` (about 3 to 6 hours on GPU 1).
+
+### 9.3 The two settings
+
+- `vla.policy_path` = trim2 020000: on the arm (2 Dec) it left rest after 1.9 to 2.8 s instead of up
+  to 18.3 s and went to the right holes.
+- `runtime.stall_leave_s` = 8 (was 20): a pick that does not start is restarted after 8 s.
+  Choosing a model trained on the untrimmed recordings in the app sets 20 again for that session.
+
+### 9.4 Numbers
+
+- `python -m pytest tests -q`: **158 passed, 1 skipped** (16 new in `tests/test_whole_table.py`).
+- `python main.py eval-agent` (qwen2.5:7b-instruct, 62 sentences, 3 new about pills outside the
+  holder): **60 of 62 correct, 0 wrong moves**, 0.47 s per sentence; the 2 others asked back (the same
+  two since 26 Nov). A prompt rule about outside pills changed two old answers (one wrong move), so
+  it was taken out again: fixed code answers those requests before the LLM, and the LLM only sees an
+  extra STATE line when a pill really lies outside the holder.

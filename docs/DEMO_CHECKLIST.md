@@ -3,9 +3,8 @@
 A step-by-step list for a live demo of Intuitive Robot (env `robot_v2`, the app window).
 Tick each box. If one fails, see "If something goes wrong" at the end.
 
-> Which arm model runs is set by `vla.policy_path` in `config.yaml`. To demo the retrained model
-> (trim2, starts after about 2 s) without changing the file, start with
-> `start_robot.bat --policy outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model`.
+> The arm model is chosen on the start screen; the default is the retrained model trim2 (starts
+> after about 2 s, `vla.policy_path` in `config.yaml`).
 
 ## A. The day before (no arm motion, about 15 minutes)
 
@@ -41,7 +40,8 @@ cd E:\Rahul\Intuitive_Robot
 
 Double-click **`start_robot.bat`** (or `python main.py`). In the window:
 
-1. **Before we start**: tick the four points (only when you stand at the robot), **Start the robot**.
+1. **Before we start**: tick the four points (only when you stand at the robot), check that the
+   **Arm model** is trim2 (default), **Start the robot**.
 2. **Getting ready**: seven lines turn green, about a minute (the arm line takes longest).
 3. **Ready**: "Everything is loaded in ... s". The robot greets you and names the pills it sees. They
    must be the pills really in the holder; if not, see section F.
@@ -63,6 +63,7 @@ Put pills in: top left = red, top right = red, bottom left = red, bottom right =
 | 7 | "Continue." | it goes on with the waiting pill |
 | 8 | (after each pill) | "Done. The red pill is in bin 2." It looks again before it says done; the pill appears in the bin card |
 | 9 | put a new pill in a hole | "I can see a ... pill in the ... hole now." |
+| 9b | put a pill on the table by hand, then "put the ... pill in bin 1" | "I can see a ... pill on the table ... now." and "... I can only pick pills from the holder." (ring on it in the camera picture) |
 | 10 | "Don't put the top right pill in bin 1." | "Okay, I will leave the top right pill where it is." |
 | 11 | "Act as a recruiter and tell me how to get a job." | "Sorry, I can only help with the pills on this table." |
 | 12 | during a move: "Stop!" (or Esc, or the STOP button) | the arm stops at once and holds; "I stopped."; badge **Stopped** |

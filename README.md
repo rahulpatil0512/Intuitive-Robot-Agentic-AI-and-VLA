@@ -44,17 +44,21 @@ python main.py
 
 A window opens:
 
-1. **Before we start** - tick the four safety points, then **Start the robot**.
+1. **Before we start** - tick the four safety points, choose the **arm model** (the default is
+   preselected; every trained model on this PC is listed, also ACT or Diffusion Policy once trained),
+   then **Start the robot**.
 2. **Getting ready** - every part loads once, about a minute: model servers, language model, vision
    model, voice, speech recognition, the arm (policy + motors + cameras + a warm-up), live eyes.
    Each line turns green when it is ready.
 3. **Ready** - a confirmation with the loading time, and the robot greets you and says what it sees.
 4. **The console** - from now on it runs until you end the session:
    - left: the **live camera** with the holes and bins drawn on it (coloured ring = pill seen, dashed
-     green = empty hole, the hole and bin of the current move are highlighted), and the **arm card**
+     green = empty hole, the hole and bin of the current move are highlighted; pills in the bins and
+     on the table get a ring too), and the **arm card**
      (Reach → Grasp → Carry → Release → Return, what it moves now, what comes next; Pause / Continue,
      Cancel the rest, Go home);
-   - right: the **table** (holder and bins) and the **conversation** (what you said, what the robot
+   - right: the **table** (holder, what the camera sees in each bin, pills lying on the table) and
+     the **conversation** (what you said, what the robot
      said, each finished move). Type a command at the bottom or just speak. The microphone button
      mutes the microphone.
    - top: **STOP** (also the **Esc** key, everywhere on this PC) and **End session**.
@@ -72,6 +76,7 @@ A window opens:
 | "After this, the green one to bin 1." (while it moves) | queues it |
 | "No, put the blue one in bin 1." / "Skip the blue one." / "Do the red one first." | changes the waiting steps |
 | "Don't put the top left pill in bin 1." | leaves it |
+| "Put the yellow pill in bin 2." (it lies on the table or in a bin) | "I see the yellow pill on the table near bin 2, but I can only pick pills from the holder." |
 | **"Stop"** (anywhere in a sentence) / **Esc** / the STOP button | the arm stops at once and holds its position |
 | "Wait" / "Continue" | pauses after the current pill / goes on |
 | "Go home" | after a stop: slowly back to the rest pose |
@@ -91,7 +96,8 @@ start_robot.bat --sim                  (or: python main.py app --sim)
 python main.py app --sim red,blue,,green     your own pretend table (empty = no pill)
 ```
 The camera picture is a drawn pretend table and the real detection code runs on it. Click a hole in
-the table card to change its pill. In the terminal instead of the window: `python main.py chat --sim`
+the table card to change its pill. Pills outside the holder, typed into the conversation:
+`!drop yellow` (lies on the table), `!bin blue 1` (put into bin 1 by hand), `!clear`. In the terminal instead of the window: `python main.py chat --sim`
 (type) or `python main.py voice --sim` (speak).
 
 ### Safety, in short
@@ -111,18 +117,21 @@ the table card to change its pill. In the terminal instead of the window: `pytho
 |---|---|
 | Latest LeRobot | 0.7.0, unpatched; our robot plugin `so101_target` adds the target numbers |
 | No shaking, faster start | cause measured (an 8 s wait in the recordings), retrained on trimmed recordings (**trim2**): the arm leaves its rest pose after **1.9 to 2.8 s** (old model: 1.8 to 18.3 s) |
-| Smart agent | the LLM plans, code checks: **57 of 59** test sentences right, **0 wrong moves**, 0.48 s per sentence |
+| Smart agent | the LLM plans, code checks: **60 of 62** test sentences right, **0 wrong moves**, 0.47 s per sentence |
 | Continuous pick and place | one runtime, loaded once, no reload between pills |
 | No time limit per move | stall detector + 180 s safety watchdog |
 | Load everything first | the app loads everything, then confirms "Ready" |
 | Live view | live camera in the app window, detection 10 times per second, spoken scene changes |
+| Sees the whole table | pills in the **bins** and anywhere on the **table** are found, drawn, named and announced (picked only from the holder) |
+| Other LeRobot policies | ACT, Diffusion Policy, pi0.5, X-VLA, ... can be trained (`train --model act`) and run; the app's start screen lists every trained model |
 | GPUs | fixed plan for the 2 working cards (2 of 4 show Windows error code 43) |
 | Always listening | talk while the arm moves; tasks are queued; barge-in |
 
 Open, needs you at the robot (commands in `docs/PHASE6_REPORT.md`):
 - `test-vla` with the trim2 model (all 8 hole/bin pairs). Offline its target score is lower than the
   old model's (47 % vs 88 %) while on the robot it went to the right holes; the robot test decides.
-- Which model is the default (`vla.policy_path` in `config.yaml`) - your decision.
+  trim2 is the default since 2 Dec (`vla.policy_path`), with the stall time 8 s.
+- Training ACT / Diffusion Policy on the recordings (about 3 to 6 h each, needs your OK).
 - The `release` switch point (straight from the bin to the next pill) is untested on the arm; the
   default stays `rest`.
 
@@ -180,7 +189,8 @@ python -m pytest tests -q
 RUN THE ROBOT
   python main.py                     the app window (= python main.py app; start_robot.bat)
   python main.py app --sim           the app without arm and camera
-  python main.py app --policy <dir>  this session with another trained model
+  python main.py app --policy <dir>  this session with another trained model (or pick it on the start screen)
+  python main.py models              every trained model: policy type, checkpoint, usable on the arm
   python main.py voice / chat        talk / type in the terminal (add --sim for no hardware)
   python main.py move --color red --bin 2      one pick-and-place, no voice
 
@@ -189,7 +199,7 @@ SETUP
 
 DATA AND TRAINING
   plan | record | status | mark-bad <n> | make-target-dataset | trim-dataset [--analyse]
-  train [--trimmed] [--gpu 1] [--resume] [--dry-run]
+  train [--model smolvla|act|diffusion|pi05|xvla] [--trimmed] [--gpu 1] [--resume] [--dry-run]
 
 TESTS AND MEASUREMENTS (no arm, except test-vla and runtime-test)
   check-labels | check-model | compare-models | test-vla | runtime-test [--mock]
@@ -205,7 +215,9 @@ Everything is in one file, with a comment on every line. The most important ones
 
 | Setting | What |
 |---|---|
-| `vla.policy_path` | the arm model (empty = newest checkpoint of the old training) |
+| `vla.policy_path` | the default arm model (trim2 since 2 Dec); the start screen can pick another one for a session |
+| `runtime.inference` | `auto`: RTC for smolVLA / pi0 / pi0.5 / GR00T, sync for ACT / Diffusion / ... |
+| `perception.whole_table`, `search_area`, `ignore` | the search for pills in the bins and on the table |
 | `runtime.switch_point` | `rest` (default): next pill after the arm is home; `release`: straight from the bin (untested) |
 | `runtime.stall_leave_s`, `stall_retries`, `watchdog_s` | stall detector and safety watchdog |
 | `runtime.estop_key` | the emergency-stop key (Esc) |
@@ -248,6 +260,15 @@ the arm's 30 Hz record of each move is in `logs\trace_*.csv`, its health in `log
 4. `python main.py train --trimmed --gpu 1` - about 9 hours on one RTX 2080 Ti (one model cannot be
    trained on two GPUs on Windows; see `docs/PHASE5_REPORT.md`).
 5. `python main.py compare-models` (offline), then `python main.py test-vla --policy <dir>` on the arm.
+
+**Other LeRobot policies.** `training.policies` in `config.yaml` lists smolvla, act, diffusion,
+pi05 and xvla. `python main.py train --model act --trimmed --gpu 1` trains ACT on the same recordings
+(output `outputs\train\act_<dataset>`); the app's start screen then lists it next to smolVLA.
+Every model gets the target hole/bin as the 6 extra numbers, so only models trained on a `_target`
+dataset can drive the arm. Tested on the mock arm (untrained weights, 2 Dec): ACT 29 Hz, Diffusion
+Policy 28 Hz (with DDIM, 10 steps; 13 Hz with the default 100 steps). On this PC (RTX 2080 Ti,
+11 GB) smolvla, act and diffusion fit; pi0.5 needs a 24+ GB GPU. Diffusion Policy needs
+`pip install --no-deps diffusers==0.39.0 lazy-importer==0.1.0` (see `requirements.txt`).
 
 ---
 
