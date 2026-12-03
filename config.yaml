@@ -116,6 +116,11 @@ vla:
   # The model gets the target hole and bin as 6 extra numbers (robot/body/target.py and the
   # robot plugin plugins/so101_target). Needs a model trained on the converted dataset.
   retries: 1                  # try again once if the pill is still in its hole
+  # 3 Dec: every recording started with EMPTY bins, so all models learned "a pill in a bin + arm
+  # at rest = the job is done" and did not start the 2nd pick (ACT: 2 of 16 starts with a pill in
+  # a bin, 16 of 16 without). true = while the arm is at rest the model sees the bins as they look
+  # empty (from data/scene_empty.png). The robot's eyes and the app still see the real bins.
+  empty_bins_at_rest: true
   # Arm phases (robot/arm_phases.py), measured on the 48 recordings: python main.py phase-check
   phases:
     leave: 15          # degrees away from rest = the arm left its rest pose
@@ -242,7 +247,8 @@ perception:
                               # white pills: only in the black bins)
   spot_min_area: 0.8          # pill size limits, x (hole circle radius)^2
   spot_max_area: 18.0
-  bin_margin: 0.25            # a pill counts as "in bin N" up to this much outside its box
+  bin_margin: 0.3             # a pill counts as "in bin N" up to this much outside its box
+                              # (3 Dec, real camera: bin 2 reaches ~5 px past its box at 0.25)
   ignore:                     # boxes [x1, y1, x2, y2] never searched: the arm in its rest pose
     - [265, 0, 375, 195]
 

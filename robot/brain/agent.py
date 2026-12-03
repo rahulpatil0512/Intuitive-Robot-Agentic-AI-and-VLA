@@ -25,6 +25,7 @@ import collections
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -35,11 +36,21 @@ from robot.brain.language import Item, Parsed, combine, parse
 from robot.senses.mouth import Mouth, say_safety
 from robot.senses.perception import Hole, Scene, _join
 from robot.brain.planner import (Plan, View, ask_llm, check_action, check_plan, check_promise, guard, json_dump,
-                                 negation_only, normalise_plan, outside_problem, repair_message,
+                                 check_denial, delegates, holes_named, negation_only, normalise_plan,
+                                 said_counts, said_counts_by_bin,
+                                 outside_problem, repair_message,
                                  scene_words, speed_note,
                                  system_prompt, user_message)
 
 log = logging.getLogger(__name__)
+
+_CONTINUE = re.compile(r"^(?:ok(?:ay)?\s+|and\s+|then\s+|so\s+|now\s+|please\s+)*(?:continue|go on|carry on|resume|"
+                       r"keep going|finish)(?:\s+(?:the|with the|your|my)\s+(?:action|task|work|job|rest|move|moves|"
+                       r"plan|steps?))?(?:\s+please)?\s*$")
+
+
+def normalise_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())).strip()
 
 
 class Turn(TypedDict, total=False):
@@ -95,6 +106,9 @@ class Agent:
         self.sync = sync
         self.pending: Optional[Dict[str, Any]] = None     # an open question to the user
         self.question = ""                                 # LLM mode: the robot's open question
+        # "which one?" asked about a plan that was complete otherwise: the plan is kept, so the
+        # answer ("your choice", "the bottom left one") completes the WHOLE request (3 Dec)
+        self.which_pending: Optional[Dict[str, Any]] = None
         self.dialog: List[str] = []                        # the person's sentences of the open dialogue
         self.history: collections.deque = collections.deque(
             maxlen=2 * int(self.opts.get("history_turns", 4)))
@@ -287,6 +301,11 @@ class Agent:
             state["trace"]["guard"] = blocked[0]
             self._say(state, blocked[1])
             return state
+        if getattr(self.hands, "interrupted", None) and _CONTINUE.match(normalise_text(text)):
+            # "Then continue the action." after a stop (3 Dec: the LLM asked about a bin instead)
+            state["trace"]["guard"] = "continue after stop"
+            self._control(state, "resume")
+            return state
         neg = negation_only(text, self.holes)            # "don't put the top left pill ..." (C4)
         if neg is not None and not self._queued(neg[0], neg[1]):
             state["trace"]["guard"] = "don't move"
@@ -352,6 +371,14 @@ class Agent:
         state["next"] = "end"
         view = self._view(state["text"])
         state["view"] = view
+        pend, self.which_pending = self.which_pending, None
+        if pend is not None and self.question:
+            steps = self._answer_which(pend, view, state["text"])
+            if steps is not None:
+                state["trace"]["answer"] = "which answered: " + ", ".join(f"{s['hole']}->{s['bin']}" for s in steps)
+                self.question, self.dialog = "", []
+                self._queue(state, steps, pend["mode"], pend["text"])
+                return state
         out = outside_problem(view, state["text"]) if parse(state["text"]).items else None
         if out is not None:
             # a pill that lies in a bin or on the table: fixed answer, no LLM (2 Dec: the LLM
@@ -383,6 +410,7 @@ class Agent:
     def _check(self, state: Dict[str, Any]) -> Dict[str, Any]:
         plan: Plan = state["plan"]
         problems = (check_action(plan, state["text"]) + check_promise(plan, state["view"])
+                    + check_denial(plan, state["view"])
                     + check_plan(plan, state["view"], state["text"], self.dialog if self.question else []))
         if problems:
             state["trace"].setdefault("problems", []).append([str(p) for p in problems])
@@ -398,6 +426,16 @@ class Agent:
                 state["trace"]["answer"] = kind
                 if kind in ("which", "which_bin"):
                     self._ask(state, p.say)
+                    others = [x for x in problems if getattr(x, "kind", "") not in ("which", "which_bin")]
+                    if True:                  # kept; the answer is built from the counts said
+                        view: View = state["view"]
+                        m = re.search(r"bin (\d+)", p.say)
+                        self.which_pending = {
+                            "plan_ok": not others,
+                            "steps": [{"hole": s["hole"], "bin": s["bin"], "color": view.color(s["hole"])}
+                                      for s in plan.steps],
+                            "mode": plan.mode, "text": state["text"], "kind": kind,
+                            "bin": int(m.group(1)) if kind == "which_bin" and m else None}
                 else:
                     self.question, self.dialog = "", []
                     self._say(state, p.say)
@@ -431,6 +469,82 @@ class Agent:
         self._ask(state, best[0].say if best else
                   "I am not sure what you want me to do. Please tell me the colour and the bin again.")
         return state
+
+    def _answer_which(self, pend: Dict[str, Any], view: View, text: str) -> Optional[List[Dict[str, Any]]]:
+        """The answer to "which one?" -> the complete list of steps, or None (then the LLM decides).
+        'your choice' -> the kept plan as it is; 'the bottom left one' -> the kept plan with that hole
+        put in for a pill of the same colour (for "which goes to bin 2?": into bin 2)."""
+        steps = [dict(s) for s in pend["steps"]]
+        named = [h for h in holes_named(text, view.holes) if view.has_pill(h)]
+        if parse(text).items and not named and not delegates(text):
+            return None                                   # a new request, not an answer
+        if not named and not delegates(text):
+            return None
+        # Build the answer from what was SAID, per bin ("one red and one blue in bin 1 and the other
+        # red and blue in bin 2"), not from the LLM's plan (3 Dec: its plan held only the red pills,
+        # or two red pills for "one red and one blue").
+        need = said_counts_by_bin(pend["text"])
+        if not need:
+            counts = said_counts(pend["text"])
+            bins = {s["bin"] for s in steps}
+            if counts and len(bins) == 1:
+                need = {next(iter(bins)): counts}
+        if need:
+            busy = {s["hole"] for s in self.hands.snapshot()["pending"]}
+            if any(view.color(h) not in {c for cs in need.values() for c in cs} for h in named):
+                return None                               # a hole of a colour that was not asked for
+            out: List[Dict[str, Any]] = []
+            used: set = set()
+
+            def take(h: str, b: int, c: str) -> None:
+                out.append({"hole": h, "bin": b, "color": c})
+                used.add(h)
+                need[b][c] -= 1
+            # 1. the holes the person named: into the bin the question was about, else where they fit
+            for h in named:
+                c = view.color(h)
+                order = ([pend["bin"]] if pend.get("bin") in need else []) + sorted(need)
+                b = next((b for b in order if need[b].get(c, 0) > 0), None)
+                if b is None or h in busy:
+                    return None
+                take(h, b, c)
+            # 2. the rest: the LLM's choice first (same colour and bin), then any free pill of that colour
+            for b in sorted(need):
+                for c in list(need[b]):
+                    prefer = [s["hole"] for s in steps if s.get("color") == c and s["bin"] == b]
+                    for h in prefer + [h for h in view.holes if view.has_pill(h) and view.color(h) == c]:
+                        if need[b][c] <= 0:
+                            break
+                        if h not in used and h not in busy and view.has_pill(h) and view.color(h) == c:
+                            take(h, b, c)
+                    if need[b][c] > 0:
+                        return None
+            return out
+        if not pend.get("plan_ok"):
+            return None                                   # nothing reliable to complete: the LLM decides
+        if named:
+            for h in named:
+                c = view.color(h)
+                if any(s["hole"] == h for s in steps) and pend["kind"] != "which_bin":
+                    continue
+                same = [s for s in steps if s.get("color") == c]
+                if not same:
+                    return None                           # that colour was not asked for
+                want_bin = pend.get("bin")
+                target = next((s for s in same if want_bin is not None and s["bin"] == want_bin), None) \
+                    or next((s for s in same if s["hole"] not in named), None)
+                if target is None:
+                    return None
+                other = next((s for s in steps if s["hole"] == h), None)
+                if other is not None and other is not target:
+                    other["hole"] = target["hole"]          # swap (split over two bins)
+                target["hole"] = h
+        holes = [s["hole"] for s in steps]
+        if len(set(holes)) != len(holes) or not all(view.has_pill(h) for h in holes):
+            return None
+        for s in steps:
+            s["color"] = view.color(s["hole"])
+        return steps
 
     def _queued(self, kind: str, value: str) -> bool:
         """Is a pill of this hole / colour moving now or waiting? ("all": anything at all)"""
@@ -582,7 +696,25 @@ class Agent:
                 self._say(state, "Okay. I am not moving anything right now.")
         elif action == "resume":
             n = h.resume()
-            self._say(state, "Okay, I continue." if n else "There is nothing waiting to continue.")
+            if n:
+                self._say(state, "Okay, I continue.")
+                return
+            back = h.take_interrupted()
+            if back and h.stopped:
+                h.interrupted = back                       # keep it for after "go home"
+                self._say(state, "My arm stopped. Say go home first, then say continue.")
+                return
+            if back:
+                try:
+                    scene = self.eyes.look(use_vlm=False)
+                    back = [s for s in back if (scene.hole(s["hole"]) is not None and scene.hole(s["hole"]).occupied)]
+                except Exception:  # noqa: BLE001
+                    pass
+            if back:
+                state["trace"]["resumed"] = [f"{s['hole']}->{s['bin']}" for s in back]
+                self._queue(state, back, "add", "continue")
+            else:
+                self._say(state, "There is nothing waiting to continue.")
         elif action == "home":
             if h.busy():
                 self._say(state, "I am still moving. Say stop first if you want me to stop.")

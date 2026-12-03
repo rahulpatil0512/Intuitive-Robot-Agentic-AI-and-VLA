@@ -83,6 +83,7 @@ class Hands:
         """Queue the steps (each {"hole", "bin", "color"}) of one task. Returns the task id."""
         tid = next(self._task_ids)
         with self._cond:
+            self.interrupted = []                 # a new task: what a stop interrupted is forgotten
             queued = self.active is not None or bool(self.pending)
             items = [{**s, "id": next(self._ids), "task": tid, "n": i, "of": len(steps), "text": text,
                       "queued": queued and not replace} for i, s in enumerate(steps)]
@@ -128,6 +129,11 @@ class Hands:
         self._log("queue", op="pause", active=self._brief(active) if active else None, waiting=waiting)
         return {"active": active, "waiting": waiting}
 
+    def take_interrupted(self) -> List[Dict[str, Any]]:
+        with self._cond:
+            out, self.interrupted = list(getattr(self, "interrupted", [])), []
+        return out
+
     def resume(self) -> int:
         with self._cond:
             was = self.paused
@@ -156,6 +162,10 @@ class Hands:
             self.stopped = active is not None or self.stopped
             self.paused = False
             self.stop_epoch += 1
+            # what the stop interrupted, for "continue" after "go home" (3 Dec: "Then continue the
+            # action." -> "There is nothing waiting to continue.")
+            self.interrupted = [{k: v for k, v in s.items() if k in ("hole", "bin", "color")}
+                                for s in ([active] if active else []) + dropped]
             self._cond.notify_all()
         self._log("estop", reason=reason, active=self._brief(active) if active else None,
                   dropped=[self._brief(i) for i in dropped], ms=round((time.monotonic() - t0) * 1000, 1))

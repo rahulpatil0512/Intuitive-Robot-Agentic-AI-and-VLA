@@ -364,7 +364,40 @@ _BROAD = re.compile(r"\b(everything|else|rest|remaining|other|others|all the pil
 _POSITION = re.compile(r"\b(top|bottom|upper|lower|left|right|hole|corner|first|second|third|fourth|last|"
                        r"middle|centre|center)\b")
 _DELEGATE = re.compile(r"\b(any|anyone|any one|either|whichever|random|randomly|you choose|you decide|"
-                       r"your choice|doesn t matter|does not matter|don t care|do not care|no matter which)\b")
+                       r"your choice|doesn t matter|does not matter|don t care|do not care|no matter which|"
+                       r"up to you|you pick|your call|whatever|choose yourself|you can choose|"
+                       r"choose any|pick any|any of them)\b")
+
+
+def delegates(text: str) -> bool:
+    """'Your choice.' / 'You decide.' / 'Any of them.' - the person lets the robot choose."""
+    return bool(_DELEGATE.search(normalise(text)))
+
+
+def holes_named(text: str, holes: List[str]) -> List[str]:
+    """Holes named in a sentence, in the order said: 'the bottom left one' -> ['bottom left']."""
+    t = " " + re.sub(r"\bupper\b", "top", re.sub(r"\blower\b", "bottom", normalise(text))) + " "
+    found = []
+    for h in sorted(holes, key=len, reverse=True):
+        for m in re.finditer(rf"\b{re.escape(h)}\b", t):
+            found.append((m.start(), h))
+    return [h for _, h in sorted(found)]
+
+
+def check_denial(plan: Plan, view: View) -> List[Problem]:
+    """A chat answer may not say "I do not see a blue pill" while a blue pill IS in the holder
+    (3 Dec: the LLM copied its prompt example)."""
+    if plan.action not in ("chat", "ask") or not plan.say:
+        return []
+    out = []
+    denial = re.compile(rf"\b(?:do not|don t|cannot|can t) see (?:a|an|any) ({_COLOR_ALT})\b")
+    for c in denial.findall(normalise(plan.say)):
+        c = canon_color(c) or c
+        there = [h for h in view.holes if view.has_pill(h) and view.color(h) == c]
+        if there:
+            out.append(Problem(f"Wrong: there IS a {c} pill, in the {_join_words(there)} hole. Answer again.",
+                               "denial", f"I see {scene_words(view)}. Which pill should I move, and into which bin?"))
+    return out
 _ALL_WORDS = re.compile(r"\b(all|both|every|each|everything|rest|remaining|them all)\b")
 # "put the pill in bin 2", "move one to bin 1": no colour and no position at all
 _BARE = re.compile(r"\b(?:the|a|an|one)\s+(?:pill|capsule|tablet)s?\b|\b(?:put|move|take|pick)\s+one\b")
@@ -695,6 +728,31 @@ _COUNTED = re.compile(rf"\b(one|a|an|single|two|both|three|four|[1-4])\s+(?:of\s
 _ALL_OF = re.compile(rf"\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?({_COLOR_ALT})\b")
 
 
+def said_counts_by_bin(text: str) -> Dict[int, Dict[str, int]]:
+    """Counts per bin: "one red and one blue in bin 1 and the other red and blue in bin 2"
+    -> {1: {red: 1, blue: 1}, 2: {red: 1, blue: 1}}. {} when the bins cannot be told apart."""
+    t = task_text(text)
+    out: Dict[int, Dict[str, int]] = {}
+    pos = 0
+    for m in re.finditer(r"\b(?:in|into|to)\s+(?:the\s+)?(?:bin|box|bowl)\s+(?:number\s+)?(\d|one|two)\b", t):
+        chunk = t[pos:m.start()]
+        pos = m.end()
+        b = {"one": 1, "two": 2}.get(m.group(1), None) or int(m.group(1)) if m.group(1).isdigit() else \
+            {"one": 1, "two": 2}[m.group(1)]
+        counts = said_counts(chunk)
+        # "the other red and blue" / "and other red and other blue": colours named without a count
+        if re.search(r"\b(?:other|another|rest)\b", chunk):
+            for c in re.findall(rf"\b({_COLOR_ALT})\b", chunk):
+                c = canon_color(c)
+                if c and c not in counts:
+                    counts[c] = 1
+        if not counts:
+            return {}
+        for c, n in counts.items():
+            out.setdefault(b, {})[c] = out.get(b, {}).get(c, 0) + n
+    return out
+
+
 def said_counts(text: str) -> Dict[str, int]:
     """How many pills of each colour the sentence asks for ({} = no counts said).
     "one blue pill in bin 1 and one blue pill in bin 2" -> {blue: 2}; "put one red pill in bin 2"
@@ -713,6 +771,12 @@ def said_counts(text: str) -> Dict[str, int]:
             continue
         last = color
         out[color] = out.get(color, 0) + (_COUNT_WORDS.get(n_word or "", 1))
+    # "... and the other red and (the) other blue in bin 2" / "another blue": one more each
+    # (2 Dec: counted as one red + one blue, so the robot asked "which one?" again and again)
+    for m in re.finditer(rf"\b(?:the\s+)?(?:other|another)\s+({_COLOR_ALT})\b", t):
+        c = canon_color(m.group(1))
+        if c:
+            out[c] = out.get(c, 0) + 1
     return out
 
 

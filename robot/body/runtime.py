@@ -328,6 +328,7 @@ class VLARuntime:
             pass
         self.robot = self.ctx.hardware.robot_wrapper.inner
         self.robot.clear_target()
+        self._setup_bin_patch()
         self.robot.add_listener(self._on_observation)
         init = self.ctx.hardware.initial_position or {}
         if init:
@@ -352,6 +353,35 @@ class VLARuntime:
         self.state.update(state="idle")
         self._emit("loaded", timings=dict(self.timings), mock=self.mock)
         return dict(self.timings)
+
+    def _setup_bin_patch(self) -> None:
+        """vla.empty_bins_at_rest: the policy sees EMPTY bins until the arm leaves its rest pose
+        (the models learned "pill in a bin = done"; measured 3 Dec, docs/PHASE6_REPORT.md)."""
+        self.bin_patch = False
+        if not (self.cfg.get("vla") or {}).get("empty_bins_at_rest", True) or not hasattr(self.robot, "set_patch"):
+            return
+        try:
+            import json
+
+            import cv2
+            scene = resolve(str((self.cfg.get("perception") or {}).get("scene_file", "data/scene.json")))
+            ref = cv2.imread(str(scene.with_name("scene_empty.png")))
+            bins = json.loads(scene.read_text(encoding="utf-8")).get("bins", {}) if scene.is_file() else {}
+            if ref is None or not bins:
+                log.warning("empty_bins_at_rest: no scene_empty.png or bins (setup-scene) - not used")
+                return
+            grow = float((self.cfg.get("perception") or {}).get("bin_margin", 0.25))
+            boxes = []
+            for x1, y1, x2, y2 in bins.values():
+                lx, hx, ly, hy = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
+                mx, my = int((hx - lx) * grow), int((hy - ly) * grow)
+                boxes.append([lx - mx, ly - my, hx + mx, hy + my])
+            cam = str(self.cfg["cameras"].get("overhead_name", "camera1"))
+            self.robot.set_patch(cam, boxes, cv2.cvtColor(ref, cv2.COLOR_BGR2RGB))
+            self.bin_patch = True
+            log.info("empty_bins_at_rest: on (%s, boxes %s)", cam, boxes)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("empty_bins_at_rest not used: %s", exc)
 
     def warmup(self, n: int = 2) -> List[float]:
         """Run the policy n times on a live observation WITHOUT moving the arm, then reset its state.
@@ -407,6 +437,8 @@ class VLARuntime:
         joints = [float(obs[f"{j}.pos"]) for j in JOINTS]
         g = float(obs["gripper.pos"])
         tr.update(joints, g, now)
+        if getattr(self, "bin_patch", False) and tr.phase not in ("REST", "IDLE", ""):
+            self.robot.show_empty_bins(False)     # the arm left rest: the policy sees the real bins
         trace = self._trace
         if trace is not None and len(trace) < 30 * 600:
             act = getattr(self.robot, "last_action", None) or {}
@@ -543,6 +575,8 @@ class VLARuntime:
             self._trace_t0 = time.monotonic()
             self._trace = [] if rc.get("trace", True) else None
             self._tracker = tracker
+        if getattr(self, "bin_patch", False) and not continuing:
+            self.robot.show_empty_bins(True)      # until the arm leaves its rest pose (new tracker: REST)
         self.state.update(state="moving", step=i + 1, of=n, phase=tracker.phase, target=f"{hole} -> bin {bin_}")
         t0 = time.monotonic()
         if not continuing and not self._start_segment():

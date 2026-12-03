@@ -255,3 +255,42 @@ tested: pi0.5 needs a 24+ GB GPU (this PC: 11 GB), X-VLA is meant for bfloat16 (
   two since 26 Nov). A prompt rule about outside pills changed two old answers (one wrong move), so
   it was taken out again: fixed code answers those requests before the LLM, and the LLM only sees an
   extra STATE line when a pill really lies outside the holder.
+
+## 10. Robot test of 3 Dec: only the first pick moved, the agent lost the task
+
+### 10.1 Why the arm did not lift after the first pill (ACT, Diffusion, also smolVLA)
+Every recording started with **empty bins** and ended with the pill **in a bin**. All three models
+learned "a pill in a bin + arm at rest = the job is done, stay". Measured on recorded first frames
+with only the bin area taken from the end of the same episode (pill in the bin):
+
+| model | starts, bins empty | starts, pill in a bin | with the fix |
+|---|---|---|---|
+| ACT | 16 of 16 | 2 of 16 | 16 of 16 |
+| smolVLA trim2 | 64 of 64 | 37 of 64 | 64 of 64 |
+| Diffusion | 58 of 64 | 22 of 64 | 59 of 64 |
+
+This is also the bottom-right failure of 2 Dec (4th pick, both bins full).
+**Fix** (`vla.empty_bins_at_rest: true`, robot plugin `set_patch` / `show_empty_bins`): while the arm
+is at rest, the policy sees the bins as they look empty (`data/scene_empty.png`); as soon as the arm
+leaves rest it sees the real picture again. The eyes and the app always see the real bins.
+Better long-term fix: record some episodes with pills already in the bins, then retrain.
+
+### 10.2 The agent keeps the task
+- "Put one red and one blue pill in bin 1" -> "which red one?" -> **"Your choice."** / **"Bottom left."**:
+  the answer is completed in fixed code from what was SAID (counts per bin), not from the LLM's
+  plan (it had planned two red pills, or only the red ones). Whisper variants: "Here's your choice",
+  "That's your choice", "You decide", "Up to you", "Any of them", ...
+- "one red and one blue in bin 1 and **other** red and **other** blue in bin 2" is counted as
+  2 red + 2 blue (it was 1 + 1, so the robot asked again and again on 2 Dec).
+- **"Then continue the action."** after Stop + Go home: what the stop interrupted comes back (only
+  pills still in their holes); before "go home" it says "Say go home first, then say continue".
+- A chat answer "I do not see a blue pill" while a blue pill IS in the holder is repaired.
+- Replayed in the app (simulation, real LLM): all these dialogues now move the right pills.
+
+### 10.3 Boundaries (real camera, 3 Dec)
+Hole positions, hole detection, bins and the arm's ignore box still fit the 19 Nov calibration; a
+pill lying in bin 2 was found. Bin boxes widened to 0.3 (bin 2 reached ~5 px past its box); a pill
+where the two widened boxes overlap goes to the nearer bin.
+
+Tests: 171 passed, 1 skipped. eval-agent: 60 of 62, 0 wrong moves.
+

@@ -96,6 +96,13 @@ class SO101Target(SOFollower):
         self._last_obs_time = 0.0
         self.last_action: Optional[Dict[str, Any]] = None   # last command sent to the motors (for traces)
         self.target_label = ""
+        # Picture patch for the POLICY only (3 Dec): every recording started with EMPTY bins and
+        # ended with the pill in a bin, so the models learned "pill in a bin + arm at rest = done"
+        # (ACT started in 2 of 16 frames with a pill in a bin, 16 of 16 without). While the arm
+        # is at rest the policy sees the bins as they look empty. The robot's eyes are not
+        # affected (they read latest_frame, not the observation).
+        self._patch: Optional[Dict[str, Any]] = None
+        self._patch_on = False
 
     # ----------------------------------------------------------- features --
     @property
@@ -129,6 +136,31 @@ class SO101Target(SOFollower):
         with self._target_lock:
             return dict(self._target)
 
+    # ------------------------------------------------------ picture patch --
+    def set_patch(self, camera: str, boxes: List[List[int]], reference: Any) -> None:
+        """reference: RGB picture of the empty table; boxes: [x1, y1, x2, y2] areas to replace."""
+        self._patch = {"camera": camera, "boxes": [[int(v) for v in b] for b in boxes], "ref": reference}
+
+    def show_empty_bins(self, on: bool) -> None:
+        self._patch_on = bool(on) and self._patch is not None
+
+    def _apply_patch(self, obs: Dict[str, Any]) -> None:
+        p = self._patch
+        img = obs.get(p["camera"]) if p else None
+        if img is None or not hasattr(img, "shape"):
+            return
+        ref = p["ref"]
+        if ref.shape != img.shape:
+            import cv2
+            ref = p["ref"] = cv2.resize(ref, (img.shape[1], img.shape[0]))
+        out = img.copy()
+        h, w = img.shape[:2]
+        for x1, y1, x2, y2 in p["boxes"]:
+            xa, xb = max(0, min(x1, x2)), min(w, max(x1, x2))
+            ya, yb = max(0, min(y1, y2)), min(h, max(y1, y2))
+            out[ya:yb, xa:xb] = ref[ya:yb, xa:xb]
+        obs[p["camera"]] = out
+
     # ---------------------------------------------------------- listeners --
     def add_listener(self, fn: Callable[[Dict[str, Any], float], None]) -> None:
         """fn(observation, time) is called after every observation (control thread: be quick)."""
@@ -159,6 +191,11 @@ class SO101Target(SOFollower):
 
     def get_observation(self) -> Dict[str, Any]:  # type: ignore[override]
         obs = self._read_observation()
+        if self._patch_on:
+            try:
+                self._apply_patch(obs)
+            except Exception:  # noqa: BLE001 - never stop the arm loop for a picture
+                log.exception("picture patch failed")
         with self._target_lock:
             obs.update(self._target)
         now = time.monotonic()

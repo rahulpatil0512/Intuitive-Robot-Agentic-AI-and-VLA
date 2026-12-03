@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from robot.config import resolve
 from robot.brain.language import parse
 from robot.brain.planner import (View, check_action, check_plan, check_promise, guard, json_dump, negation_only,
-                                 normalise_plan, outside_problem, repair_message, speed_note, system_prompt, user_message)
+                                 normalise_plan, outside_problem, check_denial, repair_message, speed_note, system_prompt, user_message)
 
 HOLES = ["top left", "top right", "bottom left", "bottom right"]
 
@@ -84,7 +84,8 @@ def decide(llm: Any, system: str, view: View, text: str, recent: List[str]) -> D
         return out
 
     def problems_of(p):
-        return check_action(p, text) + check_promise(p, view) + check_plan(p, view, text, recent)
+        return (check_action(p, text) + check_promise(p, view) + check_denial(p, view)
+                + check_plan(p, view, text, recent))
     problems = problems_of(plan)
     out["problems"] = [str(x) for x in problems]
     kinds = {getattr(x, "kind", "other") for x in problems}

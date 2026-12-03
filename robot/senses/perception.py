@@ -551,10 +551,11 @@ class Eyes:
         return sorted(spots, key=lambda s: (s.where, s.color, s.y, s.x))
 
     def _where(self, x: int, y: int, bins: Dict[int, Tuple[int, int, int, int]]) -> str:
-        for number, (x1, y1, x2, y2) in sorted(bins.items()):
-            if x1 <= x <= x2 and y1 <= y <= y2:
-                return f"bin {number}"
-        return "table"
+        """The bin whose (widened) box holds the point; where two boxes overlap (the bins stand side by
+        side), the bin whose centre is closer (3 Dec: the overlap always counted as bin 1)."""
+        inside = [(((x - (x1 + x2) / 2) ** 2 + (y - (y1 + y2) / 2) ** 2), n)
+                  for n, (x1, y1, x2, y2) in bins.items() if x1 <= x <= x2 and y1 <= y <= y2]
+        return f"bin {min(inside)[1]}" if inside else "table"
 
     def _near(self, x: int, y: int, bins: Dict[int, Tuple[int, int, int, int]]) -> str:
         """The closest landmark, if close: 'the holder', 'bin 2' or '' (no left/right: the hole
