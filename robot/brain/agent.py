@@ -44,6 +44,26 @@ from robot.brain.planner import (Plan, View, ask_llm, check_action, check_plan, 
 
 log = logging.getLogger(__name__)
 
+_AGAIN = re.compile(r"\b(?:try (?:it |that |this )?again|again|one more time|once more|retry|do (?:it|that) again|"
+                    r"go ahead|sure|please do|yes please)\b")
+
+def _answer_bin(text: str, n_bins: int) -> Optional[int]:
+    """A short answer that names a bin: '2', 'bin 2', 'no, bin two', 'the second one' -> 2."""
+    t = normalise_text(text)
+    if len(t.split()) > 6:
+        return None
+    m = re.search(r"\b(?:bin|box|number)\s*(\d|one|two|three)\b|^(?:no\s+|in\s+|into\s+)*(\d|one|two|three)$"
+                  r"|\bthe\s+(first|second|third)\b", t)
+    if not m:
+        return None
+    w = next(g for g in m.groups() if g)
+    b = {"one": 1, "two": 2, "three": 3, "first": 1, "second": 2, "third": 3}.get(w) or (int(w) if w.isdigit() else None)
+    return b if b is not None and 1 <= b <= n_bins else None
+
+
+_ACK = re.compile(r"^(?:yes|yeah|yep|sure|ok|okay|alright|all right|fine|good|great|cool|perfect|nice|"
+                  r"thanks|thank you|well done|good job)(?:\s+(?:please|thanks|thank you|robot))?$")
+
 _CONTINUE = re.compile(r"^(?:ok(?:ay)?\s+|and\s+|then\s+|so\s+|now\s+|please\s+)*(?:continue|go on|carry on|resume|"
                        r"keep going|finish)(?:\s+(?:the|with the|your|my)\s+(?:action|task|work|job|rest|move|moves|"
                        r"plan|steps?))?(?:\s+please)?\s*$")
@@ -127,6 +147,7 @@ class Agent:
             self.log_file = log_dir / f"session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
         self.hands = hands or Hands(cfg, eyes, arm, _HandsVoice(self), log_event=self.log_event)
         self.hands.on_step_done = self._on_step_done
+        self.hands.on_gave_up = self._offer_retry
         self.hands.start()
         self.system = system_prompt(self.holes, self.n_bins)
         self.stream = isinstance(voice, Mouth) and bool(self.opts.get("stream_replies", True))
@@ -274,9 +295,18 @@ class Agent:
         p = parse(text)
         state["trace"]["rules"] = [i.brief() for i in p.items]
         if self.pending and self.pending.get("llm"):
-            # LLM mode: the robot asked "Should I move it?" -> a plain yes/no decides (safety)
+            # LLM mode: the robot asked "Should I move it?" / "Shall I try again?" -> yes / no decides
             kind = self.pending["kind"]
-            if p.yes and not p.no:
+            again = kind == "retry" and _AGAIN.search(normalise_text(text)) is not None
+            other_bin = _answer_bin(text, self.n_bins) if kind == "confirm" else None
+            if other_bin is not None and len({s["bin"] for s in self.pending["steps"]}) == 1:
+                # "Shall I put it in bin 1?" -> "2" / "no, bin 2" / "the second one": that bin
+                pend, self.pending = self.pending, None
+                self.question, self.dialog = "", []
+                state["trace"]["confirmed"] = f"{kind}, bin {other_bin}"
+                self._queue(state, [{**s, "bin": other_bin} for s in pend["steps"]], pend["mode"], pend["text"])
+                return state
+            if (p.yes or again) and not p.no:
                 pend, self.pending = self.pending, None
                 self.question, self.dialog = "", []
                 state["trace"]["confirmed"] = kind
@@ -305,6 +335,12 @@ class Agent:
             # "Then continue the action." after a stop (3 Dec: the LLM asked about a bin instead)
             state["trace"]["guard"] = "continue after stop"
             self._control(state, "resume")
+            return state
+        if _ACK.match(normalise_text(text)) and not self.question and not self.pending:
+            # "Sure." / "Okay." / "Thanks." with nothing open: just acknowledge (3 Dec: "Sure." while the
+            # arm moved went to the LLM, which re-planned the waiting pill)
+            state["trace"]["guard"] = "acknowledgement"
+            self._say(state, "Okay.")
             return state
         neg = negation_only(text, self.holes)            # "don't put the top left pill ..." (C4)
         if neg is not None and not self._queued(neg[0], neg[1]):
@@ -419,6 +455,19 @@ class Agent:
             return state
         state["next"] = "end"
         kinds = {getattr(p, "kind", "other") for p in problems}
+        if kinds - {"which", "which_bin"} == {"need_bin"} and plan.steps and all(s.get("hole") for s in plan.steps):
+            # INTUITIVE (3 Dec): the person did not say a bin ("sort them by colour", "clean up the
+            # holder") and the LLM chose bins. Instead of a bare "which bin?", the robot proposes
+            # its plan in one sentence; a plain "yes" runs it, "no" or another bin changes it.
+            view: View = state["view"]
+            steps = [{"hole": s["hole"], "bin": s["bin"], "color": view.color(s["hole"])} for s in plan.steps]
+            mine = self._propose(view, state["text"], "bin")
+            if mine and {s["hole"] for s in mine} != {s["hole"] for s in steps}:
+                steps = mine                  # the LLM left pills out ("tidy up the holder": only the red ones)
+            self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": plan.mode, "text": state["text"]}
+            state["trace"]["asked"] = "propose bins"
+            self._ask(state, "Shall I put " + self._proposal(steps) + "?")
+            return state
         # Answered at once, without a second LLM round (the fixed answer is better and faster):
         for kind in ("outside", "empty_holder", "negated", "which", "which_bin"):
             if kind in kinds:
@@ -469,6 +518,57 @@ class Agent:
         self._ask(state, best[0].say if best else
                   "I am not sure what you want me to do. Please tell me the colour and the bin again.")
         return state
+
+    def _propose(self, view: Optional[View], text: str, question: str) -> List[Dict[str, Any]]:
+        """INTUITIVE (3 Dec): the LLM wants to ask "which bin?" for a request without any bin
+        ("sort the pills by colour", "clean up the holder", "put the red ones away"). The robot
+        thinks of a sensible plan and proposes it (a plain yes runs it):
+          * sort / separate / group by colour -> each colour its own bin (if there are enough bins)
+          * everything / clean up / empty / them -> all pills into bin 1
+          * a colour that was said -> those pills into bin 1"""
+        if view is None or "bin" not in question.lower() or re.search(r"\b(?:bin|box|bowl)s?\b", text.lower()):
+            return []
+        t = normalise_text(text)
+        busy = {s["hole"] for s in view.waiting} | ({view.active["hole"]} if view.active else set())
+        free = [h for h in view.holes if view.has_pill(h) and h not in busy]
+        if not free:
+            return []
+        colors: List[str] = []
+        for h in free:
+            c = view.color(h) or "?"
+            if c not in colors:
+                colors.append(c)
+        if re.search(r"\b(?:sort|separate|group|organi[sz]e|split|by colou?r|each colou?r|same colou?r|"
+                     r"own bin|together)\b", t):
+            if "?" in colors or len(colors) > view.n_bins:
+                return []
+            return [{"hole": h, "bin": colors.index(view.color(h)) + 1, "color": view.color(h)} for h in free]
+        from robot.brain.planner import said_colors
+        want, excl = said_colors(text)
+        if want:
+            holes = [h for h in free if view.color(h) in want]
+        elif re.search(r"\b(?:all|every|everything|them|clean|clear|empty|tidy|rest|remaining|pills)\b", t):
+            holes = [h for h in free if view.color(h) not in (excl or [])]
+        else:
+            return []
+        return [{"hole": h, "bin": 1, "color": view.color(h)} for h in holes]
+
+    @staticmethod
+    def _proposal(steps: List[Dict[str, Any]]) -> str:
+        """'the two red pills in bin 1 and the blue pill in bin 2'"""
+        groups: Dict[Any, int] = {}
+        for s in steps:
+            k = (s.get("color") or "", s["bin"])
+            groups[k] = groups.get(k, 0) + 1
+        words = {1: "the", 2: "the two", 3: "the three", 4: "the four"}
+        parts = [f"{words.get(n, str(n))} {c + ' ' if c else ''}pill{'s' if n > 1 else ''} in bin {b}"
+                 for (c, b), n in groups.items()]
+        return _join(parts)
+
+    def _offer_retry(self, steps: List[Dict[str, Any]]) -> None:
+        """The hands gave up on some pills and asked "Shall I try again?": a yes / "try again" queues them."""
+        self.pending = {"kind": "retry", "llm": True, "steps": steps, "mode": "add", "text": "try again"}
+        self.question = "Shall I try again?"
 
     def _answer_which(self, pend: Dict[str, Any], view: View, text: str) -> Optional[List[Dict[str, Any]]]:
         """The answer to "which one?" -> the complete list of steps, or None (then the LLM decides).
@@ -574,6 +674,14 @@ class Agent:
                 return                                    # already spoken while it was written
             self._say(state, plan.say or default)
 
+        if a == "ask":
+            prop = self._propose(state.get("view"), state["text"], plan.say or spoken or "")
+            if prop:
+                self.pending = {"kind": "confirm", "llm": True, "steps": prop, "mode": "add", "text": state["text"]}
+                state["trace"]["asked"] = "propose plan"
+                # the LLM's "which bin?" may already be spoken (streamed): then "Or shall I ...?"
+                self._ask(state, ("Or shall I put " if spoken else "Shall I put ") + self._proposal(prop) + "?")
+                return state
         if a == "ask":
             if spoken:
                 self.question = spoken

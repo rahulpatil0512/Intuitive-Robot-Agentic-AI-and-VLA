@@ -294,3 +294,31 @@ where the two widened boxes overlap goes to the nearer bin.
 
 Tests: 171 passed, 1 skipped. eval-agent: 60 of 62, 0 wrong moves.
 
+## 11. 3 Dec afternoon: "lifts slightly and goes back", half of a combined task, more intuitive
+
+**Arm.** Every short failed move (5 s) in the traces is the same: the arm reaches out (lift ~60),
+then the MODEL turns back at its 2nd action chunk (~1.9 s). The first fix hid the pills in the bins
+only until the arm left rest. Measured on recorded frames 2 s into the reach (ACT): with a pill in a
+bin it turns back home in **10 of 16**, bins empty 0 of 16, pill hidden **0 of 16**. Now the policy
+sees the bins empty from the start until the pill is released: the whole bin boxes during rest /
+reach / grasp (the arm is far from the bins), only the pill discs while carrying (the arm over the
+bins stays visible; the discs come from a fresh look at the picture when the move starts).
+The "needs several takes to grasp" in the logs were these turn-backs (each first try of a later
+pick), not the grasp itself.
+
+**Combined tasks.** A missed pill used to drop all waiting steps ("only half is done"). Now: one quick
+retry, then the other pills, then one more try at the end; then a summary ("I moved 3 of 4 pills.
+The blue pill in the bottom left hole is still there ... Shall I try again?"); "yes" / "try again"
+retries it.
+
+**Intuitive.**
+- No bin said ("sort the pills by colour", "tidy up the holder", "put the pills away"): the robot
+  proposes a complete plan as one yes/no question instead of a bare "which bin?"; "no, bin 2" / "2"
+  changes the bin. Nothing moves without the person's yes.
+- "Sure." / "Okay." / "Thanks." with nothing open: "Okay." (it used to re-plan).
+- Default model: ACT (offline 81 % target, 100 % starts, 29 Hz); smolVLA / Diffusion on the start screen.
+
+**Checked:** 179 tests passed (1 skipped); eval-agent 60 of 62, 0 wrong moves; voice chain
+(`latency`): Whisper 0.44 s, reply starts after 1.75 s (pick 0.94 s), stop 0.28 s; real-LLM replays in
+the app: sort by colour -> yes, tidy up -> "no, bin 2", "red ones together in bin 1, blue ones in the
+other bin", which-one answers, stop -> go home -> continue.

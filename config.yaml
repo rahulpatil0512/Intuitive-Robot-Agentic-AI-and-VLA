@@ -105,17 +105,20 @@ vla:
   # The model the arm runs by default (the app's start screen lists every trained model and
   # lets you pick another one for the session). empty = newest checkpoint of the training run
   # named by training.policy + dataset.name.
-  # 2 Dec: trim2 (trained on the trimmed recordings) is the default: on the arm (2 Dec) it left
-  # its rest pose after 1.9 to 2.8 s instead of 1.8 to 18.3 s. The old model is
-  # outputs/train/smolvla_intuitive_pills_48_target/checkpoints/020000/pretrained_model
-  policy_path: "outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model"
+  # 3 Dec: ACT (trimmed recordings) is the default: offline it picks the target as well as smolVLA
+  # trim2 (81 %), always starts (100 %, smolVLA 98 %), runs at 29 Hz, and on the arm it left rest
+  # after ~0.9 s every time. smolVLA trim2:
+  # outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
+  policy_path: "outputs/train/act_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model"
   # The sentence the VLA gets. It MUST be the same in recording and at runtime.
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
   prompt: "Pick the pill from the {hole} hole and place it in bin {bin}."
   # The model gets the target hole and bin as 6 extra numbers (robot/body/target.py and the
   # robot plugin plugins/so101_target). Needs a model trained on the converted dataset.
-  retries: 1                  # try again once if the pill is still in its hole
+  retries: 1                  # try again once at once if the pill is still in its hole
+  retry_later: true           # still missed: go on with the other pills, try it once more at the end,
+                              # then say what is left and ask "Shall I try again?"
   # 3 Dec: every recording started with EMPTY bins, so all models learned "a pill in a bin + arm
   # at rest = the job is done" and did not start the 2nd pick (ACT: 2 of 16 starts with a pill in
   # a bin, 16 of 16 without). true = while the arm is at rest the model sees the bins as they look

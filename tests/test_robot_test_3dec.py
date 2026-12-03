@@ -47,11 +47,15 @@ def test_runtime_switches_the_patch_off_when_the_arm_leaves_rest():
     rt._tracker = PhaseTracker(PhaseConfig(), rest_joints=[0, 0, 0, 0, 0], rest_gripper=2.6)
     obs = {f"{j}.pos": 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")}
     obs["gripper.pos"] = 2.6
+    rt.robot._patch_on = True
     rt._on_observation(obs, 0.0)
     assert Robot.on is None                              # still at rest: the patch stays on
-    obs["shoulder_lift.pos"] = 60.0                       # the arm goes out to the board
+    obs["shoulder_lift.pos"] = 60.0                       # the arm goes out to the board (REACH)
     for t in range(10):
         rt._on_observation(obs, 0.1 * t + 0.1)
+    assert Robot.on is None                              # 3 Dec: still hidden while it reaches
+    rt._tracker.phase = "RELEASE"                         # the pill is let go over the bin
+    rt._on_observation(obs, 2.0)
     assert Robot.on is False
 
 
@@ -170,4 +174,108 @@ def test_split_request_you_decide_moves_all_four():
     agent.handle("You decide.")
     got = sorted((c, b) for c, h, b in arm.moves)
     assert got == [("blue", 1), ("blue", 2), ("red", 1), ("red", 2)]
+    agent.close()
+
+
+# ================================================= 5. 3 Dec afternoon: half of a combined task ===
+def test_plugin_hides_only_the_pill_discs():
+    from lerobot_robot_so101_target import SO101Target
+    robot = SO101Target.__new__(SO101Target)
+    robot._patch, robot._patch_on = None, False
+    live = np.full((48, 64, 3), 100, np.uint8)
+    ref = np.full((48, 64, 3), 7, np.uint8)
+    robot.set_patch("camera1", [[0, 0, 30, 30]], ref)
+    robot.set_patch_discs([(10, 10, 3)])
+    robot.show_empty_bins(True)                           # rest / reach / grasp: the whole boxes
+    obs = {"camera1": live}
+    robot._apply_patch(obs)
+    assert obs["camera1"][25, 25, 0] == 7
+    robot.show_empty_bins(True, discs_only=True)          # carrying: only the pill discs
+    obs = {"camera1": live}
+    robot._apply_patch(obs)
+    assert obs["camera1"][10, 10, 0] == 7                 # the pill disc is the empty bin now
+    assert obs["camera1"][25, 25, 0] == 100               # the rest of the bin box (the arm) stays
+
+
+def test_a_missed_pill_does_not_drop_the_rest_and_is_tried_again_at_the_end():
+    from robot.body.sim import SimArm
+    agent, arm, voice, eyes, llm = make(["red", "blue", "red", ""],
+                                        [plan(("top left", 1), ("top right", 1), ("bottom left", 2))])
+    arm.fail_holes = {"top left": 2}                      # the first 2 tries of top left miss
+    real = arm.move
+
+    def move(color, hole, bin_):
+        if arm.fail_holes.get(hole, 0) > 0:
+            arm.fail_holes[hole] -= 1
+            arm.moves.append((color, hole, bin_))
+            return 0                                      # the arm ran, the pill is still there
+        return real(color, hole, bin_)
+    arm.move = move
+    agent.handle("put the red pills and the blue pill away: top left and top right to bin 1, bottom left to bin 2")
+    said = " ".join(voice.lines)
+    assert "I go on with the others and try it again at the end." in said
+    assert arm.moves[-1] == ("red", "top left", 1)        # tried again at the end - and done
+    assert voice.lines[-1] == "All done."
+    agent.close()
+
+
+def test_shall_i_try_again_yes_tries_again():
+    agent, arm, voice, eyes, llm = make(["red", "", "", ""], [plan(("top left", 1))])
+    real = arm.move
+    fails = {"n": 4}
+
+    def move(color, hole, bin_):
+        if fails["n"] > 0:
+            fails["n"] -= 1
+            arm.moves.append((color, hole, bin_))
+            return 0                                      # the arm ran, the pill is still there
+        return real(color, hole, bin_)
+    arm.move = move
+    agent.handle("put the red pill in bin 1")
+    assert voice.lines[-1].endswith("Shall I try again?")
+    agent.handle("Yes, try again.")
+    assert "Done. The red pill is in bin 1." in voice.lines
+    agent.close()
+
+
+# ===================================================== 6. intuitive: propose instead of "which bin?" ===
+def test_sort_by_colour_is_proposed_and_yes_runs_it():
+    agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"],
+                                        [reply("ask", "Into which bins should I sort them?")])
+    agent.handle("Sort the pills by colour.")
+    assert voice.lines[-1] == "Shall I put the two red pills in bin 1 and the two blue pills in bin 2?"
+    assert not arm.moves
+    agent.handle("Yes.")
+    assert sorted((c, b) for c, h, b in arm.moves) == [("blue", 2), ("blue", 2), ("red", 1), ("red", 1)]
+    agent.close()
+
+
+def test_clean_up_is_proposed_into_bin_1_and_no_does_nothing():
+    agent, arm, voice, eyes, llm = make(["red", "", "blue", ""], [reply("ask", "Which bin should I use?")])
+    agent.handle("Clean up the holder.")
+    assert voice.lines[-1] == "Shall I put the red pill in bin 1 and the blue pill in bin 1?"
+    agent.handle("No.")
+    assert not arm.moves
+    agent.close()
+
+
+def test_llm_choosing_a_bin_itself_becomes_a_proposal():
+    agent, arm, voice, eyes, llm = make(["red", "blue", "", ""], [plan(("top left", 1), ("top right", 2))])
+    agent.handle("Put the pills away.")
+    assert voice.lines[-1] == "Shall I put the red pill in bin 1 and the blue pill in bin 2?"
+    assert not arm.moves
+    agent.close()
+
+
+def test_tidy_up_proposes_every_pill_even_if_the_llm_left_some_out():
+    agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"], [plan(("top left", 1), ("bottom left", 1))])
+    agent.handle("Can you tidy up the holder?")
+    assert voice.lines[-1] == "Shall I put the two red pills in bin 1 and the two blue pills in bin 1?"
+    agent.close()
+
+
+def test_sure_with_nothing_open_is_just_acknowledged():
+    agent, arm, voice, eyes, llm = make(["red", "", "", ""], [])
+    agent.handle("Sure.")
+    assert voice.lines == ["Okay."] and not arm.moves and not llm.users
     agent.close()

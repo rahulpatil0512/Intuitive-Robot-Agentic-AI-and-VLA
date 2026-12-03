@@ -292,6 +292,24 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
         progress("Arm", "ok", f"{t.get('total_load_s')} s - model {runtime.policy_name}"
                  + (" (MOCK arm)" if mock else ""))
         eyes = Eyes(cfg, vlm, frame_source=overhead_frame(cfg, runtime))
+
+        def pills_in_bins():
+            """The pills lying in the bins now: a fresh look at the newest picture (the arm is at rest,
+            the bins are free) + the live scene. A pill the previous move just dropped is in the
+            fresh look even before the live scene has settled (0.8 s)."""
+            spots = []
+            try:
+                spots += eyes.find_spots(overhead_frame(cfg, runtime)())
+            except Exception:  # noqa: BLE001
+                log.exception("fresh look for the bin patch failed")
+            live = getattr(eyes, "live", None)
+            if live is not None:
+                sc = live.scene(timeout=0.0)
+                if sc.spots_known:
+                    spots += sc.spots
+            pad = int(eyes.map.radius()) + 6      # the pill + its shadow
+            return [(s.x, s.y, s.r + pad) for s in spots if s.where.startswith("bin")]
+        runtime.patch_regions = pills_in_bins
         if not eyes.ready:
             raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
         arm = PersistentArm(cfg, runtime)

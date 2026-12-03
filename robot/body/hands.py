@@ -35,6 +35,10 @@ class Hands:
         self.cfg, self.eyes, self.arm, self.voice = cfg, eyes, arm, voice
         self.opts = cfg.get("agent", {})
         self.retries = int(cfg["vla"].get("retries", 1))
+        # a pill that was missed (after its quick retry) is tried once more after the other pills
+        # of the task, instead of dropping the rest of the task (3 Dec: "it only completes half")
+        self.retry_later = bool(cfg["vla"].get("retry_later", True))
+        self.on_gave_up: Optional[Callable[[List[Dict[str, Any]]], None]] = None   # agent: "try again?"
         self.log_event = log_event
         self.on_step_done: Optional[Callable[[Dict[str, Any]], None]] = None
         self.pending: List[Dict[str, Any]] = []
@@ -271,12 +275,40 @@ class Hands:
             self._maybe_all_done(step, result)
 
     def _maybe_all_done(self, step: Dict[str, Any], result: Dict[str, Any]) -> None:
+        """The task's last step is finished: "All done.", or a short summary + "Shall I try again?"."""
         task = self.tasks.get(step["task"])
-        if task is None or step["of"] <= 1 or result.get("outcome") != "done":
+        if task is None or step["of"] <= 1:
             return
-        res = task["results"]
-        if len(res) == len(task["steps"]) and all(r.get("outcome") == "done" for r in res):
+        with self._cond:
+            if any(p.get("task") == step["task"] for p in self.pending):
+                return                                    # more of this task is waiting (a late retry)
+        last = {}
+        for r in task["results"]:
+            last[r.get("id")] = r                         # a late retry replaces the first result
+        if len(last) < len(task["steps"]):
+            return
+        outs = [r.get("outcome") for r in last.values()]
+        if any(o in ("estop", "cancelled", "requeued") for o in outs):
+            return
+        if all(o == "done" for o in outs):
             self._say("All done.")
+            return
+        missed = [r for r in last.values() if r.get("outcome") == "missed"]
+        n_ok = sum(1 for o in outs if o in ("done", "dropped?"))
+        if missed:
+            self._say(f"I moved {n_ok} of {len(outs)} pills.")
+            self._gave_up([{k: r[k] for k in ("hole", "bin", "color") if k in r} for r in missed])
+
+    def _gave_up(self, steps: List[Dict[str, Any]]) -> None:
+        names = " and ".join(f"the {s.get('color') or ''} pill in the {s['hole']} hole".replace("the  pill", "the pill")
+                             for s in steps)
+        self._say(f"{names[0].upper()}{names[1:]} is still there. Please check it stands straight in its hole. "
+                  "Shall I try again?")
+        if self.on_gave_up is not None:
+            try:
+                self.on_gave_up([{k: s[k] for k in ("hole", "bin", "color") if k in s} for s in steps])
+            except Exception:  # noqa: BLE001
+                log.exception("on_gave_up failed")
 
     # -------------------------------------------------------------- step ---
     def _still_there(self, step: Dict[str, Any]) -> Optional[str]:
@@ -404,17 +436,24 @@ class Hands:
         elif out == "dropped?":
             self._say(f"The {color} pill left its hole, but I cannot see it in bin {s['bin']}. Please check.")
         elif out == "missed":
-            with self._cond:
-                dropped = len(self.pending)
-                self.pending.clear()
-            # stalled = the model never moved the arm off its rest pose (2 Dec: bottom right -> bin 2,
-            # 4th pick, both bins full: the model hesitated, the pill was fine)
-            why = (" My arm did not start for this pill. The table may look different from my training."
-                   if r.get("arm_outcome") == "stalled" else "")
-            self._say(f"I am sorry, I could not pick up the {color} pill from the {s['hole']} hole.{why} "
-                      + ("Ask me again, or start me with another arm model." if why else
-                         "Please check it, then ask me again.")
-                      + (" I dropped the waiting steps." if dropped else ""))
+            what = f"the {color} pill from the {s['hole']} hole"
+            # stalled = the model never moved the arm off its rest pose
+            fail = (f"My arm did not start for {what}." if r.get("arm_outcome") == "stalled"
+                    else f"I could not pick up {what}.")
+            if self.retry_later and not s.get("late_retry") and not self.stopped:
+                with self._cond:
+                    others = bool(self.pending)
+                    self.pending.append({**{k: v for k, v in s.items() if k not in ("cancel", "epoch")},
+                                         "late_retry": True, "queued": True})
+                    self._cond.notify_all()
+                self._say(fail + " " + ("I go on with the others and try it again at the end." if others
+                                        else "Let me try it once more."))
+            elif s.get("late_retry"):
+                self._say(fail.rstrip(".") + " again.")
+            else:
+                self._say(fail)
+            if s.get("of", 1) <= 1 and (s.get("late_retry") or not self.retry_later):
+                self._gave_up([s])                        # a one-pill task: ask at once
         elif out == "estop":
             if getattr(self.arm, "ready", lambda: None)():
                 say_safety(self.voice, "My arm is stopped. Say go home when it is safe.")

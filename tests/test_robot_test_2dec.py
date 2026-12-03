@@ -212,8 +212,8 @@ def test_hands_report_a_retry_that_did_not_start():
     r = h._run_step({"hole": "top left", "bin": 2, "color": "red", "id": 1, "task": 1, "n": 0, "of": 1})
     assert r["outcome"] == "missed" and arm.calls == 2
     assert said[0] == "I missed it. Let me try once more."
-    assert "did not start for this pill" in said[-1] and "top left" in said[-1]
-    assert "another arm model" in said[-1]
+    assert "My arm did not start for the red pill from the top left hole." in said[-1]
+    assert said[-1].endswith("Let me try it once more.")       # 3 Dec: tried again at the end
     agent.close()
 
 

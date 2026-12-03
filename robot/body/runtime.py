@@ -218,6 +218,9 @@ class VLARuntime:
         self.policy_used = ""
         self.policy_name = ""
         self.policy_type = ""                 # LeRobot policy type: smolvla, act, diffusion, pi05, ...
+        # () -> [(x, y, r)] of the pills lying in the bins (set by the app from the live eyes):
+        # only these are hidden from the model, so it still sees the arm over the bins
+        self.patch_regions: Optional[Callable[[], List[Tuple[int, int, int]]]] = None
         self.inference_kind = ""              # rtc | sync (runtime.inference: auto picks by policy type)
 
     # ------------------------------------------------------------- events --
@@ -437,8 +440,19 @@ class VLARuntime:
         joints = [float(obs[f"{j}.pos"]) for j in JOINTS]
         g = float(obs["gripper.pos"])
         tr.update(joints, g, now)
-        if getattr(self, "bin_patch", False) and tr.phase not in ("REST", "IDLE", ""):
-            self.robot.show_empty_bins(False)     # the arm left rest: the policy sees the real bins
+        if getattr(self, "bin_patch", False) and getattr(self.robot, "_patch_on", False) \
+                and tr.phase == "CARRY" and getattr(self, "_patch_mode", "") != "discs" \
+                and getattr(self, "_patch_discs_known", False):
+            # carrying: the arm comes over the bins - hide only the pills lying there, so the model
+            # still sees its own arm
+            self._patch_mode = "discs"
+            self.robot.show_empty_bins(True, discs_only=True)
+        if getattr(self, "bin_patch", False) and getattr(self.robot, "_patch_on", False) \
+                and tr.phase in ("RELEASE", "RETURN", "DONE"):
+            # the pill is let go: from now on the model sees the real bins (in the recordings the
+            # pill was in the bin from here on). Before this, pills in the bins made the model
+            # think "done": 3 Dec it turned back 1.9 s into the reach with 3 pills in the bins.
+            self.robot.show_empty_bins(False)
         trace = self._trace
         if trace is not None and len(trace) < 30 * 600:
             act = getattr(self.robot, "last_action", None) or {}
@@ -576,7 +590,19 @@ class VLARuntime:
             self._trace = [] if rc.get("trace", True) else None
             self._tracker = tracker
         if getattr(self, "bin_patch", False) and not continuing:
-            self.robot.show_empty_bins(True)      # until the arm leaves its rest pose (new tracker: REST)
+            regions = None
+            if self.patch_regions is not None:
+                try:
+                    regions = self.patch_regions()    # the pills in the bins now (live eyes)
+                except Exception:  # noqa: BLE001
+                    log.exception("patch regions failed")
+            if hasattr(self.robot, "set_patch_discs"):
+                self.robot.set_patch_discs(regions)  # None = keep the whole bin boxes also while carrying
+            self._patch_discs_known = regions is not None
+            self._patch_mode = "boxes"
+            # rest, reach, grasp: the whole bins look empty (the arm is far from them); measured 3 Dec:
+            # ACT turned back mid-reach in 10 of 16 recorded frames with a pill in a bin, 0 of 16 hidden
+            self.robot.show_empty_bins(True)
         self.state.update(state="moving", step=i + 1, of=n, phase=tracker.phase, target=f"{hole} -> bin {bin_}")
         t0 = time.monotonic()
         if not continuing and not self._start_segment():

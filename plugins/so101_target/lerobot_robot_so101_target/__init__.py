@@ -141,8 +141,17 @@ class SO101Target(SOFollower):
         """reference: RGB picture of the empty table; boxes: [x1, y1, x2, y2] areas to replace."""
         self._patch = {"camera": camera, "boxes": [[int(v) for v in b] for b in boxes], "ref": reference}
 
-    def show_empty_bins(self, on: bool) -> None:
+    def set_patch_discs(self, discs) -> None:
+        """[(x, y, r)]: replace only these discs (the pills lying in the bins); None = the whole boxes."""
+        if self._patch is not None:
+            self._patch["discs"] = None if discs is None else [(int(x), int(y), int(r)) for x, y, r in discs]
+
+    def show_empty_bins(self, on: bool, discs_only: bool = False) -> None:
+        """on: the policy sees the bins empty. discs_only: only the pill discs are replaced (the arm
+        over the bins stays visible); else the whole bin boxes."""
         self._patch_on = bool(on) and self._patch is not None
+        if self._patch is not None:
+            self._patch["discs_only"] = bool(discs_only)
 
     def _apply_patch(self, obs: Dict[str, Any]) -> None:
         p = self._patch
@@ -155,6 +164,17 @@ class SO101Target(SOFollower):
             ref = p["ref"] = cv2.resize(ref, (img.shape[1], img.shape[0]))
         out = img.copy()
         h, w = img.shape[:2]
+        discs = p.get("discs") if p.get("discs_only") else None
+        if discs is not None:
+            if discs:
+                import numpy as np
+                yy, xx = np.ogrid[:h, :w]
+                mask = np.zeros((h, w), bool)
+                for x, y, r in discs:
+                    mask |= (xx - x) ** 2 + (yy - y) ** 2 <= r * r
+                out[mask] = ref[mask]
+                obs[p["camera"]] = out
+            return
         for x1, y1, x2, y2 in p["boxes"]:
             xa, xb = max(0, min(x1, x2)), min(w, max(x1, x2))
             ya, yb = max(0, min(y1, y2)), min(h, max(y1, y2))

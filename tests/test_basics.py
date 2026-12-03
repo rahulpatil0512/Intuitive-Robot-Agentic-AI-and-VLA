@@ -193,9 +193,14 @@ def test_agent_retry_then_give_up():
     agent, arm, mouth, _ = make_agent(["red", "", "", ""], fail_times=1)
     agent.handle("put the red pill in bin 1")
     assert len(arm.moves) == 2 and "Done. The red pill is in bin 1." in mouth.lines
-    agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], fail_times=5)
+    # 3 Dec: a missed pill no longer drops the rest of the task. Each pill: 2 tries now, then the
+    # others, then 2 more tries at the end; then a summary and "Shall I try again?"
+    agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], fail_times=99)
     agent.handle("put the red pill and the blue pill in bin 1")
-    assert len(arm.moves) == 2 and "could not pick up the red pill" in mouth.lines[-1]
+    assert len(arm.moves) == 8
+    assert "I go on with the others and try it again at the end." in " ".join(mouth.lines)
+    assert "I moved 0 of 2 pills." in mouth.lines
+    assert mouth.lines[-1].endswith("Shall I try again?") and "red pill in the top left hole" in mouth.lines[-1]
 
 
 def test_agent_disagreement_never_moves():
@@ -528,7 +533,7 @@ def test_llm_must_not_guess_a_bin():
                    plan(("bottom left", 2))])
     agent, arm, mouth, _ = make_agent(["", "", "green", ""], llm=llm)
     agent.handle("put green bottom left")
-    assert not arm.moves and mouth.lines[-1] == "Into which bin, 1 or 2?"
-    assert "did not say bin 1" in llm.users[1]
-    agent.handle("2")
+    # 3 Dec (intuitive): never moved without a bin from the person - the robot proposes one
+    assert not arm.moves and mouth.lines[-1] == "Shall I put the green pill in bin 1?"
+    agent.handle("2")                                       # the person names another bin
     assert arm.moves == [("green", "bottom left", 2)]

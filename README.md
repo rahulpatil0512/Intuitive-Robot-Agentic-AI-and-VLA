@@ -76,6 +76,10 @@ A window opens:
 | "After this, the green one to bin 1." (while it moves) | queues it |
 | "No, put the blue one in bin 1." / "Skip the blue one." / "Do the red one first." | changes the waiting steps |
 | "Don't put the top left pill in bin 1." | leaves it |
+| "Sort the pills by colour." / "Tidy up the holder." (no bin said) | proposes a plan: "Shall I put the two red pills in bin 1 and the two blue pills in bin 2?" - "yes" runs it, "no, bin 2" changes it |
+| "Your choice." / "You decide." / "The bottom left one." (after "which one?") | completes the WHOLE request you made |
+| (a pill it cannot grasp) | tries once more, goes on with the other pills, tries it again at the end, then: "Shall I try again?" |
+| "Continue." after Stop + "Go home" | finishes what the stop interrupted |
 | "Put the yellow pill in bin 2." (it lies on the table or in a bin) | "I see the yellow pill on the table near bin 2, but I can only pick pills from the holder." |
 | **"Stop"** (anywhere in a sentence) / **Esc** / the STOP button | the arm stops at once and holds its position |
 | "Wait" / "Continue" | pauses after the current pill / goes on |
