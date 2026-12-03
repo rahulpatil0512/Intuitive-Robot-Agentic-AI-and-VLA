@@ -24,6 +24,38 @@ from robot.body.target import target_vector
 STATE, ACTION = "observation.state", "action"
 
 
+def _predict(policy, cfg, batch):
+    """One action chunk from one observation, for any policy type (normalised units).
+    Diffusion Policy wants n_obs_steps pictures in a row: the same one repeated, exactly what
+    LeRobot does at the first step on the robot."""
+    import torch
+    n_obs = int(getattr(cfg, "n_obs_steps", 1) or 1)
+    if getattr(cfg, "type", "") == "diffusion" and n_obs > 1:
+        batch = dict(batch)
+        for k, v in list(batch.items()):
+            if k.startswith("observation.") and torch.is_tensor(v):
+                batch[k] = v.unsqueeze(1).repeat(1, n_obs, *([1] * (v.ndim - 1)))
+    with torch.no_grad():
+        return policy.predict_action_chunk(batch)[0].float().cpu()
+
+
+def _unnormalise(cfg, stats, pred):
+    """Predicted actions back to joint units (MEAN_STD: smolVLA, ACT; MIN_MAX: Diffusion)."""
+    import numpy as np
+    import torch
+    mode = str((getattr(cfg, "normalization_mapping", {}) or {}).get("ACTION", "MEAN_STD"))
+    mode = getattr(mode, "value", mode).split(".")[-1].upper()
+    d = pred.shape[-1]
+
+    def t(name):
+        return torch.as_tensor(np.asarray(stats[name]), dtype=torch.float32).reshape(-1)[:d]
+    if "MIN_MAX" in mode and "min" in stats and "max" in stats:
+        return (pred + 1) / 2 * (t("max") - t("min")) + t("min")
+    if "IDENTITY" in mode:
+        return pred
+    return pred * t("std") + t("mean")
+
+
 def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[str], n_bins: int,
               episodes: int = 16, device: str = "cuda", overrides: Dict[str, Any] = None) -> Dict[str, Any]:
     import numpy as np
@@ -86,8 +118,7 @@ def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[s
                 batch = pre(batch)
                 policy.reset()
                 torch.manual_seed(0)                   # same noise for every target
-                with torch.no_grad():
-                    pred = policy.predict_action_chunk(batch)[0].float().cpu()
+                pred = _predict(policy, cfg, batch)
                 gt = batch[ACTION][0].float().cpu()
                 n = min(len(pred), len(gt))
                 errors[t] = float(((pred[:n] - gt[:n]) ** 2).mean())
@@ -105,7 +136,8 @@ def run_check(policy_path: Path, dataset_root: Path, repo_id: str, holes: List[s
 
 
 def start_check(policy_path: Path, dataset_root: Path, repo_id: str, episodes: int = 16, seeds: int = 8,
-                device: str = "cuda", leave: float = 20.0, num_steps: int = 0) -> Dict[str, Any]:
+                device: str = "cuda", leave: float = 20.0, num_steps: int = 0,
+                overrides: Dict[str, Any] = None) -> Dict[str, Any]:
     """Phase 5: does the model START moving when the arm is at rest and a target is set?
 
     Input: the FIRST frame of recorded episodes (arm at rest, its true target), like the robot
@@ -131,16 +163,18 @@ def start_check(policy_path: Path, dataset_root: Path, repo_id: str, episodes: i
     cfg.device = device
     if num_steps and hasattr(cfg, "num_steps"):
         cfg.num_steps = num_steps
+    for k, v in (overrides or {}).items():
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
     policy = get_policy_class(cfg.type).from_pretrained(str(policy_path), config=cfg).to(device).eval()
     pre, _post = make_pre_post_processors(cfg, pretrained_path=str(policy_path),
                                           preprocessor_overrides={"device_processor": {"device": device}})
-    mean = std = None
+    act_stats = None
     for step in getattr(pre, "steps", []):        # the action statistics: back to joint units
         stats = getattr(step, "stats", None) or {}
-        if ACTION in stats and "mean" in stats[ACTION] and "std" in stats[ACTION]:
-            mean = torch.as_tensor(np.asarray(stats[ACTION]["mean"]), dtype=torch.float32).reshape(-1)
-            std = torch.as_tensor(np.asarray(stats[ACTION]["std"]), dtype=torch.float32).reshape(-1)
-    if mean is None:
+        if ACTION in stats and ("mean" in stats[ACTION] or "min" in stats[ACTION]):
+            act_stats = stats[ACTION]
+    if act_stats is None:
         raise ValueError("No action statistics in the model's preprocessor.")
     ds = LeRobotDataset(repo_id, root=dataset_root)
     fps = float(ds.meta.fps)
@@ -155,9 +189,8 @@ def start_check(policy_path: Path, dataset_root: Path, repo_id: str, episodes: i
         for seed in range(seeds):
             policy.reset()
             torch.manual_seed(seed)
-            with torch.no_grad():
-                pred = policy.predict_action_chunk(batch)[0].float().cpu()
-            a = pred[:, :mean.numel()] * std + mean                     # joint units
+            pred = _predict(policy, cfg, batch)
+            a = _unnormalise(cfg, act_stats, pred)                      # joint units
             change = (a[:, :5] - a[0, :5]).abs().max(dim=1).values
             moved = change > leave
             sizes.append(float(change.max()))
@@ -199,7 +232,7 @@ def _label(path: Path) -> str:
     """outputs/train/<run>/checkpoints/<step>/pretrained_model -> '<run> <step>'"""
     parts = Path(path).parts
     if len(parts) >= 4 and parts[-3] == "checkpoints":
-        return f"{parts[-4].replace('smolvla_intuitive_pills_48_', '')} {parts[-2]}"
+        return f"{parts[-4].replace('intuitive_pills_48_', '')} {parts[-2]}"
     return Path(path).name
 
 
@@ -214,7 +247,13 @@ def compare_from_config(cfg: Dict[str, Any], items: List[str], episodes: int = 1
     if not items:
         now = lr.find_policy()
         name = str((cfg.get("trim") or {}).get("name") or f"{cfg['dataset']['name']}_trim")
-        items = ([str(now)] if now else []) + [f"outputs/train/smolvla_{name}"]
+        # every policy trained on the trimmed data (smolvla, act, diffusion, ...): its LAST checkpoint
+        items = [str(now)] if now else []
+        for pol in (cfg["training"].get("policies") or {}):
+            run = resolve(f"outputs/train/{pol}_{name}")
+            last = LeRobot._last_checkpoint(run)
+            if last is not None and str(last) != str(now):
+                items.append(str(last))
     policies = expand_policies(items)
     if not policies:
         print("[ERROR] No models found.")
@@ -237,9 +276,13 @@ def compare_from_config(cfg: Dict[str, Any], items: List[str], episodes: int = 1
     rows = []
     for p in policies:
         print(f"  {_label(p)} ...", flush=True)
+        # the same settings as on the robot: flow steps + runtime.policy_overrides_by_type (Diffusion: DDIM 10)
+        ptype = json.loads((p / "config.json").read_text(encoding="utf-8")).get("type", "")
+        ov = {**({"num_steps": num_steps} if num_steps else {}),
+              **(((cfg.get("runtime") or {}).get("policy_overrides_by_type") or {}).get(ptype) or {})}
         r = run_check(p, acc_root, acc_repo, list(cfg["scene"]["holes"]), int(cfg["scene"]["bins"]),
-                      episodes=episodes, device=device, overrides={"num_steps": num_steps} if num_steps else None)
-        s = start_check(p, src_root, src_repo, device=device, num_steps=num_steps)
+                      episodes=episodes, device=device, overrides=ov or None)
+        s = start_check(p, src_root, src_repo, device=device, num_steps=num_steps, overrides=ov or None)
         rows.append({"model": _label(p), "path": str(p), "accuracy": r["accuracy"], "tries": r["tries"],
                      "target_effect": r["target_effect"], "start_share": s["share"], "start_go": s["go"],
                      "start_draws": s["draws"], "wait_chunks": s["expected_wait_chunks"],

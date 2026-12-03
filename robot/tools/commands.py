@@ -279,11 +279,11 @@ def cmd_models(cfg) -> int:
     if not models:
         print("No trained model found in", cfg["training"].get("output_dir", "outputs/train"))
         return 1
-    print(f"{'':2}{'model':<58}{'runs':<6}{'MB':>6}  note")
+    print(f"{'':2}{'model':<64}{'runs':<6}{'MB':>6}  note")
     for m in models:
         mark = "*" if m.default else " "
         note = m.why_not if not m.usable else ("trimmed data, starts at once" if m.trimmed else "waits at rest first")
-        print(f"{mark} {m.label:<58}{m.inference:<6}{m.size_mb:>6.0f}  {note}")
+        print(f"{mark} {m.label:<64}{m.inference:<6}{m.size_mb:>6.0f}  {note}")
         print(f"    {m.path}")
     print("\n* = default (vla.policy_path). Pick another one on the app's start screen, or:\n"
           "  start_robot.bat --policy <path>")

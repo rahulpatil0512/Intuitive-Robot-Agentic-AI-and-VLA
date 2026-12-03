@@ -397,10 +397,13 @@ class Hands:
             with self._cond:
                 dropped = len(self.pending)
                 self.pending.clear()
-            why = (" My arm did not start again. Maybe the pill moved in its hole."
+            # stalled = the model never moved the arm off its rest pose (2 Dec: bottom right -> bin 2,
+            # 4th pick, both bins full: the model hesitated, the pill was fine)
+            why = (" My arm did not start for this pill. The table may look different from my training."
                    if r.get("arm_outcome") == "stalled" else "")
             self._say(f"I am sorry, I could not pick up the {color} pill from the {s['hole']} hole.{why} "
-                      "Please check it, then ask me again."
+                      + ("Ask me again, or start me with another arm model." if why else
+                         "Please check it, then ask me again.")
                       + (" I dropped the waiting steps." if dropped else ""))
         elif out == "estop":
             if getattr(self.arm, "ready", lambda: None)():

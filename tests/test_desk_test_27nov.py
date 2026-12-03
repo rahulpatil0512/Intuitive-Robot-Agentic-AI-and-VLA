@@ -173,7 +173,7 @@ def test_compare_finds_every_checkpoint_in_step_order(tmp_path):
     got = expand_policies([str(run), str(single), str(tmp_path / "nothing")])
     assert [p.parent.name for p in got[:3]] == ["005000", "010000", "020000"]   # 'last' skipped
     assert got[3] == single and len(got) == 4
-    assert _label(got[0]) == "target_trim2 005000"
+    assert _label(got[0]) == "smolvla_target_trim2 005000"
 
 
 def test_messages_name_the_v2_env():
