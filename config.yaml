@@ -150,7 +150,11 @@ vla:
     rest_gripper: 2.6  # ABSOLUTE gripper value at rest. Not the connect pose: with the torque
                        # off the real gripper reads ~12 there (robot test 2026-11-24)
     far: 50            # degrees: the arm really went out to the board (holes are 100+ away)
-    still_deg: 1.5     # every joint moved less than this = the arm stands still
+    still_deg: 3.0     # every joint moved less than this = the arm stands still (7 Dec: 1.5 never
+                       # counted a hovering arm as still - its tremor is ~1.5 deg)
+    home_loose: 20     # after the release: within this of rest for hold_s = home; the last degrees
+                       # are driven smoothly (ACT parks 9-16 deg off rest; it used to wait 25 s)
+    bin_side_pan: 25   # a release counts only with the shoulder pan this far towards the bins
 
 # ------------------------------------------- persistent runtime (env robot_v2) --
 # Used with LeRobot 0.7+ (env robot_v2). Env gpu (LeRobot 0.6.2) keeps the v1 way.
@@ -187,7 +191,9 @@ runtime:
   # into an emptied hole); instead it goes home smoothly and the next pill follows.
   stall_leave_s: 8        # still at rest after this -> restart the policy (no reload)
   stall_retries: 2        # such restarts per move, then report "stalled"
-  stall_still_s: 15       # arm away from rest and not moving for this long -> home, "stuck"
+  stall_still_s: 6        # arm away from rest and not moving for this long -> home, "stuck", try again
+                          # (7 Dec: it hovered 26 s over the pill; in the 48 recordings the arm never
+                          # stood still longer than 2.7 s away from rest)
   return_limit_s: 25      # pill released but not back home after this -> smooth return home
   move_limit_s: 90        # pick not finished this long after leaving rest -> home, "timeout"
   continue_after_failed_step: true   # after stuck/timeout/stalled (arm safely home): next pill
@@ -300,7 +306,10 @@ live:
                           # (7 Dec: a pill lying ON the holder changes ~2 %, a hand most of it)
   after_move_quiet_s: 3   # changes this soon after the arm moved were made by the robot: not announced
   announce: true          # say scene changes ("I can see a red pill in the top left hole now")
-  announce_delay_s: 1.5   # wait until the table is calm this long, then one sentence for everything
+  announce_delay_s: 3.0   # wait until the table is calm this long, then one sentence for everything
+                          # (7 Dec: 1.5 s announced hands moving pills around, every second)
+  announce_gone: false    # also say "... is gone" / "bin 2 is empty now" (false: the person did it)
+  announce_gap_s: 8       # at most one scene sentence this often
   wrist: false            # also show the wrist camera (key w in the window toggles it)
   zoom: 3                 # holder close-up in the window (0 = off)
   sim_move_s: 3           # chat --sim: how long a pretend move takes

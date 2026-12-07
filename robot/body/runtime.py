@@ -686,6 +686,15 @@ class VLARuntime:
                 res.outcome, res.note = "error", problem
                 self.needs_home = tracker.left_rest and not tracker.done
                 break
+            if tracker.done and tracker.last_away > self.phase_cfg.back:
+                # home within home_loose: drive the last degrees to the exact rest pose (3 s), so the
+                # next pick starts where every recording started
+                self._emit("finish_home", step=i + 1, phase=tracker.phase)
+                self._end_segment()
+                if not self._home_inline():
+                    res.outcome, res.note = "needs_home", "the last bit home failed"
+                    self.needs_home = True
+                    break
             if tracker.done:
                 res.outcome = "done"
                 if tracker.release_missing and tracker.pill_held() is False:

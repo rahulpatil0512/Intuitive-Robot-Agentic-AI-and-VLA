@@ -82,6 +82,7 @@ def test_robot_move_into_a_bin_is_seen_but_not_announced():
 
 def test_announces_a_pill_put_on_the_table_by_hand():
     cfg, table, eyes = setup({"top left": "red"})
+    cfg["live"].update(announce_gone=True, announce_gap_s=0)     # the "gone" sentences on (off by default)
     live = LivePerception(eyes, table, cfg)
     mouth = Mouth()
     ann = Announcer(cfg, live, mouth)
@@ -94,6 +95,21 @@ def test_announces_a_pill_put_on_the_table_by_hand():
     table.clear_outside()
     c.run(15)
     assert mouth.lines[1].startswith("The green pill on the table") and mouth.lines[1].endswith("is gone.")
+
+
+def test_by_default_pills_taken_away_are_not_announced():
+    """7 Dec: hands moving pills around made it talk every second ("... is gone", "bin 2 is empty now")."""
+    cfg, table, eyes = setup({"top left": "red"})
+    live = LivePerception(eyes, table, cfg)
+    mouth = Mouth()
+    ann = Announcer(cfg, live, mouth)
+    c = Clock(live, table, ann).run(6)
+    table.drop("green")
+    c.run(40)
+    assert len(mouth.lines) == 1
+    table.clear_outside()
+    c.run(120)
+    assert len(mouth.lines) == 1
 
 
 def test_pill_already_on_the_table_at_the_start_is_not_news():

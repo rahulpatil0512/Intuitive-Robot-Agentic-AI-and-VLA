@@ -365,7 +365,8 @@ def test_go_home_after_a_stop():
     s.submit("stop")
     assert agent.hands.wait_idle(5) and agent.hands.stopped
     s.submit("go home")
-    assert wait_for(lambda: "I am back in my rest pose." in voice.lines)
+    # 7 Dec: after a stop it reminds the person that "continue" finishes the interrupted pick
+    assert wait_for(lambda: any(l.startswith(("I am back in my rest pose.", "I'm back.")) for l in voice.lines))
     assert arm.homes == 1 and not agent.hands.stopped and agent.arm.ready() is None
     s.close()
     agent.close()

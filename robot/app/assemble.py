@@ -193,7 +193,8 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
 
     def can_speak() -> bool:               # never while busy, moving or while the person talks
         talking = isinstance(agent.voice, Mouth) and agent.voice.busy()
-        return (not agent.busy and not busy() and not talking
+        # 7 Dec: also not while a task is under way (between two picks the arm rests for a moment)
+        return (not agent.busy and not busy() and not talking and not agent.hands.busy()
                 and not (ears is not None and getattr(ears(), "active", False)))
 
     mouth = isinstance(agent.voice, Mouth)

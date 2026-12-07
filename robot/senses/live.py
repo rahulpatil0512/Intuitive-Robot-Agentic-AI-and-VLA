@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 def live_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     defaults = {"enabled": True, "window": True, "view_fps": 15, "detect_hz": 10, "stable_frames": 8,
                 "color_share": 0.7, "cover_diff": 25, "after_move_quiet_s": 3.0, "announce": True,
-                "announce_delay_s": 1.5, "wrist": False, "zoom": 3, "sim_move_s": 3.0,
+                "announce_delay_s": 3.0, "announce_gone": False, "announce_gap_s": 8.0, "wrist": False, "zoom": 3, "sim_move_s": 3.0,
                 "window_backend": "auto"}
     return {**defaults, **dict(cfg.get("live") or {})}
 
@@ -502,7 +502,7 @@ def describe_change(before: Dict[str, Optional[str]], after: Dict[str, Optional[
 
 
 def describe_spot_change(before: Dict[Tuple[str, str], int], after: Dict[Tuple[str, str], int],
-                         places: Optional[Dict[Tuple[str, str], str]] = None) -> str:
+                         places: Optional[Dict[Tuple[str, str], str]] = None, gone_too: bool = True) -> str:
     """One short sentence for pills that appeared or went OUTSIDE the holder (bins, table).
     places: (where, colour) -> 'on the table near bin 2' (from the newest picture)."""
     places = places or {}
@@ -524,6 +524,8 @@ def describe_spot_change(before: Dict[Tuple[str, str], int], after: Dict[Tuple[s
         parts.append("I can see " + _join(seen) + " now.")
         # 7 Dec: no "I can only pick pills from the holder." after every pill on the table (it repeated
         # itself); the robot says what it can do when the person asks it to move such a pill
+    if not gone_too:
+        gone = []                       # 7 Dec: "... is gone" / "bin 2 is empty now" was mostly hands
     emptied = sorted({k[0] for k in gone if k[0].startswith("bin")
                       and not any(v for kk, v in after.items() if kk[0] == k[0])})
     for where in emptied:
@@ -548,6 +550,9 @@ class Announcer:
         lc = live_cfg(cfg)
         self.enabled = bool(lc["announce"])
         self.delay = float(lc["announce_delay_s"])
+        self.gone_too = bool(lc.get("announce_gone", False))
+        self.gap = float(lc.get("announce_gap_s", 8.0))
+        self.last_said_t = -1e9
         self.live, self.voice = live, voice
         self.can_speak = can_speak or (lambda: True)
         self.on_said = on_said
@@ -605,15 +610,19 @@ class Announcer:
                 self.told_spots = self._spots()[0]
             if not self.pending or now - self.last_event < self.delay or self.live.paused:
                 return ""
+            if now - self.last_said_t < self.gap:
+                return ""                        # not a running commentary: one sentence, then quiet
             if not self.enabled or not self.can_speak():
                 return ""
             state, unsure = self._state()
             spots, places = self._spots()
             text = " ".join(t for t in (describe_change(self.told, state, unsure),
-                                        describe_spot_change(self.told_spots or {}, spots or {}, places)
+                                        describe_spot_change(self.told_spots or {}, spots or {}, places,
+                                                             gone_too=self.gone_too)
                                         if spots is not None and self.told_spots is not None else "") if t)
             self.told, self.told_spots, self.pending = state, spots, False
         if text:
+            self.last_said_t = now
             self.said.append(text)
             if self.log_event is not None:
                 self.log_event("announce", {"said": text})

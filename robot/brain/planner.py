@@ -648,8 +648,11 @@ def check_plan(plan: Plan, view: View, text: str, recent_user: Optional[List[str
             want, excl = said_colors(sentence)
     t = task_text(text)
     pinned: Dict[str, set] = {}
+    counted = said_counts(text)
     for c, n in _COLOR_TO_BIN.findall(t):
-        if canon_color(c):
+        # "one blue pill in bin 2 ..." is a count, not "the blue ones belong in bin 2" (7 Dec: it
+        # rejected a correct split plan for "one red and one blue in bin 2 and the other two in bin 1")
+        if canon_color(c) and not counted.get(canon_color(c)):
             pinned.setdefault(canon_color(c), set()).add(_NUM[n])
     no_holes = set(negated_holes(text, view.holes))
     for s in plan.steps:
@@ -742,7 +745,7 @@ _PILL_NOUN = r"(?:pill|pills|one|ones|capsule|capsules|tablet|tablets)"
 _COUNTED = re.compile(rf"\b(one|a|an|single|two|both|three|four|[1-4])\s+(?:of\s+the\s+)?(?:({_COLOR_ALT})\s+)?"
                       rf"{_PILL_NOUN}\b|\b(one|a|an|single|two|both|three|four|[1-4])\s+({_COLOR_ALT})\b"
                       rf"|\b(one|two|three|four|[1-4])\s+(?:in|into|to)\s+(?:the\s+)?{_BIN_WORDS}\b"
-                      rf"|\bthe\s+({_COLOR_ALT})\s+(?:pill|one|capsule|tablet)\b(?!s)")
+                      rf"|\b(?:the|that|this)\s+({_COLOR_ALT})\s+(?:pill|one|capsule|tablet)\b(?!s)")
 _ALL_OF = re.compile(rf"\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?({_COLOR_ALT})\b")
 
 
@@ -764,6 +767,15 @@ def said_counts_by_bin(text: str) -> Dict[int, Dict[str, int]]:
                 c = canon_color(c)
                 if c and c not in counts:
                     counts[c] = 1
+        if not counts:
+            # "... and the other two (pills) in bin 1" / "the rest in bin 1": whatever pills are left
+            # (7 Dec: not understood, the robot asked "which one?" again and again). -1 = all left.
+            m2 = re.search(r"\b(?:the\s+)?(?:other|remaining|last)\s+(one|two|three|four|\d)?\s*"
+                           r"(?:pills?|ones?|capsules?)?\b|\b(?:the\s+)?rest\b|\beverything else\b"
+                           r"|\ball the others?\b", chunk)
+            if m2:
+                w = m2.group(1)
+                counts = {"*": _COUNT_WORDS.get(w, -1) if w else -1}
         if not counts:
             return {}
         for c, n in counts.items():

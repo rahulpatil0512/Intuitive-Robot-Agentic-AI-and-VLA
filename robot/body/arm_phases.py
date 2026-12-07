@@ -51,6 +51,14 @@ class PhaseConfig:
     far: float = 50.0            # degrees: the arm really went out to the board (holes are ~100+ away)
     still_deg: float = 1.5       # moved less than this (every joint) = standing still
     grasp_settle_s: float = 0.3  # gripper must stay closed this long to count as a grasp
+    # 7 Dec robot test: after the release ACT parks 9-16 deg off the exact rest pose (wrist, elbow), so
+    # "within `back`" never came and the robot waited up to 25 s ("it is just stuck"). Within
+    # `home_loose` for hold_s = home; the runtime then drives the last degrees to the exact rest pose.
+    home_loose: float = 20.0
+    # The bins are on this side: an opening gripper only counts as the RELEASE when the shoulder pan
+    # is at least this far from rest towards the bins (+ = larger pan). At the holder it is the model
+    # re-grasping (7 Dec, move 4: "released" at the hole, then fumbled). None/0 = off.
+    bin_side_pan: Optional[float] = 25.0
 
     @classmethod
     def from_dict(cls, d: Optional[Dict]) -> "PhaseConfig":
@@ -139,7 +147,8 @@ class PhaseTracker:
             self.rest_since = None
         p = self.phase
 
-        if p in ("REACH", "GRASP", "CARRY") and self.came_home_done and self.went_far and away <= c.back:
+        home_now = away <= c.back or (away <= (c.home_loose or 0.0) and self.still_for(now) >= c.hold_s)
+        if p in ("REACH", "GRASP", "CARRY") and self.came_home_done and self.went_far and home_now:
             # Back home from far away although a gripper phase was not seen: finished.
             if p == "REACH":
                 self.grasp_missing = True
@@ -175,7 +184,15 @@ class PhaseTracker:
             level = self._carry_level()
             self.carry_grip.append(g)
             if g > c.open_above or (level is not None and g > level + c.release_rise):
-                if level is not None and level <= c.pill_above:
+                at_holder = bool(c.bin_side_pan) and self.rest_joints is not None and \
+                    float(joints[0]) - self.rest_joints[0] < float(c.bin_side_pan)
+                if at_holder and not (level is not None and level <= c.pill_above):
+                    # still over the holder: the model opens to grasp again, it did not let go over a bin
+                    self.regrasps += 1
+                    self.carry_grip = []
+                    self.gripper_opened = g > c.open_above
+                    self._go("REACH", now, away, gripper, label="REGRASP")
+                elif level is not None and level <= c.pill_above:
                     # It closed on nothing (empty grasp) and opens again: a new try, not a release.
                     self.regrasps += 1
                     self.carry_grip = []
@@ -184,7 +201,7 @@ class PhaseTracker:
                     self._go("REACH", now, away, gripper, label="REGRASP")
                 else:
                     self._go("RELEASE", now, away, gripper)
-            elif away <= c.back:
+            elif home_now and self.went_far:
                 # Back home without a visible release (e.g. it never opened over the bin).
                 self.release_missing = True
                 self._go("RETURN", now, away, gripper)
@@ -192,7 +209,7 @@ class PhaseTracker:
             if g < c.closed_below or away < c.leave:
                 self._go("RETURN", now, away, gripper)
         if self.phase == "RETURN":
-            if away <= c.back:
+            if away <= max(c.back, c.home_loose or 0.0):
                 self.close_since = self.close_since if self.close_since is not None else now
                 if now - self.close_since >= c.hold_s:
                     self._go("DONE", now, away, gripper)
