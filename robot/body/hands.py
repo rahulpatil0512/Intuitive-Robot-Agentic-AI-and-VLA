@@ -38,6 +38,8 @@ class Hands:
         # a pill that was missed (after its quick retry) is tried once more after the other pills
         # of the task, instead of dropping the rest of the task (3 Dec: "it only completes half")
         self.retry_later = bool(cfg["vla"].get("retry_later", True))
+        # brief: say the plan once, then only problems and "All done." (agent.talk: brief | full)
+        self.brief = str(self.opts.get("talk", "brief")).lower() != "full"
         self.on_gave_up: Optional[Callable[[List[Dict[str, Any]]], None]] = None   # agent: "try again?"
         self.log_event = log_event
         self.on_step_done: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -338,10 +340,13 @@ class Hands:
             self._say(why)
             return {**s, "outcome": "skipped", "note": why}
         color = s.get("color") or "pill"
-        if s["of"] > 1:
-            self._say(f"{'First' if s['n'] == 0 else 'Next'}, the {color} pill in the {s['hole']} hole.")
-        elif s.get("queued"):
-            self._say(f"Now the {color} pill in the {s['hole']} hole.")
+        if not self.brief:
+            if s["of"] > 1:
+                self._say(f"{'First' if s['n'] == 0 else 'Next'}, the {color} pill in the {s['hole']} hole.")
+            elif s.get("queued"):
+                self._say(f"Now the {color} pill in the {s['hole']} hole.")
+        elif s.get("late_retry") and s.get("of", 1) > 1:
+            self._say(f"Now the {color} one from the {s['hole']} again.")
         verify = bool(self.opts.get("verify_after_move", True))
         outcome, attempts, note = "unknown", 0, ""
         res: Dict[str, Any] = {}
@@ -429,7 +434,12 @@ class Hands:
     def _report(self, s: Dict[str, Any], r: Dict[str, Any]) -> None:
         color, out = s.get("color") or "pill", r["outcome"]
         if out == "done":
-            self._say(f"Done. The {color} pill is in bin {s['bin']}.")
+            # 7 Dec (talk like a person): the plan was said once; during a task of several pills
+            # the robot is quiet until "All done." (the app shows every step)
+            if not self.brief:
+                self._say(f"Done. The {color} pill is in bin {s['bin']}.")
+            elif s.get("of", 1) <= 1:
+                self._say("Done.")
         elif out == "dropped?" and r.get("fell"):
             self._say(f"The {color} pill fell {r['fell']}, not into bin {s['bin']}. "
                       "Please put it into the bin, or back into a hole.")

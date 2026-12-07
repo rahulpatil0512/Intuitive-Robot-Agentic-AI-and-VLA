@@ -103,6 +103,13 @@ class SO101Target(SOFollower):
         # affected (they read latest_frame, not the observation).
         self._patch: Optional[Dict[str, Any]] = None
         self._patch_on = False
+        # 7 Dec: every recording had ONE pill on the table (the target). With 4 pills in the holder
+        # the predicted grasp was off by > 2 degrees of pan more often (offline 5 -> 8 of 24) and on
+        # the arm the gripper closed beside the pill. The OTHER pills (other holes, the table) are
+        # shown as the empty table from rest until the arm is home again: the model sees what it saw
+        # in training. Independent of the bin patch (that one ends at the release).
+        self._others: List[tuple] = []
+        self._others_on = False
 
     # ----------------------------------------------------------- features --
     @property
@@ -153,6 +160,23 @@ class SO101Target(SOFollower):
         if self._patch is not None:
             self._patch["discs_only"] = bool(discs_only)
 
+    def set_patch_others(self, discs) -> None:
+        """[(x, y, r)]: the pills that are NOT the target (other holes, on the table). Shown as the
+        empty table while show_others(True)."""
+        self._others = [(int(x), int(y), int(r)) for x, y, r in (discs or [])]
+
+    def show_others(self, on: bool) -> None:
+        self._others_on = bool(on) and self._patch is not None and bool(self._others)
+
+    @staticmethod
+    def _discs_mask(h: int, w: int, discs):
+        import numpy as np
+        yy, xx = np.ogrid[:h, :w]
+        mask = np.zeros((h, w), bool)
+        for x, y, r in discs:
+            mask |= (xx - x) ** 2 + (yy - y) ** 2 <= r * r
+        return mask
+
     def _apply_patch(self, obs: Dict[str, Any]) -> None:
         p = self._patch
         img = obs.get(p["camera"]) if p else None
@@ -164,21 +188,20 @@ class SO101Target(SOFollower):
             ref = p["ref"] = cv2.resize(ref, (img.shape[1], img.shape[0]))
         out = img.copy()
         h, w = img.shape[:2]
-        discs = p.get("discs") if p.get("discs_only") else None
-        if discs is not None:
-            if discs:
-                import numpy as np
-                yy, xx = np.ogrid[:h, :w]
-                mask = np.zeros((h, w), bool)
-                for x, y, r in discs:
-                    mask |= (xx - x) ** 2 + (yy - y) ** 2 <= r * r
-                out[mask] = ref[mask]
-                obs[p["camera"]] = out
-            return
-        for x1, y1, x2, y2 in p["boxes"]:
-            xa, xb = max(0, min(x1, x2)), min(w, max(x1, x2))
-            ya, yb = max(0, min(y1, y2)), min(h, max(y1, y2))
-            out[ya:yb, xa:xb] = ref[ya:yb, xa:xb]
+        if getattr(self, "_others_on", False) and getattr(self, "_others", None):
+            mask = self._discs_mask(h, w, self._others)
+            out[mask] = ref[mask]
+        if self._patch_on:
+            discs = p.get("discs") if p.get("discs_only") else None
+            if discs is not None:
+                if discs:
+                    mask = self._discs_mask(h, w, discs)
+                    out[mask] = ref[mask]
+            else:
+                for x1, y1, x2, y2 in p["boxes"]:
+                    xa, xb = max(0, min(x1, x2)), min(w, max(x1, x2))
+                    ya, yb = max(0, min(y1, y2)), min(h, max(y1, y2))
+                    out[ya:yb, xa:xb] = ref[ya:yb, xa:xb]
         obs[p["camera"]] = out
 
     # ---------------------------------------------------------- listeners --
@@ -211,7 +234,7 @@ class SO101Target(SOFollower):
 
     def get_observation(self) -> Dict[str, Any]:  # type: ignore[override]
         obs = self._read_observation()
-        if self._patch_on:
+        if self._patch_on or getattr(self, "_others_on", False):
             try:
                 self._apply_patch(obs)
             except Exception:  # noqa: BLE001 - never stop the arm loop for a picture

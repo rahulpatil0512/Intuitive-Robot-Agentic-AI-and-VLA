@@ -57,11 +57,34 @@ class Spot:
     r: int = 6                 # radius in pixels (for drawing)
     near: str = ""             # table only: "the holder", "bin 1", "" = in the open
     area: int = 0
+    # 7 Dec: finer place and pose. detail: "" | "holder top" (lying ON the holder, not in a hole)
+    # | "bin edge" (on the rim / just outside a bin) | "floor" (outside the white board).
+    detail: str = ""
+    elong: float = 1.0         # long / short axis of the blob: a capsule on its side is long
+    angle: float = 0.0         # direction of the long axis in the picture, degrees (0 = along x)
+    checked: str = ""          # what the VLM said it is ("" = not asked yet)
+
+    @property
+    def pose(self) -> str:
+        """'lying' | 'standing' | 'unsure' (from the blob shape; seen from above at an angle a
+        standing pill also looks a bit long, so only clear cases count)."""
+        if self.elong >= 1.7:
+            return "lying"
+        if self.elong <= 1.25:
+            return "standing"
+        return "unsure"
 
     def place(self) -> str:
-        """'in bin 1' | 'on the table near the holder' | 'on the table'"""
+        """'in bin 1' | 'on the edge of bin 1' | 'on top of the holder' | 'on the floor' |
+        'on the table near the holder' | 'on the table'"""
+        if self.detail == "bin edge":
+            return f"on the edge of {self.near or self.where}"
         if self.where.startswith("bin"):
             return f"in {self.where}"
+        if self.detail == "holder top":
+            return "on top of the holder"
+        if self.detail == "floor":
+            return "on the floor" + (f" near {self.near}" if self.near else "")
         return "on the table" + (f" near {self.near}" if self.near else "")
 
     def key(self) -> Tuple[str, str]:
@@ -121,6 +144,23 @@ class Scene:
     def summary(self) -> Dict[str, Any]:
         return {h.name: (h.color if h.occupied else "empty") + ("?" if h.uncertain else "")
                 for h in self.holes}
+
+
+def _elongation(mask) -> Tuple[float, float]:
+    """(long / short axis, angle of the long axis in degrees) of one blob, from its second moments."""
+    import math
+
+    import numpy as np
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 5:
+        return 1.0, 0.0
+    x = xs - xs.mean()
+    y = ys - ys.mean()
+    a, b, c = float((x * x).mean()), float((x * y).mean()), float((y * y).mean())
+    common = math.sqrt(max(0.0, ((a - c) / 2) ** 2 + b * b))
+    l1, l2 = (a + c) / 2 + common, (a + c) / 2 - common
+    ratio = math.sqrt(l1 / l2) if l2 > 1e-6 else 9.0
+    return round(min(ratio, 9.0), 2), round(math.degrees(0.5 * math.atan2(2 * b, a - c)), 1)
 
 
 def _join(parts: List[str]) -> str:
@@ -526,7 +566,7 @@ class Eyes:
             if int(m.sum()) < a_min:
                 continue
             m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
-            n, _, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+            n, lab, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
             strict = color in ("black", "white")         # no colour to go by: shape must be pill-like
             for i in range(1, n):
                 x, y, w, h, area = (int(v) for v in stats[i])
@@ -537,8 +577,9 @@ class Eyes:
                 if aspect > (3.0 if strict else 4.0) or fill < (0.45 if strict else 0.3):
                     continue
                 cx, cy = int(cents[i][0]) + x0, int(cents[i][1]) + y0
+                el, ang = _elongation(lab == i)
                 found.append(Spot(where=self._where(cx, cy, masks["bins"]), color=color, x=cx, y=cy,
-                                  r=max(4, int(max(w, h) / 2)), area=area))
+                                  r=max(4, int(max(w, h) / 2)), area=area, elong=el, angle=ang))
         # one pill can show two colour classes (red + pink in a highlight): keep the bigger part
         found.sort(key=lambda s: -s.area)
         spots: List[Spot] = []
@@ -548,7 +589,59 @@ class Eyes:
         for s in spots:
             if s.where == "table":
                 s.near = self._near(s.x, s.y, masks["bins"])
+            s.detail = self._detail(s, masks["bins"])
         return sorted(spots, key=lambda s: (s.where, s.color, s.y, s.x))
+
+    def _detail(self, s: "Spot", bins: Dict[int, Tuple[int, int, int, int]]) -> str:
+        """holder top / bin edge / floor (see Spot.detail)."""
+        if s.where == "table" and self.map.holes:
+            xs = [p[0] for p in self.map.holes.values()]
+            ys = [p[1] for p in self.map.holes.values()]
+            d = 0.6 * self.map.spacing()
+            if min(xs) - d <= s.x <= max(xs) + d and min(ys) - d <= s.y <= max(ys) + d:
+                return "holder top"
+        if s.where.startswith("bin"):
+            x1, y1, x2, y2 = self.map.bins[int(s.where.split()[1])]
+            lx, hx, ly, hy = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
+            out = max(lx - s.x, s.x - hx, ly - s.y, s.y - hy, 0)
+            if out > 0.12 * max(hx - lx, hy - ly):       # clearly outside the bin's own box
+                s.near = s.where
+                return "bin edge"
+        return ""
+
+    def find_far_spots(self, img) -> List[Spot]:
+        """Coloured blobs OUTSIDE the search area (the floor, the desk at the picture's edge).
+        Many are not pills (people, light, cables): they are only CANDIDATES, reported to the person
+        only after the VLM confirmed them (robot/senses/scene_vlm.py)."""
+        import cv2
+        import numpy as np
+        pc = self.cfg.get("perception") or {}
+        if img is None or not self.map.holes or str(pc.get("search_area", "auto")).lower() == "all":
+            return []
+        area = self._spot_masks(img.shape)["area"]
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        colourful = (sat >= int(pc.get("spot_sat", 90)) + 30) & (val >= 70) & ~area
+        r = self.map.radius()
+        a_min, a_max = max(30, int(1.2 * r * r)), int(12.0 * r * r)
+        out: List[Spot] = []
+        names = (("red", (hue < 9) | (hue >= 170)), ("orange", (hue >= 9) & (hue < 21)),
+                 ("yellow", (hue >= 21) & (hue < 35)), ("green", (hue >= 35) & (hue < 88)),
+                 ("blue", (hue >= 88) & (hue < 131)), ("purple", (hue >= 131) & (hue < 150)),
+                 ("pink", (hue >= 150) & (hue < 170)))
+        for color, hm in names:
+            m = (colourful & hm).astype(np.uint8)
+            if int(m.sum()) < a_min:
+                continue
+            n, lab, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+            for i in range(1, n):
+                x, y, w, h, a = (int(v) for v in stats[i])
+                if not a_min <= a <= a_max or max(w, h) / max(1, min(w, h)) > 4.0 or a / float(max(1, w * h)) < 0.4:
+                    continue
+                el, ang = _elongation(lab == i)
+                out.append(Spot(where="table", color=color, x=int(cents[i][0]), y=int(cents[i][1]),
+                                r=max(4, int(max(w, h) / 2)), area=a, detail="floor", elong=el, angle=ang))
+        return sorted(out, key=lambda s: -s.area)[:6]
 
     def _where(self, x: int, y: int, bins: Dict[int, Tuple[int, int, int, int]]) -> str:
         """The bin whose (widened) box holds the point; where two boxes overlap (the bins stand side by

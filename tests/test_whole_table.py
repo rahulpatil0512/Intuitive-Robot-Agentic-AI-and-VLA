@@ -174,10 +174,10 @@ def test_planner_knows_pills_outside_and_never_plans_them():
     v = view(dict(zip(HOLES, ["red", "", "", ""])),
              outside=[{"color": "blue", "place": "in bin 1"}, {"color": "green", "place": "on the table near the holder"}])
     msg = user_message(v, "put the green pill in bin 2")
-    assert "outside the holder (seen, cannot be picked): a blue pill in bin 1, a green pill on the table near the holder." in msg
+    assert "outside the holder (seen; the arm cannot pick these, it learned only the holes): a blue pill in bin 1, a green pill on the table near the holder." in msg
     probs = check_plan(normalise_plan(plan(("top left", 2)), HOLES), v, "put the green pill in bin 2")
     assert [p.kind for p in probs] == ["outside"]
-    assert probs[0].say.startswith("I see the green pill on the table near the holder, but I can only pick")
+    assert probs[0].say.startswith("The green one is on the table near the holder. I can't pick it up there yet")
     # a colour that IS in the holder: no problem from the pills outside
     assert check_plan(normalise_plan(plan(("top left", 2)), HOLES), v, "put the red pill in bin 2") == []
     # nothing outside: the line is not in the prompt at all (same prompt as before 2 Dec)
@@ -203,7 +203,7 @@ def test_agent_answers_outside_pill_with_the_llm_plan():
     agent.handle("put the blue pill in bin 2")
     assert arm.moves == []
     said = " ".join(voice.lines)
-    assert "I see the blue pill in bin 1, but I can only pick pills from the holder." in said
+    assert "The blue one is in bin 1. I can't pick it up there yet" in said
 
 
 # ================================================================ app ===
@@ -213,7 +213,7 @@ def test_app_sees_a_pill_dropped_on_the_table_and_explains(sim_app):
     assert app.load()
     assert "lies on the table" in app.sim_table("!drop yellow")
     assert wait_for(lambda: [x["color"] for x in app.state()["table"]["loose"]] == ["yellow"], 8)
-    assert app.state()["table"]["loose"][0]["place"].startswith("on the table")
+    assert app.state()["table"]["loose"][0]["place"].replace("lying ", "").startswith("on the table")
     st = app.state()
     assert any(s["where"] == "table" and s["color"] == "yellow" for s in st["table"]["spots"])
     assert app.layout()["area"] == [] or len(app.layout()["area"]) >= 3

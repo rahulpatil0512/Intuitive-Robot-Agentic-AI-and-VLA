@@ -125,7 +125,7 @@
       ? "A pretend table is drawn instead of the camera. Click a hole later to change its pill."
       : "Tick each point. The arm only moves when you ask it to move a pill.";
     $("btn-start-text").textContent = sim ? "Start the simulation" : "Start the robot";
-    $("btn-start").disabled = !sim && checks.size < 4;
+    $("btn-start").disabled = !sim && checks.size < 3;
     renderModels(S.models || []);
   }
 
@@ -395,13 +395,14 @@
       lb.textContent = "";
       lb.classList.toggle("hidden", !loose.length);
       if (loose.length) {
-        lb.appendChild(el("b", null, "On the table"));
+        lb.appendChild(el("b", null, "Elsewhere"));
         for (const x of loose) {
           const it = el("span", "item");
-          it.append(pillDot(x.color), el("span", null, x.place.replace(/^on the table ?/, "") || "loose"));
+          if (x.checked) it.title = "Vision model: " + x.checked;
+          it.append(pillDot(x.color), el("span", null, x.place || "loose"));
           lb.appendChild(it);
         }
-        lb.appendChild(el("span", "muted", "(seen only: the arm picks from the holder)"));
+        lb.appendChild(el("span", "muted", "(seen; the arm picks from the holder)"));
       }
     }
     const pillsLeft = holes.filter((h) => h.occupied).length;

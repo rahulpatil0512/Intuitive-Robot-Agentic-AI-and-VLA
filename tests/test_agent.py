@@ -209,19 +209,26 @@ def make(layout, answers, move_s=0.0, rest_s=0.0, sync=True, delay=0.0, uncertai
 
 def test_counts_example_from_the_change_request():
     """3 red + 1 blue: 'pick all the red pills, put 2 in bin 1 and one in bin 2'.
-    2 Dec (robot test): red pills split over two bins -> the robot first asks which one goes to
-    bin 2 (the person's choice, not the LLM's); the answer completes the plan."""
+    7 Dec (intuitive): the red pills are all the same to the person - the robot just does it."""
+    agent, arm, voice, eyes, llm = make(["red", "red", "red", "blue"],
+                                        [plan(("top left", 1), ("top right", 1), ("bottom left", 2))])
+    agent.handle("pick all the red pills, put 2 in bin 1 and one in bin 2")
+    assert arm.moves == [("red", "top left", 1), ("red", "top right", 1), ("red", "bottom left", 2)]
+    assert voice.lines[0] == "Okay. Three pills: two red into bin 1 and the red one into bin 2."
+    assert voice.lines[-1] == "All done." and eyes.layout["bottom right"] == "blue"
+
+
+def test_counts_example_asks_when_choosing_is_off():
+    """agent.choose_for_me: false = the 2 Dec behaviour: ask which one goes to bin 2."""
     agent, arm, voice, eyes, llm = make(["red", "red", "red", "blue"],
                                         [plan(("top left", 1), ("top right", 1), ("bottom left", 2)),
-                                         plan(("top left", 1), ("top right", 1), ("bottom left", 2))])
+                                         plan(("top left", 1), ("top right", 1), ("bottom left", 2))],
+                                        choose_for_me=False)
     agent.handle("pick all the red pills, put 2 in bin 1 and one in bin 2")
     assert not arm.moves
     assert voice.lines[-1] == "Which one should go to bin 2: top left, top right or bottom left?"
-    voice.lines.clear()
     agent.handle("the bottom left one")
     assert arm.moves == [("red", "top left", 1), ("red", "top right", 1), ("red", "bottom left", 2)]
-    assert voice.lines[0] == "Okay. I found 3 pills. I will move two red pills to bin 1 and the red pill to bin 2."
-    assert voice.lines[-1] == "All done." and eyes.layout["bottom right"] == "blue"
     agent.close()
 
 
@@ -252,7 +259,7 @@ def test_unsure_colour_needs_a_yes_in_llm_mode():
 def test_llm_down_uses_the_rule_reader():
     agent, arm, voice, _, llm = make(["red", "", "", ""], [None, None])
     agent.handle("put the red pill in bin 2")
-    assert arm.moves == [("red", "top left", 2)] and "Done. The red pill is in bin 2." in voice.lines
+    assert arm.moves == [("red", "top left", 2)] and "Done." in voice.lines
     agent.close()
 
 
@@ -293,10 +300,9 @@ def test_new_task_during_a_task_is_queued():
     s.submit("put the red pill in bin 2")
     assert wait_for(arm.busy)
     s.submit("and then the blue one to bin 1")
-    assert wait_for(lambda: any(t.startswith("Okay. After this, I will move the blue pill") for t in voice.lines))
+    assert wait_for(lambda: any(t.startswith("Okay. After this, I'll do the blue one") for t in voice.lines))
     assert wait_for(lambda: len(arm.moves) == 2, 6) and agent.hands.wait_idle(5)
     assert arm.moves == [("red", "top left", 2), ("blue", "top right", 1)]
-    assert "Now the blue pill in the top right hole." in voice.lines
     s.close()
     agent.close()
 

@@ -354,8 +354,16 @@ class RobotApp:
                 bins.setdefault(sp.where[4:], {"seen": [], "moved": 0})["seen"].append(sp.color)
         for b, n in moved.items():
             bins.setdefault(b, {"seen": [], "moved": 0})["moved"] = n
+        loose = [{"color": sp.color, "place": ("lying " if sp.pose == "lying" else "") + sp.place()}
+                 for sp in spots if sp.where == "table" or getattr(sp, "detail", "") == "bin edge"]
+        reading = getattr(getattr(agent, "scene_reader", None), "latest", None)
+        if reading is not None and time.time() - reading.t < 90:
+            # the VLM-checked reading: false finds removed, pills off the board (the floor) added
+            loose = [{"color": t.color, "place": ("lying " if t.pose == "lying" else "") + t.where,
+                      "checked": t.checked}
+                     for t in reading.elsewhere() if t.on not in ("bin 1", "bin 2", "bin 3")]
         out["table"] = {"holes": holes, "bins": bins, "n_bins": int(self.cfg["scene"]["bins"]),
-                        "loose": [{"color": sp.color, "place": sp.place()} for sp in spots if sp.where == "table"],
+                        "loose": loose,
                         "spots": [{"x": sp.x, "y": sp.y, "r": sp.r, "color": sp.color, "where": sp.where}
                                   for sp in spots],
                         "whole_table": known, "eyes": live.status() if live is not None else {}}

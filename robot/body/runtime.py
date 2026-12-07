@@ -221,6 +221,8 @@ class VLARuntime:
         # () -> [(x, y, r)] of the pills lying in the bins (set by the app from the live eyes):
         # only these are hidden from the model, so it still sees the arm over the bins
         self.patch_regions: Optional[Callable[[], List[Tuple[int, int, int]]]] = None
+        # (hole) -> discs of every OTHER pill (other holes, on the table): hidden from the policy
+        self.patch_others: Optional[Callable[[str], List[Tuple[int, int, int]]]] = None
         self.inference_kind = ""              # rtc | sync (runtime.inference: auto picks by policy type)
 
     # ------------------------------------------------------------- events --
@@ -257,6 +259,7 @@ class VLARuntime:
         for k, v in {**(self.rc.get("policy_overrides") or {}), **by_type}.items():
             if hasattr(pcfg, k):
                 setattr(pcfg, k, v)
+                log.info("policy setting %s = %s (config.yaml runtime overrides)", k, v)
 
         r = self.cfg["robot"]
         if self.mock:
@@ -303,6 +306,14 @@ class VLARuntime:
         from lerobot.rollout import LinkedEvent, RolloutController, build_rollout_context, create_strategy
 
         t0 = time.monotonic()
+        # 7 Dec: the policy runs in THIS process next to the eyes, the voice and the app (threads).
+        # Python lets a waiting thread run only every 5 ms by default; the policy gives the GIL away
+        # many times per plan, so one busy thread made an ACT plan take 10 s (offline test), and in
+        # the app every plan took 110-125 ms instead of ~25 ms. 1 ms switching: the arm gets its turn.
+        sw = float(self.rc.get("gil_switch_ms", 1.0))
+        if sw > 0:
+            import sys
+            sys.setswitchinterval(sw / 1000.0)
         self._parent = threading.Event()
         self._rollout_events = queue.Queue()
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -453,6 +464,8 @@ class VLARuntime:
             # pill was in the bin from here on). Before this, pills in the bins made the model
             # think "done": 3 Dec it turned back 1.9 s into the reach with 3 pills in the bins.
             self.robot.show_empty_bins(False)
+        if getattr(self.robot, "_others_on", False) and tr.phase == "DONE":
+            self.robot.show_others(False)
         trace = self._trace
         if trace is not None and len(trace) < 30 * 600:
             act = getattr(self.robot, "last_action", None) or {}
@@ -603,6 +616,15 @@ class VLARuntime:
             # rest, reach, grasp: the whole bins look empty (the arm is far from them); measured 3 Dec:
             # ACT turned back mid-reach in 10 of 16 recorded frames with a pill in a bin, 0 of 16 hidden
             self.robot.show_empty_bins(True)
+        if getattr(self, "bin_patch", False) and hasattr(self.robot, "set_patch_others"):
+            others = []
+            if self.patch_others is not None and (self.cfg.get("vla") or {}).get("only_target_visible", True):
+                try:
+                    others = self.patch_others(hole)   # the other pills: the model sees only its target
+                except Exception:  # noqa: BLE001
+                    log.exception("patch others failed")
+            self.robot.set_patch_others(others)
+            self.robot.show_others(bool(others))
         self.state.update(state="moving", step=i + 1, of=n, phase=tracker.phase, target=f"{hole} -> bin {bin_}")
         t0 = time.monotonic()
         if not continuing and not self._start_segment():

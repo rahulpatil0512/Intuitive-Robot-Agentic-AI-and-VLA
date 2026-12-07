@@ -69,6 +69,13 @@ _CONTINUE = re.compile(r"^(?:ok(?:ay)?\s+|and\s+|then\s+|so\s+|now\s+|please\s+)
                        r"plan|steps?))?(?:\s+please)?\s*$")
 
 
+_SEE = re.compile(r"\b(?:what (?:do|can) you see|what (?:is|s) (?:there|on the table|in the (?:holder|bins?))|"
+                  r"what do we have|describe (?:the )?(?:table|scene|holder)|look at the table|"
+                  r"what (?:is|s) where|where are the pills|which pills (?:are|do you see)|tell me what you see)\b")
+_CAPS = re.compile(r"\b(?:what (?:can|could) you do|what you can do|what are you able to do|what do you do|how can you help|"
+                   r"what (?:are )?your (?:skills|abilities)|help me understand you|what can i ask)\b")
+
+
 def normalise_text(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())).strip()
 
@@ -134,6 +141,10 @@ class Agent:
             maxlen=2 * int(self.opts.get("history_turns", 4)))
         self.last_why = ""
         self.last_move = ""
+        self.scene_reader: Any = None                      # robot/senses/scene_vlm.py (whole scene + VLM)
+        self.told_scene: Optional[tuple] = None            # the table as the person was last told it
+        self.told_at = 0.0
+        self._told_far: set = set()                        # pills off the table already mentioned
         self.last_bin: Optional[int] = None                # bin of the last move ("now the blue one")
         self.busy = False                                  # True while a sentence is handled
         self.last_heard = ""
@@ -195,16 +206,76 @@ class Agent:
         self._log(state)
 
     def greet(self) -> None:
-        text = "Hello, I am ready. Tell me which pill I should move."
-        live = getattr(self.eyes, "live", None)
-        if live is not None:
+        """Hello + what is on the table (once; later only changes are told) + an offer."""
+        seen = ""
+        reading = None
+        if self.scene_reader is not None:
             try:
-                text += " " + live.scene(timeout=3.0).describe()
+                # OpenCV only: the hello is not kept waiting; the VLM checks the finds right after
+                # (scene auto-read) and the robot mentions pills it finds off the table by itself
+                reading = self.scene_reader.read(use_vlm=False)
+                from robot.senses.scene_vlm import describe
+                seen = describe(reading)
+            except Exception:  # noqa: BLE001
+                log.exception("scene reading for the greeting failed")
+        live = getattr(self.eyes, "live", None)
+        if not seen:
+            try:
+                seen = (live.scene(timeout=3.0) if live is not None else self.eyes.look(use_vlm=False)).describe()
             except Exception:  # noqa: BLE001
                 pass
+        text = "Hello, I'm ready." + (f" {seen}" if seen else "") + " " + self._offer(reading)
         self.last_said = text
         self._remember("robot", text)
+        if seen:
+            self.tell_scene(text)
         self.voice.say(text)
+
+    def on_scene_reading(self, reading: Any) -> None:
+        """A new VLM-checked reading: mention a pill found OFF the table (the floor) once, when quiet."""
+        found = {(t.color, t.where) for t in reading.things if t.on == "floor"}
+        new = found - self._told_far
+        if not new or self.busy or self.hands.busy():
+            return
+        self._told_far |= new
+        color, where = sorted(new)[0]
+        text = f"By the way, I also see a {color} pill {where}."
+        self.last_said = text
+        self._remember("robot", text)
+        self.log_event("scene_note", {"said": text})
+        self.voice.say(text)
+
+    def _capabilities(self) -> str:
+        """An honest answer to "what can you do?" that fits the model the arm runs."""
+        picks = "from anywhere on the table" if getattr(self.arm, "picks_anywhere", False) \
+            else "standing in the holder"
+        return ("I move pills " + picks + " into a bin, one at a time. Just tell me what you want, "
+                "like: sort them by colour, or put a red one in bin 2. I can see pills anywhere on the "
+                "table, in the bins and on the floor, and I remember what you asked today. "
+                "Say stop at any time and I stop at once.")
+
+    def _offer(self, reading: Any = None) -> str:
+        """A useful next step for what lies on the table (the robot thinks ahead)."""
+        try:
+            v = self._view()
+        except Exception:  # noqa: BLE001
+            return "What should I do?"
+        free = [h for h in v.holes if v.has_pill(h)]
+        colors = sorted({v.color(h) for h in free if v.color(h)})
+        if not free:
+            if v.outside:
+                return "Put a pill into the holder and tell me where it should go."
+            return "Put pills into the holder, then tell me what to do."
+        if len(colors) > 1 and len(colors) <= v.n_bins and len(colors) == len({v.color(h) for h in free}):
+            steps = self._propose(v, "sort them by colour", "bin")
+            if steps:
+                # "yes" sorts them; anything else is a new request (the offer is simply dropped)
+                self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": "add",
+                                "text": "sort them by colour"}
+                self.question = "Shall I sort them by colour?"
+                return "Shall I sort them by colour, " + self._proposal(steps) + "?"
+            return "What should I do with them?"
+        return "What should I do with " + ("it?" if len(free) == 1 else "them?")
 
     def stop_now(self, reason: str = "stop") -> None:
         """Emergency stop from a key or the app's STOP button (any thread, no LLM)."""
@@ -336,11 +407,35 @@ class Agent:
             state["trace"]["guard"] = "continue after stop"
             self._control(state, "resume")
             return state
+        t_norm = normalise_text(text)
+        if _CAPS.search(t_norm) and not parse(text).items:
+            # "What can you do?" (7 Dec: the LLM answered "Which pill should I move next?")
+            state["trace"]["guard"] = "capabilities"
+            self._say(state, self._capabilities())
+            return state
+        if _SEE.search(t_norm) and self.scene_reader is not None and not parse(text).items:
+            # "What do you see?": a fresh look at the WHOLE table (OpenCV + the VLM's check)
+            state["trace"]["guard"] = "describe"
+            try:
+                from robot.senses.scene_vlm import describe
+                reading = self.scene_reader.read(use_vlm=not self.hands.busy())
+                said = describe(reading)
+                if reading.others:
+                    said += " I also see " + _join(reading.others[:2]) + ", but no pill there."
+                state["trace"]["scene_reading"] = {"pills": [t.words() for t in reading.things],
+                                                   "others": reading.others, "s": reading.seconds}
+            except Exception:  # noqa: BLE001
+                log.exception("describe failed")
+                said = ""
+            if said:
+                self._say(state, said)
+                self.tell_scene(said)
+                return state
         if _ACK.match(normalise_text(text)) and not self.question and not self.pending:
             # "Sure." / "Okay." / "Thanks." with nothing open: just acknowledge (3 Dec: "Sure." while the
             # arm moved went to the LLM, which re-planned the waiting pill)
             state["trace"]["guard"] = "acknowledgement"
-            self._say(state, "Okay.")
+            self._say(state, "You're welcome." if re.search(r"\bthank", normalise_text(text)) else "Okay.")
             return state
         neg = negation_only(text, self.holes)            # "don't put the top left pill ..." (C4)
         if neg is not None and not self._queued(neg[0], neg[1]):
@@ -369,6 +464,12 @@ class Agent:
                 table[h.name] = {"occupied": h.occupied and h.name not in gone,
                                  "color": h.color if h.occupied else None, "uncertain": h.uncertain}
             outside = [{"color": s.color, "place": s.place()} for s in getattr(scene, "spots", [])]
+            reading = getattr(self.scene_reader, "latest", None)
+            if reading is not None and time.time() - reading.t < 120:
+                # the VLM-checked reading knows more: lying on the holder, on a bin's edge, on the floor
+                outside = [{"color": t.color, "place": ("lying " if t.pose == "lying" and t.on in
+                                                        ("table", "holder top", "floor", "bin edge") else "")
+                            + t.where} for t in reading.elsewhere()]
         except Exception as exc:  # noqa: BLE001
             log.warning("Looking failed: %s", exc)
         active = snap["active"]
@@ -401,7 +502,45 @@ class Agent:
                     if active else None,
                     waiting=[{"hole": s["hole"], "bin": s["bin"], "color": s.get("color")} for s in snap["pending"]],
                     arm=arm, bins=bins, outside=outside, last_done=self.last_move, last_bin=self.last_bin,
-                    last_why=self.last_why, question=self.question, history=history)
+                    last_why=self.last_why, question=self.question, history=history,
+                    session=self._session_notes(), told=self._told_note(table, outside))
+
+    def _session_notes(self) -> List[str]:
+        """The person's earlier requests in this session and how they went (newest last)."""
+        notes = []
+        for tid in sorted(self.hands.tasks)[-6:]:
+            task = self.hands.tasks[tid]
+            last: Dict[Any, Dict[str, Any]] = {}
+            for r in task.get("results", []):
+                last[r.get("id")] = r
+            done = [f"{r.get('color') or 'pill'} {r['hole']} -> bin {r['bin']}: {r.get('outcome')}" for r in last.values()]
+            waiting = len(task.get("steps", [])) - len(last)
+            notes.append(f'asked "{task.get("text") or "?"}" -> ' + ("; ".join(done) or "not started")
+                         + (f" ({waiting} still to do)" if waiting > 0 and done else ""))
+        return notes
+
+    def _told_note(self, table: Dict[str, Dict[str, Any]], outside: List[Dict[str, str]]) -> str:
+        if self.told_scene is None:
+            return ""
+        now = (tuple(sorted((h, v.get("color") or "") for h, v in table.items() if v.get("occupied"))),
+               tuple(sorted((o["color"], o["place"]) for o in outside)))
+        mins = int((time.time() - self.told_at) / 60)
+        when = "just now" if mins < 1 else f"{mins} min ago"
+        same = "nothing changed since" if now == self.told_scene else "some things changed since"
+        return f"what is on the table ({when}; {same})."
+
+    def tell_scene(self, text: str, table_key: Optional[tuple] = None) -> None:
+        """The robot described the table: remember that the person knows it now."""
+        self.told_scene = table_key if table_key is not None else self._table_key()
+        self.told_at = time.time()
+
+    def _table_key(self) -> Optional[tuple]:
+        try:
+            v = self._view()
+            return (tuple(sorted((h, x.get("color") or "") for h, x in v.table.items() if x.get("occupied"))),
+                    tuple(sorted((o["color"], o["place"]) for o in v.outside)))
+        except Exception:  # noqa: BLE001
+            return None
 
     def _plan(self, state: Dict[str, Any]) -> Dict[str, Any]:
         state["next"] = "end"
@@ -468,6 +607,25 @@ class Agent:
             state["trace"]["asked"] = "propose bins"
             self._ask(state, "Shall I put " + self._proposal(steps) + "?")
             return state
+        if kinds <= {"which", "which_bin", "count"} and kinds & {"which", "which_bin"} \
+                and self.opts.get("choose_for_me", True) and self._equal_choice(state["view"], state["text"]):
+            # INTUITIVE (7 Dec): "put one red pill in bin 2" with three red pills. The pills are the
+            # same to the person - a helper just takes one and says which. Only asked when the
+            # candidates differ (no colour said and different colours: see _which_problems).
+            view = state["view"]
+            pend = {"plan_ok": True, "mode": plan.mode, "text": state["text"], "kind": "which", "bin": None,
+                    "steps": [{"hole": s["hole"], "bin": s["bin"], "color": view.color(s["hole"])} for s in plan.steps]}
+            p = next(x for x in problems if getattr(x, "kind", "") in ("which", "which_bin"))
+            m = re.search(r"bin (\d+)", p.say)
+            if p.kind == "which_bin" and m:
+                pend["bin"] = int(m.group(1))
+            steps = self._answer_which(pend, view, "you choose")
+            if steps:
+                state["trace"]["answer"] = "chose myself: " + ", ".join(f"{s['hole']}->{s['bin']}" for s in steps)
+                state["chose"] = True
+                self.question, self.dialog = "", []
+                self._queue(state, steps, plan.mode, state["text"])
+                return state
         # Answered at once, without a second LLM round (the fixed answer is better and faster):
         for kind in ("outside", "empty_holder", "negated", "which", "which_bin"):
             if kind in kinds:
@@ -518,6 +676,33 @@ class Agent:
         self._ask(state, best[0].say if best else
                   "I am not sure what you want me to do. Please tell me the colour and the bin again.")
         return state
+
+    def _choose_steps(self, view: Optional[View], text: str) -> List[Dict[str, Any]]:
+        """Steps for a request whose colours, counts and bins were said, with the pills chosen by the
+        robot ("put one red pill in bin 2" with three red pills). [] = it cannot be decided safely."""
+        if view is None or not self._equal_choice(view, text):
+            return []
+        need = said_counts_by_bin(text)
+        if not need:
+            counts = said_counts(text)
+            bins = {int(b) for b in re.findall(r"\bbin\s*(\d)\b", normalise_text(text))}
+            if not counts or len(bins) != 1:
+                return []
+            need = {next(iter(bins)): counts}
+        if any(not 1 <= b <= self.n_bins for b in need):
+            return []
+        pend = {"steps": [], "text": text, "bin": None, "mode": "add", "kind": "which", "plan_ok": False}
+        return self._answer_which(pend, view, "you choose") or []
+
+    def _equal_choice(self, view: View, text: str) -> bool:
+        """The pills to choose from look the same to the person: a colour was said (or every free
+        pill has one colour). "Put a pill in bin 2" with a red and a blue pill: that is asked."""
+        from robot.brain.planner import said_colors
+        want, _ = said_colors(" ".join([text, *self.dialog[:1]]))
+        if want:
+            return True
+        busy = {s["hole"] for s in view.waiting} | ({view.active["hole"]} if view.active else set())
+        return len({view.color(h) for h in view.holes if view.has_pill(h) and h not in busy}) <= 1
 
     def _propose(self, view: Optional[View], text: str, question: str) -> List[Dict[str, Any]]:
         """INTUITIVE (3 Dec): the LLM wants to ask "which bin?" for a request without any bin
@@ -674,6 +859,15 @@ class Agent:
                 return                                    # already spoken while it was written
             self._say(state, plan.say or default)
 
+        if a == "ask" and self.opts.get("choose_for_me", True) and re.search(r"\bwhich\b", (plan.say or "").lower()):
+            # the LLM asks "which one?" about pills that are the same to the person: choose (fixed code)
+            steps = self._choose_steps(state.get("view"), state["text"])
+            if steps:
+                state["trace"]["answer"] = "chose myself: " + ", ".join(f"{s['hole']}->{s['bin']}" for s in steps)
+                state["chose"] = True
+                self.question, self.dialog = "", []
+                self._queue(state, steps, "add", state["text"])
+                return state
         if a == "ask":
             prop = self._propose(state.get("view"), state["text"], plan.say or spoken or "")
             if prop:
@@ -695,6 +889,8 @@ class Agent:
             self._plan_steps(state, plan)
         elif a == "chat":
             say_llm("I can move pills for you. For example, say: put the red pill in bin 2.")
+            if _SEE.search(normalise_text(state["text"])):
+                self.tell_scene(plan.say or spoken)
         elif a == "goodbye":
             say_llm("Goodbye. It was nice working with you.")
             state["go_on"] = False
@@ -713,7 +909,7 @@ class Agent:
                                                                                "all right", "yes")
             pills = scene_words(view)
             self._say(state, plan.say if useful else
-                      (f"Which pill should I move, and into which bin? I see {pills}." if pills
+                      ("Which pill should I move, and into which bin?" if pills
                        else "The pill holder is empty. Put pills into the holes, then tell me what to move."))
             return
         if self.hands.stop_epoch != state["epoch"]:
@@ -758,9 +954,9 @@ class Agent:
                 self._say(state, "Okay. Next I will move " + _join(
                     [f"the {s['color'] or 'pill'} pill to bin {s['bin']}" for s in steps]) + ".")
         elif later:
-            self._say(state, "Okay. After this, I will " + self._announce_short(steps) + ".")
+            self._say(state, "Okay. After this, I'll " + self._announce_short(steps) + ".")
         else:
-            self._say(state, "Okay. " + self._announce(steps))
+            self._say(state, "Okay. " + self._announce(steps, chose=bool(state.get("chose"))))
         try:
             if state.get("scene") is not None:
                 scene_text = state["scene"].describe()
@@ -1015,6 +1211,9 @@ class Agent:
                         else f" on the {it.where}"
                 self._say(state, f"I do not see {what}. I see {seen}.")
                 return state
+            if len(cands) > 1 and not it.all and it.color and self.opts.get("choose_for_me", True):
+                cands = cands[:1]                          # equal pills: take one (7 Dec, intuitive)
+                state["chose"] = True
             if len(cands) > 1 and not it.all:
                 where = _join([f"{h.name}" for h in cands])
                 every = "both" if len(cands) == 2 else "all of them"
@@ -1060,27 +1259,40 @@ class Agent:
 
     # ========================================================== speaking ===
     @staticmethod
-    def _announce(steps: List[Dict[str, Any]]) -> str:
+    def _announce(steps: List[Dict[str, Any]], chose: bool = False) -> str:
+        """The plan in one short spoken sentence (7 Dec: no scene recital - the person knows the
+        table). chose = the robot picked among equal pills itself: then it says which ones."""
         if len(steps) == 1:
             s = steps[0]
-            return (f"I see the {s['color'] or 'pill'} pill in the {s['hole']} hole. "
-                    f"I will put it in bin {s['bin']}.")
-        groups: Dict[tuple, List[str]] = {}
-        for s in steps:
-            groups.setdefault((s["color"], s["bin"]), []).append(s["hole"])
+            what = f"the {s['color']} one" if s.get("color") else "that pill"
+            return f"I'll take {what} from the {s['hole']}, into bin {s['bin']}."
         words = {2: "two", 3: "three", 4: "four"}
+        if len({s["bin"] for s in steps}) == 1 and len({s.get("color") for s in steps}) == 1:
+            c = steps[0].get("color") or ""
+            n = words.get(len(steps), len(steps))
+            lead = "Both" if len(steps) == 2 else f"All {n}"
+            return f"{lead} {c + ' ' if c else ''}pills into bin {steps[0]['bin']}." if not chose else \
+                f"The {c} ones from the {_join([s['hole'] for s in steps])}, into bin {steps[0]['bin']}."
+        by_bin: Dict[int, Dict[str, int]] = {}
+        for s in steps:
+            d = by_bin.setdefault(s["bin"], {})
+            d[s.get("color") or "unknown"] = d.get(s.get("color") or "unknown", 0) + 1
         parts = []
-        for (color, bin_), holes in groups.items():
-            if len(holes) == 1:
-                parts.append(f"the {color or 'unknown'} pill to bin {bin_}")
+        for bin_, colors in by_bin.items():
+            if len(colors) == 1:
+                (c, n), = colors.items()
+                what = f"the {c} one" if n == 1 else f"two {c}" if n == 2 else f"{words.get(n, n)} {c}"
+            elif all(n == 1 for n in colors.values()):
+                what = _join([f"the {c}" for c in colors]) + " one"
             else:
-                parts.append(f"{words.get(len(holes), len(holes))} {color or 'unknown'} pills to bin {bin_}")
-        return f"I found {len(steps)} pills. I will move {_join(parts)}."
+                what = _join([(f"the {c} one" if n == 1 else f"{words.get(n, n)} {c}") for c, n in colors.items()])
+            parts.append(f"{what} into bin {bin_}")
+        return f"{words.get(len(steps), len(steps)).capitalize()} pills: {_join(parts)}."
 
     @staticmethod
     def _announce_short(steps: List[Dict[str, Any]]) -> str:
-        return "move " + _join([f"the {s['color'] or 'pill'} pill from the {s['hole']} hole to bin {s['bin']}"
-                                for s in steps])
+        return "do " + _join([f"the {s['color'] or 'pill'} one from the {s['hole']} into bin {s['bin']}"
+                              for s in steps])
 
     # ---------------------------------------------------------------- log --
     def _log(self, state: Dict[str, Any]) -> None:

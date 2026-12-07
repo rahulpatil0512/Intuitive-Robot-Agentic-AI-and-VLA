@@ -123,14 +123,14 @@ def test_same_colour_in_two_holes_asks_which_one():
     """2 Dec: 'Queue to put one red pill in bin 2' took the top left one without asking, and
     'one blue pill in bin 1 and one blue pill in bin 2' chose which blue goes where by itself."""
     agent, arm, voice, eyes, llm = make(["red", "blue", "blue", "red"],
-                                        [plan(("top left", 2)), plan(("bottom right", 2))])
+                                        [plan(("top left", 2)), plan(("bottom right", 2))], choose_for_me=False)
     agent.handle("Queue to put one red pill in bin 2.")
     assert not arm.moves
-    assert voice.lines[-1] == "I see two red pills, in the top left and the bottom right hole. Which one should go to bin 2?"
+    assert voice.lines[-1] == "Which one should go to bin 2: top left or bottom right?"
     agent.handle("the bottom right one")
     assert arm.moves == [("red", "bottom right", 2)]
     agent.close()
-    agent, arm, voice, eyes, llm = make(["red", "blue", "blue", "red"],
+    agent, arm, voice, eyes, llm = make(["red", "blue", "blue", "red"], choose_for_me=False, answers=
                                         [plan(("top right", 1), ("bottom left", 2)),
                                          plan(("bottom left", 1), ("top right", 2))])
     agent.handle("I want you to put one blue pill in bin 1 and one blue pill in bin 2.")
@@ -167,7 +167,7 @@ def test_empty_holder_and_empty_plan_answers():
     agent.close()
     agent, arm, voice, eyes, llm = make(["red", "", "", ""], [plan()])
     agent.handle("Restart.")
-    assert voice.lines[-1] == "Which pill should I move, and into which bin? I see a red pill in the top left hole."
+    assert voice.lines[-1] == "Which pill should I move, and into which bin?"
     agent.close()
 
 

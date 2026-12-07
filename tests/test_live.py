@@ -235,7 +235,7 @@ def test_agent_uses_live_scene_no_photo_and_checks_after_move():
         assert agent.handle("put the red pill in bin 2")
         assert arm.moves == [("red", "top left", 2)]
         assert not any("take a look" in s.lower() for s in mouth.lines)
-        assert "Done. The red pill is in bin 2." in mouth.lines
+        assert "Done." in mouth.lines
         assert agent.last_heard == "put the red pill in bin 2"
         time.sleep(1.0)
         assert not any("gone" in s for s in mouth.lines)  # the robot's own move is not announced

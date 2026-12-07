@@ -64,7 +64,7 @@ SCENE = ["", "red", "red", "blue"]                       # top right + bottom le
 
 
 def test_your_choice_completes_the_whole_request():
-    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1))])
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1))], choose_for_me=False)
     agent.handle("Put one red pill and one blue pill in bin 1.")
     assert not arm.moves and "Which one" in voice.lines[-1]
     agent.handle("Your choice.")                          # no second LLM answer is needed
@@ -73,7 +73,7 @@ def test_your_choice_completes_the_whole_request():
 
 
 def test_named_hole_completes_the_whole_request():
-    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1))])
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1))], choose_for_me=False)
     agent.handle("Put one red pill and one blue pill in bin 1.")
     agent.handle("Bottom left.")                          # 3 Dec: only the red one was moved
     assert sorted(arm.moves) == [("blue", "bottom right", 1), ("red", "bottom left", 1)]
@@ -81,7 +81,7 @@ def test_named_hole_completes_the_whole_request():
 
 
 def test_split_answer_swaps_the_bins():
-    agent, arm, voice, eyes, llm = make(["", "blue", "blue", ""], [plan(("top right", 1), ("bottom left", 2))])
+    agent, arm, voice, eyes, llm = make(["", "blue", "blue", ""], [plan(("top right", 1), ("bottom left", 2))], choose_for_me=False)
     agent.handle("one blue pill in bin 1 and one blue pill in bin 2")
     assert "bin 1" in voice.lines[-1] and not arm.moves
     agent.handle("the bottom left one goes to bin 1")
@@ -91,7 +91,7 @@ def test_split_answer_swaps_the_bins():
 
 def test_a_new_request_instead_of_an_answer_goes_to_the_llm():
     agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1)),
-                                                plan(("bottom right", 2))])
+                                                plan(("bottom right", 2))], choose_for_me=False)
     agent.handle("Put one red pill and one blue pill in bin 1.")
     agent.handle("No, just put the blue pill in bin 2.")
     assert arm.moves == [("blue", "bottom right", 2)]
@@ -109,7 +109,7 @@ def test_whisper_variants_of_you_decide():
 # ================================================ 3. "I do not see" a pill that is there ===
 def test_denying_a_pill_that_is_there_is_repaired():
     agent, arm, voice, eyes, llm = make(SCENE, [reply("chat", "I do not see a blue pill. I see two red pills."),
-                                                plan(("bottom right", 1))])
+                                                plan(("bottom right", 1))], choose_for_me=False)
     agent.handle("Put the blue pill in bin 1.")
     assert arm.moves == [("blue", "bottom right", 1)]
     assert not any("do not see a blue" in line for line in voice.lines)
@@ -137,7 +137,7 @@ def test_continue_after_stop_and_go_home_brings_the_task_back():
 def test_answer_is_built_from_the_counts_said_not_from_a_wrong_llm_plan():
     """Sim replay 3 Dec: the LLM planned TWO red pills for 'one red and one blue'; 'Bottom left.'
     then moved both red ones."""
-    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 2), ("bottom left", 2))])
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 2), ("bottom left", 2))], choose_for_me=False)
     agent.handle("Put one red pill and one blue pill in bin 2.")
     assert not arm.moves and "Which one" in voice.lines[-1]
     agent.handle("Bottom left.")
@@ -168,7 +168,7 @@ def test_continue_the_action_is_fixed_code_after_a_stop():
 def test_split_request_you_decide_moves_all_four():
     """'One red and one blue in bin 1 and other red and other blue in bin 2' -> which? -> 'You decide.'
     Sim replay 3 Dec: only the two red pills were moved (the LLM's plan had left out the blue ones)."""
-    agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"], [plan(("top left", 1), ("bottom left", 2))])
+    agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"], [plan(("top left", 1), ("bottom left", 2))], choose_for_me=False)
     agent.handle("I want one red and one blue in bin 1 and other red and other blue in bin 2.")
     assert not arm.moves
     agent.handle("You decide.")
@@ -234,7 +234,7 @@ def test_shall_i_try_again_yes_tries_again():
     agent.handle("put the red pill in bin 1")
     assert voice.lines[-1].endswith("Shall I try again?")
     agent.handle("Yes, try again.")
-    assert "Done. The red pill is in bin 1." in voice.lines
+    assert "Done." in voice.lines
     agent.close()
 
 
@@ -278,4 +278,46 @@ def test_sure_with_nothing_open_is_just_acknowledged():
     agent, arm, voice, eyes, llm = make(["red", "", "", ""], [])
     agent.handle("Sure.")
     assert voice.lines == ["Okay."] and not arm.moves and not llm.users
+    agent.close()
+
+
+# ======================================== 7 Dec: equal pills - the robot chooses itself ===
+def test_one_red_and_one_blue_runs_at_once():
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1), ("bottom right", 1))])
+    agent.handle("Put one red pill and one blue pill in bin 1.")
+    assert sorted(arm.moves) == [("blue", "bottom right", 1), ("red", "top right", 1)]
+    assert voice.lines[0] == "Okay. Two pills: the red and the blue one into bin 1."
+    agent.close()
+
+
+def test_one_red_with_two_red_takes_one_and_says_which():
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 2), ("bottom left", 2))])
+    agent.handle("Put one red pill in bin 2.")
+    assert len(arm.moves) == 1 and arm.moves[0][0] == "red" and arm.moves[0][2] == 2
+    assert voice.lines[0].startswith("Okay. I'll take the red one from the ")
+    agent.close()
+
+
+def test_split_request_runs_all_four_without_a_question():
+    agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"], [plan(("top left", 1), ("bottom left", 2))])
+    agent.handle("I want one red and one blue in bin 1 and other red and other blue in bin 2.")
+    got = sorted((c, b) for c, h, b in arm.moves)
+    assert got == [("blue", 1), ("blue", 2), ("red", 1), ("red", 2)]
+    agent.close()
+
+
+def test_a_pill_with_no_colour_said_and_different_colours_is_still_asked():
+    agent, arm, voice, eyes, llm = make(SCENE, [plan(("top right", 1))])
+    agent.handle("put the pill in bin 1")
+    assert not arm.moves and voice.lines[-1].startswith("Which")
+    agent.close()
+
+
+def test_llm_asking_which_about_equal_pills_is_answered_by_the_robot():
+    """eval case 31: the LLM still asked "which one?" for "put the red pill in bin 1"."""
+    agent, arm, voice, eyes, llm = make(["red", "", "red", "blue"],
+                                        [reply("ask", "I see two red pills. Which one?")])
+    agent.handle("put the red pill in bin 1")
+    assert len(arm.moves) == 1 and arm.moves[0][0] == "red" and arm.moves[0][2] == 1
+    assert not any("Which one" in line for line in voice.lines)
     agent.close()

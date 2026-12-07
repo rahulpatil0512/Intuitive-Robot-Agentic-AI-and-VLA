@@ -128,7 +128,7 @@ def test_agent_simple_move():
     assert agent.engine == "langgraph"
     assert agent.handle("pick the blue pill and put it in bin 2")
     assert arm.moves == [("blue", "top right", 2)]
-    assert "Done. The blue pill is in bin 2." in mouth.lines
+    assert "Done." in mouth.lines
     assert eyes.layout["top right"] == ""
 
 
@@ -149,13 +149,20 @@ def test_agent_colour_not_there_and_empty_holder():
     assert not arm.moves and "empty" in mouth.lines[-1]
 
 
-def test_agent_two_same_colour_asks_which():
+def test_agent_two_same_colour_takes_one():
+    # 7 Dec: two equal red pills - the robot takes one and says which
     agent, arm, mouth, _ = make_agent(["red", "red", "blue", ""])
+    agent.handle("put the red pill in bin 1")
+    assert arm.moves == [("red", "top left", 1)] and "from the top left" in mouth.lines[0]
+
+
+def test_agent_two_same_colour_asks_which():
+    agent, arm, mouth, _ = make_agent(["red", "red", "blue", ""], choose_for_me=False)
     agent.handle("put the red pill in bin 1")
     assert not arm.moves and "Which one" in mouth.lines[-1]
     agent.handle("the right one")
     assert arm.moves == [("red", "top right", 1)]
-    agent, arm, mouth, _ = make_agent(["red", "red", "blue", ""])
+    agent, arm, mouth, _ = make_agent(["red", "red", "blue", ""], choose_for_me=False)
     agent.handle("put the red pill in bin 1")
     agent.handle("both")
     assert [m[1] for m in arm.moves] == ["top left", "top right"]
@@ -192,7 +199,7 @@ def test_agent_uncertain_colour_needs_yes():
 def test_agent_retry_then_give_up():
     agent, arm, mouth, _ = make_agent(["red", "", "", ""], fail_times=1)
     agent.handle("put the red pill in bin 1")
-    assert len(arm.moves) == 2 and "Done. The red pill is in bin 1." in mouth.lines
+    assert len(arm.moves) == 2 and "Done." in mouth.lines
     # 3 Dec: a missed pill no longer drops the rest of the task. Each pill: 2 tries now, then the
     # others, then 2 more tries at the end; then a summary and "Shall I try again?"
     agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], fail_times=99)
@@ -228,7 +235,7 @@ def test_agent_llm_free_wording_chat_describe_explain_stop():
     agent, arm, mouth, _ = make_agent(["red", "blue", "", ""], llm=llm)
     agent.handle("could you tidy up the holder into the first container")
     assert [m[0] for m in arm.moves] == ["red", "blue"]
-    assert "I found 2 pills. I will move the red pill to bin 1 and the blue pill to bin 1." in mouth.lines[0]
+    assert "Two pills: the red and the blue one into bin 1." in mouth.lines[0]
     agent.handle("how are you")
     assert mouth.lines[-1] == "I am fine, thank you."
     agent.handle("what do you see")
@@ -500,12 +507,13 @@ def test_target_numbers():
 
 
 def test_plural_colour_means_all_of_them():
+    # 7 Dec: "the red pill" with three red pills -> the robot takes one (they are the same)
     agent, arm, mouth, _ = make_agent(["red", "red", "blue", "red"])
     agent.handle("put the red pill in bin 2")
-    assert not arm.moves and "which one" in mouth.lines[-1].lower()
+    assert [m[1] for m in arm.moves] == ["top left"]
     agent.handle("put the red pills in bin 2")
     assert [m[1] for m in arm.moves] == ["top left", "top right", "bottom right"]
-    assert "First, the red pill in the top left hole." in mouth.lines
+    assert mouth.lines[-1] == "All done."
 
 
 def test_wrong_bin_number_keeps_the_question_open():

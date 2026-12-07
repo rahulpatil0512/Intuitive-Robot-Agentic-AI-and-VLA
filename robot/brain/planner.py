@@ -31,7 +31,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from robot.brain.language import _BIN_WORDS, _NUM, _NUM_RE, BASIC_COLORS, _SYNONYMS, canon_color, normalise, parse
 
 ACTIONS = ("plan", "ask", "chat", "cancel", "stop", "pause", "resume", "home", "goodbye", "ignore")
-STREAMED = ("chat", "ask", "goodbye")        # actions whose "say" is spoken while it is written
+STREAMED = ("chat", "goodbye")               # actions whose "say" is spoken while it is written
+# 7 Dec: "ask" is no longer spoken while written: the robot first checks whether it should ask at
+# all (equal pills: it chooses itself; no bin said: it proposes a plan) - nothing to take back.
 
 SYSTEM_PROMPT = """You are the brain of a robot arm that sorts pills. On the table: a pill holder with
 {n_holes} holes ({holes}) and {n_bins} bins numbered 1 to {n_bins}. The arm moves ONE pill at a
@@ -68,10 +70,10 @@ Rules for "plan":
   second bin", "the same bin" = LAST BIN). NEVER choose a bin yourself: if no bin was said,
   use "ask".
 - Resolve "all", "both", "the rest", "the other one" with the STATE.
-- WHICH PILL: if several pills fit (same colour, or no colour said) and the person did not say
-  which hole, "all", "both" or "any", use "ask" and name the holes. This also holds for counts
-  ("put one red pill in bin 2" with two red pills) and for splitting pills of one colour over
-  two bins ("one blue in bin 1, one blue in bin 2": ask which one goes to bin 1).
+- WHICH PILL: pills of the same colour are all the same to the person. "put one red pill in
+  bin 2" with two red pills: choose one yourself and plan it (do not ask). The same for splitting
+  ("one blue in bin 1, one blue in bin 2": plan one blue to bin 1, the other to bin 2).
+  Only if NO colour was said and the free pills have different colours, "ask" which one.
 - If only ONE pill fits ("the pill" and there is one pill), plan it: do not ask.
 - When the person answers your question, plan the WHOLE original request with that answer
   (all its pills and bins), not only the part the answer names.
@@ -88,19 +90,19 @@ Rules for "plan":
 - say for a plan: just "Okay." (the robot announces the plan itself).
 say: short, warm, spoken English, one or two sentences. Keep the FIRST sentence short (at most
   8 words): it is spoken while you still write. No lists, no markdown.
+- Talk like a person who shares the table: the person can see the table too. Do NOT list what
+  is on the table unless they ask what you see; the STATE line "already told" says what they know.
 
 Examples (STATE shortened):
 STATE: holes: top left = red, top right = red, bottom left = red, bottom right = blue. arm: idle. waiting: none. LAST BIN: none.
 "Pick all the red pills and put them in bin 2"
 {{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "top left", "bin": 2}}, {{"hole": "top right", "bin": 2}}, {{"hole": "bottom left", "bin": 2}}]}}
 "pick all the red pills, put 2 in bin 1 and one in bin 2"
-{{"action": "ask", "say": "Which red pill should go to bin 2: top left, top right or bottom left?", "mode": "add", "steps": []}}
-"the bottom left one"
 {{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "top left", "bin": 1}}, {{"hole": "top right", "bin": 1}}, {{"hole": "bottom left", "bin": 2}}]}}
 "put the blue one away"
 {{"action": "ask", "say": "Into which bin should I put the blue pill, 1 or 2?", "mode": "add", "steps": []}}
-"put the red pill in bin 1"
-{{"action": "ask", "say": "I see three red pills. Which one, or all of them?", "mode": "add", "steps": []}}
+"put a red pill in bin 1"
+{{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "top left", "bin": 1}}]}}
 "don't put the bottom right pill in bin 1"
 {{"action": "chat", "say": "Okay, I will leave the bottom right pill where it is.", "mode": "add", "steps": []}}
 STATE: holes: top left = red (moving now -> bin 2), top right = empty, bottom left = green, bottom right = blue. arm: moving the red pill from the top left hole to bin 2. waiting: bottom right (blue) -> bin 2. LAST BIN: 2.
@@ -129,14 +131,12 @@ STATE: holes: top left = red, top right = empty, bottom left = green (moving now
 {{"action": "chat", "say": "Okay. Put the pills back into the holes, then tell me what to move.", "mode": "add", "steps": []}}
 STATE: holes: top left = red, top right = blue, bottom left = empty, bottom right = red. arm: idle. waiting: none. LAST BIN: none.
 "put one red pill in bin 2"
-{{"action": "ask", "say": "I see two red pills, in the top left and the bottom right hole. Which one?", "mode": "add", "steps": []}}
+{{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "top left", "bin": 2}}]}}
 "put the pill in bin 1"
-{{"action": "ask", "say": "I see three pills: red, blue and red. Which one should go to bin 1?", "mode": "add", "steps": []}}
+{{"action": "ask", "say": "Which one: the red or the blue one?", "mode": "add", "steps": []}}
 STATE: holes: top left = empty, top right = blue, bottom left = blue, bottom right = empty. arm: idle. waiting: none. LAST BIN: none.
 "one blue pill in bin 1 and one blue pill in bin 2"
-{{"action": "ask", "say": "Which one should go to bin 1: top right or bottom left?", "mode": "add", "steps": []}}
-"the bottom left one"
-{{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "bottom left", "bin": 1}}, {{"hole": "top right", "bin": 2}}]}}
+{{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "top right", "bin": 1}}, {{"hole": "bottom left", "bin": 2}}]}}
 STATE: holes: top left = empty, top right = empty, bottom left = green, bottom right = empty. arm: idle. waiting: none. LAST BIN: 1.
 "put the pill in bin 2"
 {{"action": "plan", "say": "Okay.", "mode": "add", "steps": [{{"hole": "bottom left", "bin": 2}}]}}
@@ -230,6 +230,10 @@ class View:
     last_why: str = ""
     question: str = ""                                # the robot's open question, if any
     history: List[Tuple[str, str]] = field(default_factory=list)   # ("person"/"robot", text)
+    # 7 Dec, session memory: what the person asked earlier in this session and how it went, and
+    # what the robot already told them (so it does not describe the table again and again)
+    session: List[str] = field(default_factory=list)
+    told: str = ""
 
     def has_pill(self, hole: str) -> bool:
         return bool(self.table.get(hole, {}).get("occupied"))
@@ -264,7 +268,7 @@ def user_message(view: View, text: str) -> str:
                  f" bin {b} has {len(c)} pill{'s' if len(c) != 1 else ''} ({', '.join(c)})."
                  for b, c in sorted(view.bins.items()) if c)]
     if view.outside:
-        lines.append("outside the holder (seen, cannot be picked): "
+        lines.append("outside the holder (seen; the arm cannot pick these, it learned only the holes): "
                      + ", ".join(f"a {o['color']} pill {o['place']}" for o in view.outside) + ".")
     lines += [
              f"arm: {view.arm}.",
@@ -277,6 +281,11 @@ def user_message(view: View, text: str) -> str:
         lines.append(f"why you did the last move: {view.last_why}")
     if view.question:
         lines.append(f"your open question: {view.question}")
+    if view.session:
+        lines.append("earlier in this session:")
+        lines += [f"  {s}" for s in view.session]
+    if view.told:
+        lines.append(f"already told the person: {view.told}")
     if view.history:
         lines.append("recent conversation:")
         lines += [f"  {who}: {said}" for who, said in view.history]
@@ -511,10 +520,14 @@ def outside_problem(view: View, text: str) -> Optional[Problem]:
         if c in in_holder:
             continue
         where = [o["place"] for o in view.outside if o["color"] == c]
+        # "the red pill on the table": the place the person named first (7 Dec: it answered about
+        # the red pill in bin 1)
+        said = set(re.findall(r"[a-z0-9]+", text.lower())) - {"the", "a", "in", "on", "of", "pill", "pills", c}
+        where.sort(key=lambda w: -len(said & set(re.findall(r"[a-z0-9]+", w.lower()))))
         if where:
             return Problem(f"There is no {c} pill in the holder. The {c} pill is {where[0]}: it cannot be picked.",
-                           "outside", f"I see the {c} pill {where[0]}, but I can only pick pills from the "
-                                      "holder. Please put it into an empty hole, then ask me again.")
+                           "outside", f"The {c} one is {where[0]}. I can't pick it up there yet, I only learned "
+                                      "to pick from the holder. If you put it into a free hole, I'll take it.")
     return None
 
 
@@ -701,9 +714,14 @@ def _which_problems(plan: Plan, view: View, text: str, recent_user: List[str], w
             bins = {s.get("bin") for s in took}
             if len(took) == 1 and len(bins) == 1:
                 ask = f"Which one should go to bin {next(iter(bins))}?"
+            options = _join_words(cands).replace(" and ", " or ")
+            colours = [view.color(h) for h in cands]
+            if not c and all(colours) and len(set(colours)) == len(colours):
+                # different colours: name them, that is how a person tells them apart
+                options = "the " + _join_words(colours).replace(" and ", " or the ") + " one"
             out.append(Problem(f"There are {len(cands)} {name}s and the person did not say which one. "
                                "Use action ask: ask which one, or all of them.", "which",
-                               f"I see {n} {name}s, {where}. {ask}"))
+                               f"{ask.rstrip('?')}: {options}?"))
             continue
         bins = sorted({s.get("bin") for s in took if s.get("bin") is not None})
         if len(bins) > 1:
@@ -799,10 +817,9 @@ def _count_problems(steps: List[Dict[str, Any]], view: View, free: List[str], te
             ask = "Which one" if n == 1 else f"Which {_COUNT.get(n, n)}"
             bins = sorted({s.get("bin") for s in took if s.get("bin") is not None})
             to = f" should go to bin {bins[0]}" if len(bins) == 1 else ""
+            options = _join_words(cands).replace(" and ", " or ")
             out.append(Problem(f"The person asked for {n} {c} pill(s), your plan moves {len(took)}. "
-                               "Use action ask: ask which one.", "which",
-                               f"I see {_COUNT.get(len(cands), len(cands))} {c} pills, in "
-                               f"{_holes_text(cands)} hole{'s' if len(cands) > 2 else ''}. {ask}{to}?"))
+                               "Use action ask: ask which one.", "which", f"{ask}{to}: {options}?"))
         elif 0 < len(took) < n <= len(cands):
             out.append(Problem(f"The person asked for {n} {c} pills in total (see the recent conversation), "
                                f"your plan moves only {len(took)}. Plan ALL of them, with the hole the person "

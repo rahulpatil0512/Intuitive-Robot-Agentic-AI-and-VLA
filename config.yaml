@@ -12,6 +12,12 @@ scene:
   # what the VLA learns, so any pill works later. The robot's eyes find colours.
   # A white pill on the white holder is hard to see: check "python main.py look".
   pill_colors: [red, blue, green, black]
+  # 7 Dec: the robot understands the WHOLE table (robot/senses/scene_vlm.py): OpenCV finds every
+  # pill (holder, bins, table, on top of the holder, a bin's edge) with its pose (standing/lying);
+  # the VLM checks each one once from a close-up ("pill, or a cable?").
+  check_with_vlm: true
+  look_beyond_table: true     # also coloured things off the white board (the floor, the desk):
+                              # reported ONLY when the VLM says it is a pill
 
 # ---------------------------------------------------------------- hardware --
 robot:
@@ -124,6 +130,11 @@ vla:
   # a bin, 16 of 16 without). true = while the arm is at rest the model sees the bins as they look
   # empty (from data/scene_empty.png). The robot's eyes and the app still see the real bins.
   empty_bins_at_rest: true
+  # 7 Dec: every recording had ONE pill on the table. With a full holder the grasp was off to the
+  # side (pan > 2 deg off in 8 of 24 offline predictions, 5 of 24 with one pill; on the arm the
+  # gripper closed beside the pill). true = the OTHER pills (other holes, the table) look like the
+  # empty table to the policy until the arm is home again. The eyes and the app see everything.
+  only_target_visible: true
   # Arm phases (robot/arm_phases.py), measured on the 48 recordings: python main.py phase-check
   phases:
     leave: 15          # degrees away from rest = the arm left its rest pose
@@ -182,6 +193,8 @@ runtime:
   estop_key: esc          # this key stops the arm at once (it holds its position)
   health_log_s: 5         # LeRobot health line (loop Hz, latency) into logs/runtime_*.log
   return_home_on_exit: true
+  gil_switch_ms: 1.0      # Python thread switching while the arm runs (default 5 ms): the policy gets
+                          # its turn quickly next to the eyes, the voice and the app (0 = Python's default)
   # 5 flow-matching steps instead of the trained 10: chunk in ~0.47 s instead of ~0.8 s.
   # With 10 steps the next chunk arrived only ~70 ms before the arm ran out of actions,
   # so it often waited ~0.7 s (stop-and-go). Robot test 2026-11-24: 5 felt smoother.
@@ -192,6 +205,13 @@ runtime:
   # 10 steps samples the same trained model about 10x faster.
   policy_overrides_by_type:
     diffusion: {noise_scheduler_type: DDIM, num_inference_steps: 10}
+    # ACT (7 Dec): a new plan every 25 actions (0.8 s) instead of 50 (1.7 s): the last plan before
+    # the grasp is made closer to the pill (offline: pan error at the grasp 1.5 -> 1.0 deg when the
+    # plan is made 0.7 s instead of 1.5 s before). Measured: one ACT plan takes 22 ms while the GPU
+    # runs at full clock (1350 MHz) but ~118 ms when Windows/NVIDIA let it drop to 420-690 MHz (it
+    # does between plans), and the arm holds still while a plan is made. With the NVIDIA setting
+    # "Prefer maximum performance" for python.exe (docs/PHASE6_REPORT.md section 12) use 15.
+    act: {n_action_steps: 25}
   mock: false             # true = no arm, pretend motors (python main.py runtime-test --mock)
   mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
 
@@ -216,7 +236,13 @@ agent:
   verify_after_move: true        # look again and check the pill is gone
   verify_with_vlm: true          # the VLM checks too (slower, but it can see any colour)
   verify_bin: true               # also try to see the pill inside the bin
-  history_turns: 4               # how many earlier exchanges the LLM sees (person + robot)
+  history_turns: 8               # how many earlier exchanges the LLM sees (person + robot);
+                                 # older requests of the session are summed up ("earlier in this session")
+  # 7 Dec (intuitive): "put one red pill in bin 2" with three red pills: the robot takes one and
+  # says which (equal pills are the same to the person). false = it asks "which one?".
+  choose_for_me: true
+  talk: brief                    # brief = say the plan once, then only problems and "All done."
+                                 # full = also "First, ..." / "Done. The red pill is in bin 2." per pill
   stream_replies: true           # speak the first sentence while the LLM still writes the rest
 
 llm:                          # understands what you say

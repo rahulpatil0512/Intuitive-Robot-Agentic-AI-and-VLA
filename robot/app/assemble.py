@@ -16,8 +16,8 @@ from robot.config import resolve
 
 log = logging.getLogger(__name__)
 
-SAFETY = ("Before the arm moves: table clear, bins empty, arm in its rest pose, "
-          "one hand near the power switch.")
+SAFETY = ("Before the arm moves: no hands or large objects in its way, arm in its rest pose, "
+          "one hand near the power switch. Pills may lie anywhere (holder, bins, table).")
 WHISPER_HINT = ("Pick the red pill and put it in bin 2. Top left, top right, bottom left, bottom right. "
                 "Blue pill, green pill, black pill, white pill, yellow pill. Bin 1, bin 2. "
                 "Stop. Wait. Continue. Go home.")
@@ -310,6 +310,21 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
             pad = int(eyes.map.radius()) + 6      # the pill + its shadow
             return [(s.x, s.y, s.r + pad) for s in spots if s.where.startswith("bin")]
         runtime.patch_regions = pills_in_bins
+
+        def other_pills(target_hole: str):
+            """Every pill that is NOT the target (other holes, on the table / holder top): the policy
+            sees the empty table there, as in every recording (one pill on the table). Bins are
+            handled by the bin patch. 7 Dec: grasps beside the pill with a full holder."""
+            img = overhead_frame(cfg, runtime)()
+            holes, _, _ = eyes.measure(img)
+            pad = int(0.45 * eyes.map.spacing())
+            out = [(eyes.map.holes[h.name][0], eyes.map.holes[h.name][1], pad)
+                   for h in holes if h.occupied and h.name != target_hole]
+            for s in eyes.find_spots(img):
+                if not s.where.startswith("bin"):
+                    out.append((s.x, s.y, s.r + int(eyes.map.radius()) + 6))
+            return out
+        runtime.patch_others = other_pills
         if not eyes.ready:
             raise FileNotFoundError("Scene not set up. Run:  python main.py setup-scene")
         arm = PersistentArm(cfg, runtime)
@@ -342,6 +357,15 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
         progress("Live eyes", "ok", "detection running")
     agent.sim_table = sim_table
     agent.runtime = runtime
+    try:
+        from robot.senses.scene_vlm import SceneReader
+        agent.scene_reader = SceneReader(cfg, vlm if getattr(vlm, "enabled", False) else None, eyes)
+        agent.scene_reader.listeners.append(agent.on_scene_reading)
+        if live_parts is not None:
+            busy = live_parts[2]
+            closers.insert(0, agent.scene_reader.start_auto(lambda: bool(busy()) or agent.busy))
+    except Exception:  # noqa: BLE001
+        log.exception("scene reader not available")
     agent.key_stop_active = key_ok
     agent.closers = closers
     agent.warmup = warm
