@@ -371,3 +371,33 @@ training on the arm (your OK).
 **Checked:** 203 tests passed (1 skipped); eval-agent 61 of 62, 0 wrong moves; real-LLM simulator
 replays (greeting + sort offer -> yes; one red / one blue + one red; what do you see; what did I ask;
 a pill on the table; pick-from-anywhere with a pretend point model); mock runtime: 3 moves.
+
+## 13. 7 Dec afternoon: two robot sessions (15:15, 15:51), what broke and why
+
+**Arm froze after the grasp (15:51, 3 of 5 picks) - caused by the morning's change.** The traces show
+the model DID command the lift right after the grasp (shoulder lift 128-131) but the arm stayed at
+133.7: the gripper sat slightly pressed into the hole. With 25 actions per plan each plan held only
+the slow first degrees of the lift, the arm never broke free and every new plan started the same
+way. Back to 50 (as trained; 13:11 session: every grasped pill was carried). If the arm still stands
+still while holding the pill, the policy restarts in place (up to 2x) instead of going home and
+dropping the pill on the table. Ruled out offline: pills in the bins and the "other pills hidden"
+patch do not stop the carry (0 of 16 / 3 of 96 no-carry, same as without).
+
+**"Just stuck" after a good pick (15:15).** The arm was home 2 s after the release but parked 9-16
+deg off the exact rest pose; the move only ended after 25 s. Home = within 20 deg and still, the last
+degrees are driven smoothly. A release counts only over the bins. A hovering arm is restarted after
+6 s (recordings: never still longer than 2.7 s).
+
+**Understanding (15:15 log, now tests in `tests/test_robot_test_7dec.py`):** questions about the table
+answered from the scene (not the LLM); corrections ("there are 3 blue pills", "look again") make it look
+again; "the blue pill near bin 1" never takes a holder pill; "the other two" / "the rest" / "the other
+ones"; counted requests solved in fixed code when the LLM plan is wrong; "continue the previous task";
+a request made while stopped is offered after "go home"; "go home" while moving stops and goes home;
+never the same question twice; announcements only for VLM-confirmed pills, calm 3 s, one per 8 s.
+
+**Checked:** 224 tests passed; eval-agent 61 of 62, 0 wrong moves; real-LLM simulator replays of both
+sessions' sentences; mock runtime.
+
+**Still the model's limit:** the grasp point itself (top left: ~7 deg too far forward in both sessions).
+Fix: more demonstrations of the grasp (e.g. 6 more per hole) and a fine-tune - needs your recording
+time and OK.

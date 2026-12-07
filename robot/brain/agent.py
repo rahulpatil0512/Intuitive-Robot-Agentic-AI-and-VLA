@@ -443,7 +443,7 @@ class Agent:
             # carefully (VLM too) and answer honestly (7 Dec: it planned a move instead)
             state["trace"]["guard"] = "correction: look again"
             reading = self._reading(fresh=True)
-            said = answer_correction(corr[0], corr[1], reading)
+            said = answer_correction(corr[0], corr[1], reading, place_said(text))
             self.question, self.dialog = "", []
             self._say(state, said)
             self.tell_scene(said)
@@ -536,10 +536,9 @@ class Agent:
         r = self.scene_reader
         if r is not None:
             try:
-                latest = r.latest
-                if fresh or latest is None or time.time() - latest.t > 8:
-                    return r.read(use_vlm=fresh and not self.hands.busy())
-                return latest
+                # always a fresh OpenCV look (~10 ms; the VLM's earlier verdicts still apply);
+                # fresh=True also asks the VLM about new finds while the arm rests
+                return r.read(use_vlm=fresh and not self.hands.busy())
             except Exception:  # noqa: BLE001
                 log.exception("scene reading failed")
         try:
@@ -827,9 +826,12 @@ class Agent:
     def _choose_steps(self, view: Optional[View], text: str) -> List[Dict[str, Any]]:
         """Steps for a request whose colours, counts and bins were said, with the pills chosen by the
         robot ("put one red pill in bin 2" with three red pills). [] = it cannot be decided safely."""
-        if view is None or not self._equal_choice(view, text):
+        if view is None:
             return []
         need = said_counts_by_bin(text)
+        wild = any("*" in cs for cs in need.values())       # "the other ones", "the rest": any colour
+        if not wild and not self._equal_choice(view, text):
+            return []
         if not need:
             counts = said_counts(text)
             bins = {int(b) for b in re.findall(r"\bbin\s*(\d)\b", normalise_text(text))}

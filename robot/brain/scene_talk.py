@@ -84,9 +84,11 @@ _IS_THERE = re.compile(r"^(?:and |so |okay |ok |now )?(?:is there|are there|do y
                        r"is any|are any)\b")
 _WHERE = re.compile(r"^(?:and |so |okay |ok |now )?where (?:is|are|s)\b|\bwhere (?:they|it) (?:are|is)\b")
 _IN_PLACE = re.compile(r"\bwhat (?:is|s|do you see|can you see|have you got) (?:in|on) (?:the )?(holder|pill holder|bin \d|bins|table)\b")
-_CORRECTION = re.compile(r"\b(?:no|nope|wrong|not true|that s wrong|you are wrong|you re wrong|look again|"
-                         r"check again|count again|you missed|there are (?:total |in total )?(?:\d|one|two|three|four|five|six)|"
-                         r"there is (?:another|one more|also)|there are more)\b")
+# a statement about what is ON THE TABLE ("No, there are 3 blue pills", "you missed one", "look again"),
+# not a correction of a command ("No, not that pill, the other one")
+_CORRECTION = re.compile(r"\b(?:look again|check again|count again|look properly|you missed|you didn t see|"
+                         r"there are (?:total |in total |actually )?(?:\d|one|two|three|four|five|six|seven|eight)|"
+                         r"there is (?:another|one more|also)|there are more|i see (?:\d|two|three|four|five|six))\b")
 _WORDNUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
 
 
@@ -221,9 +223,11 @@ def answer_question(text: str, reading: Any) -> Optional[str]:
     return None
 
 
-def answer_correction(color: Optional[str], n: Optional[int], reading: Any) -> str:
-    """After a fresh look: agree, or say honestly what it sees and ask where the rest is."""
-    things = [x for x in getattr(reading, "things", []) if color is None or x.color == color]
+def answer_correction(color: Optional[str], n: Optional[int], reading: Any, place: Optional[str] = None) -> str:
+    """After a fresh look: agree, or say honestly what it sees and ask where the rest is.
+    place: where the person said they are ("there are 2 blue pills in the holder")."""
+    things = [x for x in getattr(reading, "things", []) if (color is None or x.color == color)
+              and (place is None or matches_place(x, place))]
     what = f"{color} " if color else ""
     have = len(things)
     if n is not None and have >= n:

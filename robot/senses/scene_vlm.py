@@ -212,9 +212,12 @@ class SceneReader:
         far: List[Any] = []
         vlm_on = use_vlm and self.check_with_vlm and self.vlm is not None and self.eyes.vlm_ok()
         rejected, others, used = 0, [], False
-        with self._busy:
+        import contextlib
+        # only VLM reads take the lock: a quick OpenCV look never waits behind a 3 s VLM question
+        with (self._busy if vlm_on else contextlib.nullcontext()):
             for s in scene.spots:                         # on the board: shown unless the VLM says "no"
-                ans = self._check(img, s) if vlm_on else ""
+                # no new VLM question: still use what it said before (a rejected reflection stays out)
+                ans = self._check(img, s) if vlm_on else self._cache.get((s.x // 12, s.y // 12, s.color), "")
                 used |= bool(ans)
                 s.checked = ans
                 if ans and not _is_pill(ans):

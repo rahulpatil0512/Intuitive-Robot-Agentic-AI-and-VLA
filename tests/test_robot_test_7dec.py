@@ -205,3 +205,24 @@ def test_a_pill_outside_is_announced_only_when_the_vlm_confirms_it():
     verdict["green"] = True
     c.run(60)
     assert len(mouth.lines) == 1 and "green" in mouth.lines[0] and "yellow" not in mouth.lines[0]
+
+
+def test_the_other_ones_means_every_pill_left_whatever_its_colour():
+    agent, arm, voice, eyes, llm = scene([plan(("top right", 2))], layout=["", "", "blue", "red"], outside=[])
+    agent.handle("Put the other ones in bin 2.")
+    assert sorted(arm.moves) == [("blue", "bottom left", 2), ("red", "bottom right", 2)]
+    agent.close()
+
+
+def test_a_correction_counts_only_the_place_it_names():
+    agent, arm, voice, eyes, llm = scene([])
+    agent.greet()
+    agent.handle("Look again, there are 2 blue pills in the holder.")
+    assert voice.lines[-1].startswith("You're right, I looked again: two blue pills - in the top right and bottom left holes")
+
+
+def test_no_not_that_one_is_not_a_scene_correction():
+    from robot.brain.scene_talk import is_correction
+    assert is_correction("No, not that pill, the other one.") is None
+    assert is_correction("No, there are total 3 blue pills.") == ("blue", 3)
+    assert is_correction("You missed one red pill") is not None
