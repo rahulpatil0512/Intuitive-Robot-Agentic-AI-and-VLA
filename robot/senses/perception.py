@@ -426,9 +426,19 @@ class Eyes:
             bins[number] = {k: v for k, v in classify_pixels(box).items() if k not in ("black", "white", "grey")}
         cover = 0.0
         if ref is not None and self.map.holes:
-            cx, cy = self.map.centre()
-            idx = self._mask(img.shape, "_centre", cx, cy, self.map.radius())
-            cover = float(np.abs(img[idx].astype(np.int16) - ref[idx].astype(np.int16)).mean())
+            # 7 Dec: % of the holder area that looks different from the empty table. A hand or the
+            # arm covers a large part of it; a pill lying ON the holder only ~2 %. (The old check -
+            # the holder's middle only - took a pill lying across the middle for a hand and paused
+            # the live eyes for good: holes and bins stayed "empty" on the 7 Dec robot test.)
+            xs = [p[0] for p in self.map.holes.values()]
+            ys = [p[1] for p in self.map.holes.values()]
+            d = int(0.9 * self.map.spacing())
+            h, w = img.shape[:2]
+            x1, x2 = max(0, min(xs) - d), min(w, max(xs) + d)
+            y1, y2 = max(0, min(ys) - d), min(h, max(ys) + d)
+            if x2 > x1 and y2 > y1:
+                diff = np.abs(img[y1:y2, x1:x2].astype(np.int16) - ref[y1:y2, x1:x2].astype(np.int16)).max(axis=2)
+                cover = float((diff > 45).mean() * 100.0)
         return holes, bins, cover
 
     # -- the whole table: pills in the bins and anywhere else (OpenCV only, ~5 ms) --

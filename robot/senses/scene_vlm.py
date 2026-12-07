@@ -181,8 +181,15 @@ class SceneReader:
         live = getattr(self.eyes, "live", None)
         if live is not None:
             img = live.last_frame()
+            if img is None:
+                return None, None
+            # the live (smoothed) scene only when it is settled and not paused; else a fresh look
+            # (7 Dec: the live eyes were paused from the start and the greeting said "no pills")
+            ready = getattr(live, "ready", lambda: True)()
+            if getattr(live, "paused", "") == "holder covered" or not ready:   # arm busy: the last calm scene
+                return img, self.cv_scene(img)
             sc = live.scene(timeout=0.0)
-            if img is not None and not getattr(sc, "spots_known", False):
+            if not getattr(sc, "spots_known", False):
                 sc = self.cv_scene(img)
             return img, sc
         src = getattr(self.eyes, "frame_source", None)

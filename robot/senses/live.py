@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 def live_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     defaults = {"enabled": True, "window": True, "view_fps": 15, "detect_hz": 10, "stable_frames": 8,
-                "color_share": 0.7, "cover_diff": 30, "after_move_quiet_s": 3.0, "announce": True,
+                "color_share": 0.7, "cover_diff": 25, "after_move_quiet_s": 3.0, "announce": True,
                 "announce_delay_s": 1.5, "wrist": False, "zoom": 3, "sim_move_s": 3.0,
                 "window_backend": "auto"}
     return {**defaults, **dict(cfg.get("live") or {})}

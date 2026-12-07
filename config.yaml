@@ -296,7 +296,8 @@ live:
   detect_hz: 10           # OpenCV checks per second (about 1 ms each)
   stable_frames: 8        # a hole changes only after 8 equal checks in a row (0.8 s): no flicker
   color_share: 0.7        # a colour change needs 70 % of those checks
-  cover_diff: 30          # middle of the holder this different from "empty" = hand or arm over it: pause
+  cover_diff: 25          # this % of the holder area changed = a hand or the arm over it: pause
+                          # (7 Dec: a pill lying ON the holder changes ~2 %, a hand most of it)
   after_move_quiet_s: 3   # changes this soon after the arm moved were made by the robot: not announced
   announce: true          # say scene changes ("I can see a red pill in the top left hole now")
   announce_delay_s: 1.5   # wait until the table is calm this long, then one sentence for everything
