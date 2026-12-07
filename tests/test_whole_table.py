@@ -90,7 +90,7 @@ def test_announces_a_pill_put_on_the_table_by_hand():
     c.run(15)
     assert len(mouth.lines) == 1
     assert mouth.lines[0].startswith("I can see a green pill on the table")
-    assert mouth.lines[0].endswith("now. I can only pick pills from the holder.")
+    assert mouth.lines[0].endswith("now.")
     table.clear_outside()
     c.run(15)
     assert mouth.lines[1].startswith("The green pill on the table") and mouth.lines[1].endswith("is gone.")
@@ -114,7 +114,7 @@ def test_describe_spot_change_sentences():
     assert describe_spot_change({("bin 1", "blue"): 2}, {("bin 1", "blue"): 1}) == \
         "The blue pill in bin 1 is gone."
     assert describe_spot_change({}, {("table", "red"): 2}, {("table", "red"): "on the table near bin 2"}) == \
-        "I can see 2 red pills on the table near bin 2 now. I can only pick pills from the holder."
+        "I can see 2 red pills on the table near bin 2 now."
 
 
 def test_bin_check_counts_pills_in_the_bin():
@@ -218,7 +218,7 @@ def test_app_sees_a_pill_dropped_on_the_table_and_explains(sim_app):
     assert any(s["where"] == "table" and s["color"] == "yellow" for s in st["table"]["spots"])
     assert app.layout()["area"] == [] or len(app.layout()["area"]) >= 3
     app.say("put the yellow pill in bin 1")
-    assert wait_for(lambda: any(i["who"] == "robot" and "can only pick pills from the holder" in i["text"]
+    assert wait_for(lambda: any(i["who"] == "robot" and "pick it up there yet" in i["text"]
                                 for i in app.feed.since(0)), 8)
     app.close()
 

@@ -63,3 +63,52 @@ def parse_task(task: str, holes: List[str]) -> Optional[Tuple[str, int]]:
     if not found or not m:
         return None
     return found[0], int(m.group(1))
+
+
+# ==================================================== "point" targets (7 Dec) ===
+# Pick from ANYWHERE: instead of "which hole" the model gets WHERE the pill is - its position in the
+# overhead picture and how it lies - plus the bin. The robot's eyes find that position (OpenCV +
+# VLM), so the same model can pick a pill in a hole, lying on the table or on top of the holder,
+# once it has seen such pickings in its training data (python main.py record-anywhere).
+#
+#   target_x.pos, target_y.pos      pill centre in the overhead picture, 0..1 (x / width, y / height)
+#   target_lie_c.pos, target_lie_s.pos   a pill lying on its side: cos / sin of TWICE the angle of its
+#                                   long axis (a capsule looks the same turned by 180 degrees);
+#                                   0, 0 = standing upright (in a hole)
+#   target_bin_1.pos, ...           the bin, one-hot (as before)
+POINT_KEYS = ["target_x.pos", "target_y.pos", "target_lie_c.pos", "target_lie_s.pos"]
+IMAGE_SIZE = (640, 480)
+
+
+def point_names(n_bins: int) -> List[str]:
+    return POINT_KEYS + [f"target_bin_{b}.pos" for b in range(1, n_bins + 1)]
+
+
+def point_vector(x: float, y: float, angle: Optional[float], bin_: int, n_bins: int,
+                 size: Tuple[int, int] = IMAGE_SIZE) -> List[float]:
+    import math
+    if not 1 <= int(bin_) <= n_bins:
+        raise ValueError(f"Bin must be 1..{n_bins}, got {bin_}")
+    c = s = 0.0
+    if angle is not None:
+        c, s = math.cos(math.radians(2 * angle)), math.sin(math.radians(2 * angle))
+    vec = [round(float(x) / size[0], 4), round(float(y) / size[1], 4), round(c, 4), round(s, 4)]
+    vec += [1.0 if b == int(bin_) else 0.0 for b in range(1, n_bins + 1)]
+    return vec
+
+
+def spot_label(x: int, y: int, angle: Optional[float] = None) -> str:
+    """How a point target travels through the hands and the runtime instead of a hole name."""
+    return f"spot:{int(x)},{int(y)}" + (f",{float(angle):.0f}" if angle is not None else "")
+
+
+def parse_spot(label: str) -> Optional[Tuple[int, int, Optional[float]]]:
+    """'spot:320,250,35' -> (320, 250, 35.0); 'spot:320,250' -> (320, 250, None); else None."""
+    m = re.match(r"^spot:(-?\d+),(-?\d+)(?:,(-?\d+(?:\.\d+)?))?$", str(label or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), (float(m.group(3)) if m.group(3) is not None else None)
+
+
+def is_point_dataset(names: List[str]) -> bool:
+    return all(k in names for k in POINT_KEYS[:2])

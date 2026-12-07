@@ -522,8 +522,8 @@ def describe_spot_change(before: Dict[Tuple[str, str], int], after: Dict[Tuple[s
     parts = []
     if seen:
         parts.append("I can see " + _join(seen) + " now.")
-        if loose_new:
-            parts.append("I can only pick pills from the holder.")
+        # 7 Dec: no "I can only pick pills from the holder." after every pill on the table (it repeated
+        # itself); the robot says what it can do when the person asks it to move such a pill
     emptied = sorted({k[0] for k in gone if k[0].startswith("bin")
                       and not any(v for kk, v in after.items() if kk[0] == k[0])})
     for where in emptied:

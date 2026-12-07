@@ -272,6 +272,8 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
             eyes = Eyes(cfg, vlm, frame_source=table.render, scene_map=table.scene_map(cfg),
                         reference=table.reference())
             arm = SimArm(table, move_s=float(live_cfg(cfg)["sim_move_s"]))
+            # pretend an anywhere model (point targets) in the simulator: live.sim_picks_anywhere
+            arm.picks_anywhere = bool((cfg.get("live") or {}).get("sim_picks_anywhere", False))
             live_parts = (eyes, table, arm.busy, arm.status)
         else:
             eyes = SimEyes(layout)
@@ -315,14 +317,19 @@ def build_agent(cfg, voice, sim, ears=None, live_on=True, sync=True, warm=None,
             """Every pill that is NOT the target (other holes, on the table / holder top): the policy
             sees the empty table there, as in every recording (one pill on the table). Bins are
             handled by the bin patch. 7 Dec: grasps beside the pill with a full holder."""
+            from robot.body.target import parse_spot
             img = overhead_frame(cfg, runtime)()
             holes, _, _ = eyes.measure(img)
             pad = int(0.45 * eyes.map.spacing())
             out = [(eyes.map.holes[h.name][0], eyes.map.holes[h.name][1], pad)
                    for h in holes if h.occupied and h.name != target_hole]
+            target = parse_spot(target_hole)              # pick-from-anywhere: keep THAT pill visible
             for s in eyes.find_spots(img):
-                if not s.where.startswith("bin"):
-                    out.append((s.x, s.y, s.r + int(eyes.map.radius()) + 6))
+                if s.where.startswith("bin"):
+                    continue
+                if target is not None and (s.x - target[0]) ** 2 + (s.y - target[1]) ** 2 <= 25 ** 2:
+                    continue
+                out.append((s.x, s.y, s.r + int(eyes.map.radius()) + 6))
             return out
         runtime.patch_others = other_pills
         if not eyes.ready:

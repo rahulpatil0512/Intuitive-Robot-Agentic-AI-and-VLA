@@ -28,7 +28,7 @@ cd E:\Rahul\Intuitive_Robot
 ## B. Setup on the day (arm switched off)
 
 - [ ] Holder, bins, cameras and lamps exactly where they were when recording. Nothing moved.
-- [ ] **Bins empty**, the paper "1" and "2" next to them (for people and the video).
+- [ ] Pills wherever you like (holder, bins, table); the paper "1" and "2" next to the bins (for people and the video).
 - [ ] Pills ready: red and blue (trained), others only if you tested them. A white pill on the white
       holder is hard to see: leave it out or test it first.
 - [ ] Arm in its **rest pose**, power on, nothing in its way.

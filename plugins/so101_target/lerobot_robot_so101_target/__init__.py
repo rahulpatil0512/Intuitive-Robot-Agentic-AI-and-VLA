@@ -44,10 +44,20 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
-def target_names(holes: List[str], n_bins: int) -> List[str]:
+def target_names(holes: List[str], n_bins: int, mode: str = "hole") -> List[str]:
     """Same names and order as robot/body/target.py (the training data)."""
+    if mode == "point":
+        return ([f"{TARGET_PREFIX}{k}.pos" for k in ("x", "y", "lie_c", "lie_s")]
+                + [f"{TARGET_PREFIX}bin_{b}.pos" for b in range(1, n_bins + 1)])
     return ([f"{TARGET_PREFIX}{slug(h)}.pos" for h in holes]
             + [f"{TARGET_PREFIX}bin_{b}.pos" for b in range(1, n_bins + 1)])
+
+
+def _spot(label: str):
+    m = re.match(r"^spot:(-?\d+),(-?\d+)(?:,(-?\d+(?:\.\d+)?))?$", str(label or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), (float(m.group(3)) if m.group(3) is not None else None)
 
 
 # =================================================================== config ===
@@ -57,6 +67,12 @@ class SO101TargetConfig(SOFollowerRobotConfig):
     # Hole names in the SAME order as in training (config.yaml scene.holes).
     holes: List[str] = field(default_factory=lambda: list(DEFAULT_HOLES))
     n_bins: int = 2
+    # "hole": 4 hole numbers + bins (the first models). "point": WHERE the pill is (x, y in the
+    # overhead picture, 0..1) + how it lies + the bin (robot/body/target.py, pick from anywhere).
+    target_mode: str = "hole"
+    # point mode: the hole centres in overhead-picture pixels, so "top left" still works
+    hole_points: Dict[str, List[float]] = field(default_factory=dict)
+    image_size: List[int] = field(default_factory=lambda: [640, 480])
 
 
 @RobotConfig.register_subclass("so101_target_mock")
@@ -89,7 +105,8 @@ class SO101Target(SOFollower):
         super().__init__(config)
         self.config = config
         self._target_lock = threading.Lock()
-        self._target_names = target_names(list(config.holes), int(config.n_bins))
+        self.target_mode = str(getattr(config, "target_mode", "hole") or "hole")
+        self._target_names = target_names(list(config.holes), int(config.n_bins), self.target_mode)
         self._target: Dict[str, float] = {n: 0.0 for n in self._target_names}
         self._listeners: List[Callable[[Dict[str, Any], float], None]] = []
         self._last_obs: Optional[Dict[str, Any]] = None
@@ -119,7 +136,9 @@ class SO101Target(SOFollower):
 
     # ------------------------------------------------------------- target --
     def set_target(self, hole: str, bin_: int) -> Dict[str, float]:
-        """Choose the hole and the bin. Takes effect from the next observation."""
+        """Choose the hole (or, point mode: 'spot:x,y[,angle]') and the bin. From the next observation on."""
+        if self.target_mode == "point":
+            return self._set_point(hole, bin_)
         holes = list(self.config.holes)
         key = slug(hole)
         if key not in [slug(h) for h in holes]:
@@ -132,6 +151,30 @@ class SO101Target(SOFollower):
         with self._target_lock:
             self._target = new
             self.target_label = f"{hole} -> bin {int(bin_)}"
+        return dict(new)
+
+    def _set_point(self, where: str, bin_: int) -> Dict[str, float]:
+        import math
+        if not 1 <= int(bin_) <= int(self.config.n_bins):
+            raise ValueError(f"Bin must be 1..{self.config.n_bins}, got {bin_}")
+        spot = _spot(where)
+        if spot is None:
+            pts = {slug(k): v for k, v in (getattr(self.config, "hole_points", {}) or {}).items()}
+            if slug(where) not in pts:
+                raise ValueError(f"Unknown place '{where}': not a hole with a known position, not 'spot:x,y'")
+            x, y = pts[slug(where)][:2]
+            spot = (x, y, None)                        # a pill in a hole stands upright
+        x, y, angle = spot
+        w, h = (list(getattr(self.config, "image_size", [640, 480])) + [640, 480])[:2]
+        c = s = 0.0
+        if angle is not None:
+            c, s = math.cos(math.radians(2 * angle)), math.sin(math.radians(2 * angle))
+        vals = [round(float(x) / w, 4), round(float(y) / h, 4), round(c, 4), round(s, 4)]
+        vals += [1.0 if b == int(bin_) else 0.0 for b in range(1, int(self.config.n_bins) + 1)]
+        new = dict(zip(self._target_names, vals))
+        with self._target_lock:
+            self._target = new
+            self.target_label = f"{where} -> bin {int(bin_)}"
         return dict(new)
 
     def clear_target(self) -> None:

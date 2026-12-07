@@ -136,6 +136,17 @@ class SimArm:
         if self.fail_times > 0:
             self.fail_times -= 1
             return 0                          # arm ran, but the pill is still there
+        if str(hole).startswith("spot:"):
+            # pick-from-anywhere (pretend): the loose pill nearest to that point goes into the bin
+            from robot.body.target import parse_spot
+            x, y, _ = parse_spot(hole) or (0, 0, None)
+            loose = getattr(self.eyes, "loose", None)
+            if loose:
+                with getattr(self.eyes, "_lock"):
+                    i = min(range(len(loose)), key=lambda k: (loose[k][1] - x) ** 2 + (loose[k][2] - y) ** 2)
+                    color = loose.pop(i)[0]
+                self.eyes.bins.setdefault(bin_, []).append(color)
+            return 0
         self.eyes.bins.setdefault(bin_, []).append(self.eyes.layout.get(hole, ""))
         self.eyes.layout[hole] = ""
         return 0

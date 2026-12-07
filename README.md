@@ -29,8 +29,10 @@ Everything runs on this lab PC (Windows 11, 2 working RTX 2080 Ti). Nothing goes
 ## 1. Use it (every day)
 
 ### Before you start
-- Table clear around the arm, both bins empty, the arm in its rest pose.
-- Pills in the holder (any colours; red, blue, green and black work best).
+- No hands or large objects in the arm's way, the arm in its rest pose.
+- Pills wherever they are: in the holder, in the bins, lying on the table or on top of the holder.
+  The robot looks at the whole table first and tells you what it sees (red, blue, green and black
+  work best).
 - One hand near the arm's power switch.
 
 ### Start
@@ -44,13 +46,15 @@ python main.py
 
 A window opens:
 
-1. **Before we start** - tick the four safety points, choose the **arm model** (the default is
+1. **Before we start** - tick the three safety points, choose the **arm model** (the default is
    preselected; every trained model on this PC is listed, also ACT or Diffusion Policy once trained),
    then **Start the robot**.
 2. **Getting ready** - every part loads once, about a minute: model servers, language model, vision
    model, voice, speech recognition, the arm (policy + motors + cameras + a warm-up), live eyes.
    Each line turns green when it is ready.
-3. **Ready** - a confirmation with the loading time, and the robot greets you and says what it sees.
+3. **Ready** - a confirmation with the loading time, and the robot greets you, says once what is on
+   the table (also pills in the bins, lying on the table or on the holder) and offers something
+   useful ("Shall I sort them by colour, ...?" - say "yes").
 4. **The console** - from now on it runs until you end the session:
    - left: the **live camera** with the holes and bins drawn on it (coloured ring = pill seen, dashed
      green = empty hole, the hole and bin of the current move are highlighted; pills in the bins and
@@ -69,9 +73,11 @@ A window opens:
 | "Put the red pill in bin 2." | does it |
 | "Top left to bin 1 and bottom right to bin 2." | two moves, in this order |
 | "Put all the pills in bin 1." / "Everything except the blue one into bin 2." | one move per pill |
-| "Put one red pill in bin 2." (two red pills on the table) | asks **which one**; answer "the bottom right one" |
-| "One blue pill in bin 1 and one in bin 2." (two blue pills) | asks which one goes to bin 1, then moves both |
-| "...any one of them" / "you choose" | lets the robot choose |
+| "Put one red pill in bin 2." (two red pills on the table) | takes one and says which ("I'll take the red one from the top left, into bin 2.") - equal pills are the same to you |
+| "One blue pill in bin 1 and one in bin 2." (two blue pills) | does both at once |
+| "Put the pill in bin 1." (a red and a blue pill) | asks "Which one: the red or the blue one?" |
+| "What can you do?" | says honestly what it can do with the model it runs |
+| "What did I ask you before?" | it remembers the session (requests, results, what it told you) |
 | "What do you see?" / "What are you doing?" / "How many pills are left?" | answers, also while the arm moves |
 | "After this, the green one to bin 1." (while it moves) | queues it |
 | "No, put the blue one in bin 1." / "Skip the blue one." / "Do the red one first." | changes the waiting steps |
@@ -80,7 +86,7 @@ A window opens:
 | "Your choice." / "You decide." / "The bottom left one." (after "which one?") | completes the WHOLE request you made |
 | (a pill it cannot grasp) | tries once more, goes on with the other pills, tries it again at the end, then: "Shall I try again?" |
 | "Continue." after Stop + "Go home" | finishes what the stop interrupted |
-| "Put the yellow pill in bin 2." (it lies on the table or in a bin) | "I see the yellow pill on the table near bin 2, but I can only pick pills from the holder." |
+| "Put the yellow pill in bin 2." (it lies on the table or in a bin) | "The yellow one is lying on the table near bin 2. I can't pick it up there yet ..." - with a **pick-from-anywhere model** (section 7) it picks it where it lies |
 | **"Stop"** (anywhere in a sentence) / **Esc** / the STOP button | the arm stops at once and holds its position |
 | "Wait" / "Continue" | pauses after the current pill / goes on |
 | "Go home" | after a stop: slowly back to the rest pose |
@@ -115,7 +121,14 @@ the table card to change its pill. Pills outside the holder, typed into the conv
 
 ---
 
-## 2. Status (2 Dec 2026)
+## 2. Status (7 Dec 2026)
+
+7 Dec: whole-scene understanding (OpenCV finds every pill with its place and pose, the vision model
+checks each find), a robot that talks like a person (no "which one?" for equal pills, no scene
+recital, session memory), the policy sees only its target pill, and the pick-from-anywhere pipeline
+(needs new recordings + a training, see section 7). Details: `docs/PHASE6_REPORT.md` section 12.
+
+Earlier (2 Dec):
 
 | Wish | Result |
 |---|---|
@@ -274,6 +287,20 @@ Policy 28 Hz (with DDIM, 10 steps; 13 Hz with the default 100 steps). On this PC
 11 GB) smolvla, act and diffusion fit; pi0.5 needs a 24+ GB GPU. Diffusion Policy needs
 `pip install --no-deps diffusers==0.39.0 lazy-importer==0.1.0` (see `requirements.txt`).
 
+**Pick from anywhere (7 Dec).** A *point* model gets WHERE the pill is (x, y in the overhead picture
+and how it lies) instead of a hole number; the robot's eyes find that point for any pill they see.
+1. `python main.py record-anywhere --count 40` - one pill per episode, placed where the plan says
+   (lying on the table near the holder, on top of the holder, near a bin, ...), picked with the
+   leader arm into the bin it says. New dataset `..._anywhere`; nothing old is changed.
+2. `python main.py make-point-dataset` - the hole recordings (their point = the hole's centre) + the
+   anywhere recordings (their point is found automatically: the pill that is there in the first
+   picture and gone in the last; checked on the 48 hole recordings: 48 of 48 found) -> `datasets\intuitive_pills_point`.
+3. `python main.py train --model act --dataset intuitive_pills_point --gpu 1` (needs your OK, hours).
+4. Pick the new model on the start screen: the robot then picks pills on the table where they lie
+   ("Put the green pill in bin 2" -> "I'll take the green one on the table near bin 2, into bin 2.").
+   Never from a bin (that is the finished place) and never from the floor (out of reach).
+   Try it without the arm: `live.sim_picks_anywhere: true` and `start_robot.bat --sim`.
+
 ---
 
 ## 8. Problems and fixes
@@ -284,6 +311,7 @@ Policy 28 Hz (with DDIM, 10 steps; 13 Hz with the default 100 steps). On this PC
 | "Could not start" in the window | the message names the part; `python main.py check` |
 | A line stays "loading" for minutes | Ollama: `ollama list`; the arm: USB / power, `--sim` to test the rest |
 | The robot answers its own voice | lower the speaker, or use a headset |
+| The arm stutters / `infer` of 110-125 ms in `logsuntime_*.log` | the GPU drops its clock between plans: NVIDIA Control Panel -> Manage 3D settings -> Program settings -> `python.exe` of env robot_v2 -> Power management mode: **Prefer maximum performance**; then `act: {n_action_steps: 15}` in `config.yaml` |
 | It does not react to speech | microphone button not muted? Windows default microphone? `audio.input_device` |
 | It cuts its own sentences | a noise was taken as you talking: raise `listen.barge_confirm_s` |
 | The arm waits at rest | the stall detector restarts it; with the old model this is the learned wait |

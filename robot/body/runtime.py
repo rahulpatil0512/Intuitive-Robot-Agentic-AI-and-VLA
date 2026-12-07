@@ -262,8 +262,15 @@ class VLARuntime:
                 log.info("policy setting %s = %s (config.yaml runtime overrides)", k, v)
 
         r = self.cfg["robot"]
+        # 7 Dec: a model trained with POINT targets (where the pill is) picks from anywhere
+        from robot.body.models import target_mode
+        self.target_mode = target_mode(policy)
+        self.picks_anywhere = self.target_mode == "point"
+        extra = {}
+        if self.picks_anywhere:
+            extra = {"target_mode": "point", "hole_points": self._hole_points()}
         if self.mock:
-            rcfg = plugin.SO101TargetMockConfig(id="mock", holes=self.holes, n_bins=self.n_bins,
+            rcfg = plugin.SO101TargetMockConfig(id="mock", holes=self.holes, n_bins=self.n_bins, **extra,
                                                 frames_file=str(resolve(str(self.rc.get("mock_frames") or "")))
                                                 if self.rc.get("mock_frames") and resolve(str(self.rc.get("mock_frames"))).is_file()
                                                 else "",
@@ -271,7 +278,7 @@ class VLARuntime:
         else:
             cams = camera_configs(self.cfg)
             rcfg = plugin.SO101TargetConfig(port=str(r["port"]), id=str(r["id"]), cameras=cams,
-                                            holes=self.holes, n_bins=self.n_bins)
+                                            holes=self.holes, n_bins=self.n_bins, **extra)
 
         kind = str(self.rc.get("inference", "auto")).lower()
         if kind == "auto":
@@ -441,7 +448,20 @@ class VLARuntime:
         return out
 
     def prompt(self, hole: str, bin_: int) -> str:
+        if getattr(self, "picks_anywhere", False):
+            # point models: WHERE comes from the numbers; the sentence is the same for every pill
+            return str(self.cfg["vla"].get("prompt_anywhere", "Pick the pill and place it in bin {bin}.")
+                       ).format(bin=int(bin_))
         return str(self.cfg["vla"]["prompt"]).format(hole=hole, bin=int(bin_), color="")
+
+    def _hole_points(self) -> Dict[str, List[float]]:
+        import json
+        scene = resolve(str((self.cfg.get("perception") or {}).get("scene_file", "data/scene.json")))
+        try:
+            return {k: [float(v[0]), float(v[1])] for k, v in
+                    json.loads(scene.read_text(encoding="utf-8")).get("holes", {}).items()}
+        except (OSError, ValueError):
+            return {}
 
     # -------------------------------------------------------- observation --
     def _on_observation(self, obs: Dict[str, Any], now: float) -> None:
@@ -846,6 +866,11 @@ class PersistentArm:
         self.cfg = cfg
         self.runtime = runtime
         self.last: Optional[MoveResult] = None
+
+    @property
+    def picks_anywhere(self) -> bool:
+        """The model was trained with point targets: it can pick pills outside the holes too."""
+        return bool(getattr(self.runtime, "picks_anywhere", False))
 
     def prompt(self, color: Optional[str], hole: str, bin_: int) -> str:
         return str(self.cfg["vla"]["prompt"]).format(color=color or "", hole=hole, bin=bin_)

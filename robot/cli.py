@@ -20,6 +20,9 @@
     python main.py trim-dataset       idle time of the recordings + a trimmed copy (--analyse = numbers only)
     python main.py train --trimmed --gpu 1   train the VLA (--resume to continue, --dry-run to print)
     python main.py train --model act --trimmed --gpu 1   train another LeRobot policy (act, diffusion, ...)
+    python main.py record-anywhere    PICK FROM ANYWHERE: record pickings of pills lying anywhere
+    python main.py make-point-dataset ... + the hole recordings -> one dataset with point targets
+    python main.py train --model act --dataset intuitive_pills_point --gpu 1   train the anywhere model
     python main.py models             every trained model: type, checkpoint, usable on the arm
 
   TESTS AND MEASUREMENTS (no arm unless it says so)
@@ -37,6 +40,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import logging
 import sys
 
@@ -94,6 +98,12 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--trimmed", action="store_true", help="train on the trimmed copy (trim-dataset)")
     sp.add_argument("--gpu", type=int, default=None, help="train on this GPU only (0 or 1)")
     sp.add_argument("--model", default=None, help="which entry of training.policies (smolvla, act, diffusion, ...)")
+    sp.add_argument("--dataset", default="", help="train on this dataset folder in datasets/ (e.g. a point dataset)")
+    sp = sub.add_parser("record-anywhere", help="record pickings of pills lying anywhere (leader arm)")
+    sp.add_argument("--count", type=int, default=40, help="how many episodes in total")
+    sp = sub.add_parser("make-point-dataset", help="hole + anywhere recordings -> one dataset with point targets")
+    sp.add_argument("--src", action="append", default=[], help="a recorded dataset folder (repeat for more)")
+    sp.add_argument("--out", default="intuitive_pills_point", help="name of the new dataset in datasets/")
     sub.add_parser("models", help="every trained model on this PC")
     sp = sub.add_parser("check-model")
     sp.add_argument("--policy", default="", help="a pretrained_model folder (default: the model in use)")
@@ -191,7 +201,29 @@ def _run(args, cfg) -> int:  # noqa: C901 - one plain dispatch
                 print(f"[ERROR] --model {args.model}: not in training.policies ({', '.join(known)})")
                 return 2
             cfg["training"]["policy"] = args.model
-        return c.cmd_train(cfg, args.resume, args.dry_run, trimmed=args.trimmed, gpu=args.gpu)
+        if args.dataset:
+            from robot.config import resolve as _resolve
+            root = _resolve(str((cfg.get("trim") or {}).get("dir", "datasets"))) / args.dataset
+            if not (root / "meta" / "info.json").is_file():
+                print(f"[ERROR] no dataset at {root}")
+                return 2
+            cfg["dataset"]["dir"], cfg["dataset"]["name"] = str(root.parent), args.dataset
+        return c.cmd_train(cfg, args.resume, args.dry_run, trimmed=args.trimmed and not args.dataset, gpu=args.gpu)
+    if cmd == "record-anywhere":
+        from robot.tools.point_dataset import cmd_record_anywhere
+        return cmd_record_anywhere(cfg, args.count)
+    if cmd == "make-point-dataset":
+        from robot.tools.point_dataset import make_point_dataset
+        ds = cfg["dataset"]
+        srcs = args.src or [str(Path(str((cfg.get("trim") or {}).get("dir", "datasets"))) /
+                                str((cfg.get("trim") or {}).get("name") or ds["name"])),
+                            str(Path(str(ds["dir"])) / f"{ds.get('recorded_name', 'intuitive_pills')}_anywhere")]
+        srcs = [s for s in srcs if (Path(s) / "meta" / "info.json").is_file() or
+                (Path(__file__).resolve().parents[1] / s / "meta" / "info.json").is_file()]
+        if not srcs:
+            print("[ERROR] no recorded dataset found. Record first:  python main.py record-anywhere")
+            return 2
+        return make_point_dataset(cfg, srcs, args.out)
     if cmd == "models":
         return c.cmd_models(cfg)
     if cmd == "check-labels":

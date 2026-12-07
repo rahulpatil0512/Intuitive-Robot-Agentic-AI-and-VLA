@@ -120,6 +120,9 @@ vla:
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
   prompt: "Pick the pill from the {hole} hole and place it in bin {bin}."
+  # Pick-from-anywhere models (point targets, python main.py make-point-dataset): WHERE the pill is
+  # comes from the numbers (x, y, how it lies), so every pick has the same sentence.
+  prompt_anywhere: "Pick the pill and place it in bin {bin}."
   # The model gets the target hole and bin as 6 extra numbers (robot/body/target.py and the
   # robot plugin plugins/so101_target). Needs a model trained on the converted dataset.
   retries: 1                  # try again once at once if the pill is still in its hole
@@ -300,6 +303,7 @@ live:
   wrist: false            # also show the wrist camera (key w in the window toggles it)
   zoom: 3                 # holder close-up in the window (0 = off)
   sim_move_s: 3           # chat --sim: how long a pretend move takes
+  sim_picks_anywhere: false  # --sim: pretend the arm runs a pick-from-anywhere model (point targets)
 
 # ------------------------------------------------------------------ speech --
 stt:

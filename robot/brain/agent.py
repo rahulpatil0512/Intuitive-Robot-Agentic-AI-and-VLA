@@ -505,6 +505,41 @@ class Agent:
                     last_why=self.last_why, question=self.question, history=history,
                     session=self._session_notes(), told=self._told_note(table, outside))
 
+    def _outside_steps(self, view: View, text: str) -> tuple:
+        """Pick-from-anywhere steps for the pills of the colours said that lie OUTSIDE the holder
+        (on the table, on top of the holder). Never from a bin (that is the finished place) and
+        never from the floor (out of reach). Returns (steps, question): question = "" -> do it."""
+        from robot.body.target import spot_label
+        from robot.brain.planner import said_colors
+        want, _ = said_colors(text)
+        reading = getattr(self.scene_reader, "latest", None)
+        if reading is None or not want:
+            return [], ""
+        area = None
+        try:
+            area = self.eyes._spot_masks((480, 640))["area"]
+        except Exception:  # noqa: BLE001
+            pass
+        cands = [t for t in reading.things if t.color in want and t.on in ("table", "holder top")
+                 and t.x >= 0 and (area is None or bool(area[min(479, t.y), min(639, t.x)]))]
+        if not cands:
+            return [], ""
+        counts = said_counts(text)
+        steps = []
+        for c in want:
+            mine = [t for t in cands if t.color == c]
+            n = len(mine) if re.search(r"\b(?:all|both|every)\b", normalise_text(text)) else counts.get(c, 1)
+            steps += [{"hole": spot_label(t.x, t.y, getattr(t, "angle", None) if t.pose == "lying" else None),
+                       "where": t.where, "color": t.color} for t in mine[:n]]
+        bins = {int(b) for b in re.findall(r"\bbin\s*(\d)\b", normalise_text(text))}
+        bins = {b for b in bins if 1 <= b <= self.n_bins}
+        if len(bins) == 1:
+            b = next(iter(bins))
+            return [{**s, "bin": b} for s in steps], ""
+        steps = [{**s, "bin": 1} for s in steps]
+        what = f"the {steps[0]['color']} one {steps[0]['where']}" if len(steps) == 1 else "them"
+        return steps, f"Shall I put {what} in bin 1?"
+
     def _session_notes(self) -> List[str]:
         """The person's earlier requests in this session and how they went (newest last)."""
         notes = []
@@ -555,6 +590,19 @@ class Agent:
                 self._queue(state, steps, pend["mode"], pend["text"])
                 return state
         out = outside_problem(view, state["text"]) if parse(state["text"]).items else None
+        if out is not None and getattr(self.arm, "picks_anywhere", False):
+            # 7 Dec: a model trained with point targets picks the pill where it lies
+            steps, question = self._outside_steps(view, state["text"])
+            if steps and question:
+                self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": "add", "text": state["text"]}
+                state["trace"]["asked"] = "propose bin (pick anywhere)"
+                self._ask(state, question)
+                return state
+            if steps:
+                state["trace"]["answer"] = "pick anywhere: " + ", ".join(f"{s['where']}->{s['bin']}" for s in steps)
+                self.question, self.dialog = "", []
+                self._queue(state, steps, "add", state["text"])
+                return state
         if out is not None:
             # a pill that lies in a bin or on the table: fixed answer, no LLM (2 Dec: the LLM
             # copied its "I do not see a yellow pill" example although it saw it on the table)
@@ -1178,8 +1226,8 @@ class Agent:
             spots = [s for s in getattr(scene, "spots", []) if color and s.color == color]
             if not spots:
                 return None
-            return (f"I see the {color} pill {spots[0].place()}, but I can only pick pills from the holder. "
-                    "Please put it into an empty hole, then ask me again.")
+            return (f"The {color} one is {spots[0].place()}. I can't pick it up there yet, I only learned "
+                    "to pick from the holder. If you put it into a free hole, I'll take it.")
 
         if not occupied:
             said = next((outside(it.color) for it in items if outside(it.color)), None)
@@ -1265,6 +1313,8 @@ class Agent:
         if len(steps) == 1:
             s = steps[0]
             what = f"the {s['color']} one" if s.get("color") else "that pill"
+            if s.get("where"):
+                return f"I'll take {what} {s['where']}, into bin {s['bin']}."
             return f"I'll take {what} from the {s['hole']}, into bin {s['bin']}."
         words = {2: "two", 3: "three", 4: "four"}
         if len({s["bin"] for s in steps}) == 1 and len({s.get("color") for s in steps}) == 1:

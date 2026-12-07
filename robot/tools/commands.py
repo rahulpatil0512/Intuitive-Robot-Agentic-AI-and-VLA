@@ -390,7 +390,7 @@ def cmd_runtime_test(cfg, mock, steps_text, switch, estop_after, policy, frozen)
     for n, (h, b) in enumerate(steps, 1):
         print(f"  {n}. {h} hole -> bin {b}")
     mock = bool(mock or config_mock(cfg))
-    if not mock and not ask_arm_moves("Put a pill in each of these holes. Bins empty."):
+    if not mock and not ask_arm_moves("Put a pill in each of these holes (the bins may hold pills)."):
         print("Stopped. The arm did not move.")
         return 0
     rt = make_runtime(cfg, mock=mock, policy=policy)
@@ -461,7 +461,7 @@ def cmd_test_vla(cfg, policy, only_hole) -> int:
         return 1
     holes = [only_hole] if only_hole else list(cfg["scene"]["holes"])
     pairs = [(h, b) for h in holes for b in range(1, int(cfg["scene"]["bins"]) + 1)]
-    print(f"\nModel: {model}\n{len(pairs)} tests. Before each: pills in ALL holes, bins empty, "
+    print(f"\nModel: {model}\n{len(pairs)} tests. Before each: pills in ALL holes (the bins may hold pills), "
           "arm in its rest pose.\n")
     out = resolve("logs") / f"vla_test_{model.parent.name}_{_time.strftime('%Y%m%d_%H%M%S')}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)

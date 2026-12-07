@@ -50,6 +50,29 @@ class ModelInfo:
         return asdict(self)
 
 
+def target_mode(path: Any) -> str:
+    """'point' when the model was trained with POINT targets (where the pill is; dataset name with
+    "_point", or target_x in the training data's state names), else 'hole'."""
+    p = resolve(str(path))
+    tc = p / "train_config.json"
+    try:
+        ds = (json.loads(tc.read_text(encoding="utf-8")).get("dataset") or {}) if tc.is_file() else {}
+    except (OSError, ValueError):
+        ds = {}
+    if "_point" in str(ds.get("repo_id") or ""):
+        return "point"
+    root = ds.get("root")
+    if root:
+        info = Path(str(root)) / "meta" / "info.json"
+        try:
+            names = json.loads(info.read_text(encoding="utf-8"))["features"]["observation.state"]["names"]
+            if "target_x.pos" in names:
+                return "point"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return "hole"
+
+
 def _rel(p: Path) -> str:
     try:
         return p.resolve().relative_to(PROJECT_ROOT).as_posix()
@@ -79,7 +102,7 @@ def model_info(path: Any) -> Optional[ModelInfo]:
     size = sum(f.stat().st_size for f in p.glob("*.safetensors")) / 2 ** 20
     step = p.parent.name if p.name == "pretrained_model" else ""
     run = p.parent.parent.parent.name if p.name == "pretrained_model" else p.name
-    target = "_target" in dataset
+    target = "_target" in dataset or "_point" in dataset
     trimmed = "trim" in dataset
     usable, why = True, ""
     if not target:

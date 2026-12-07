@@ -322,3 +322,52 @@ retries it.
 (`latency`): Whisper 0.44 s, reply starts after 1.75 s (pick 0.94 s), stop 0.28 s; real-LLM replays in
 the app: sort by colour -> yes, tidy up -> "no, bin 2", "red ones together in bin 1, blue ones in the
 other bin", which-one answers, stop -> go home -> continue.
+
+## 12. 7 Dec: understand the whole scene, talk like a person, grasp on the pill, pick from anywhere
+
+Session of 7 Dec (`logs/session_20261207_131124.jsonl`): every pick of the combined tasks finished
+(the 3 Dec turn-back fix works); the bottom-right pill needed the late retry; 22-37 s per pick.
+
+**Grasp beside the pill (measured).** In today's traces the gripper closed 2-3.6 deg of shoulder pan
+off the recorded grasp pose (recordings: 0.7 deg spread) and was still empty 2 s later. The holder
+had not moved (phase correlation now vs recording: < 1 px). Two causes found offline (ACT, the 48
+training episodes, predicted joints at the grasp):
+- every recording had ONE pill on the table; with all 4 holes filled the pan error was > 2 deg in
+  **8 of 24** predictions (5 of 24 with one pill); hiding the other pills: **3 of 24**. Now the policy
+  sees only its target pill until it is home again (`vla.only_target_visible`, robot plugin).
+- the last plan before the grasp was made up to 1.7 s earlier (50 actions per plan): planned 0.7 s
+  before instead of 1.5 s the pan error drops 1.5 -> 1.0 deg. ACT now replans every 25 actions.
+- one ACT plan takes 22 ms at full GPU clock (1350 MHz) but ~118 ms when the card drops to
+  420-690 MHz (it does between plans; a light keep-awake load does not stop it). The 110-125 ms
+  "infer" in the log is this. With NVIDIA "Prefer maximum performance" for python.exe, use 15.
+- one busy Python thread made a plan take 10 s offline (the GIL); the runtime now switches threads
+  every 1 ms while the arm runs (`runtime.gil_switch_ms`).
+
+**Whole scene (OpenCV + VLM).** qwen2.5vl:7b asked about the whole 640x480 picture invented marks
+and colours (pills are ~15 px). Asked about a close-up of ONE find it tells "red capsule pill" from
+"cable" or "nothing" (~3 s). So OpenCV finds every pill with its place - hole, bin, the table, **on
+top of the holder**, **the edge of a bin**, **the floor** (outside the board: reported only after the
+VLM said "pill") - and its pose (standing / lying, from the blob's shape), and the VLM checks each
+find once (cached). `robot/senses/scene_vlm.py`. The start screen no longer asks for empty bins.
+
+**Talk like a person.**
+- Equal pills: "put one red pill in bin 2" with three red pills -> it takes one and says which
+  (`agent.choose_for_me`); it only asks when the choice matters ("the pill" with a red and a blue:
+  "Which one: the red or the blue one?"). The LLM's own "which one?" is answered by fixed code too.
+- No scene recital: plans in one short sentence ("Okay. Four pills: two red into bin 1 and two blue
+  into bin 2."), during a task only problems and "All done." (`agent.talk: brief`).
+- Session memory: the LLM sees the person's earlier requests and how they went, and an "already
+  told the person" line; 8 exchanges of history. "What did I ask you to do?" is answered from it.
+- The greeting says the scene once and offers a plan ("Shall I sort them by colour, ...?" -> yes).
+- "What can you do?" (it answered "Which pill should I move next?") and "What do you see?" are
+  answered by fixed code; "Thanks." -> "You're welcome."
+
+**Pick from anywhere.** Point targets (where the pill is + how it lies + the bin) instead of hole
+numbers: `record-anywhere`, `make-point-dataset`, `train --dataset`, and the runtime, plugin, agent
+and hands handle `spot:x,y[,angle]` targets. Checked: the 48 hole recordings convert (48 of 48 picked
+pills found automatically); the simulator picks a pill on the table. Needs new recordings + a
+training on the arm (your OK).
+
+**Checked:** 203 tests passed (1 skipped); eval-agent 61 of 62, 0 wrong moves; real-LLM simulator
+replays (greeting + sort offer -> yes; one red / one blue + one red; what do you see; what did I ask;
+a pill on the table; pick-from-anywhere with a pretend point model); mock runtime: 3 moves.

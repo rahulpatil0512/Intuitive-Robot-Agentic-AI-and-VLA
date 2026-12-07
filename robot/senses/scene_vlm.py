@@ -46,6 +46,7 @@ class Thing:
     x: int = -1
     y: int = -1
     checked: str = ""             # what the VLM said ("" = not asked)
+    angle: Optional[float] = None  # long axis in the picture (degrees) - for a lying pill
 
     @property
     def pickable(self) -> bool:
@@ -107,7 +108,7 @@ def reading_from_scene(scene: Any, far: Optional[List[Any]] = None) -> SceneRead
         if getattr(s, "checked", "") and not _is_pill(s.checked):
             continue
         things.append(Thing(color=s.color, on=spot_on(s), pose=s.pose, x=s.x, y=s.y, where=s.place(),
-                            checked=getattr(s, "checked", "")))
+                            checked=getattr(s, "checked", ""), angle=getattr(s, "angle", None)))
     return SceneReading(things=things, t=time.time())
 
 

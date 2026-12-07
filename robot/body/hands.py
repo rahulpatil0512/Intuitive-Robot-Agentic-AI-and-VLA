@@ -26,6 +26,9 @@ from typing import Any, Callable, Dict, List, Optional
 from robot.senses.mouth import say_safety
 from robot.senses.perception import _join
 
+from robot.body.target import parse_spot
+from robot.senses.perception import Hole
+
 log = logging.getLogger(__name__)
 
 
@@ -404,6 +407,11 @@ class Hands:
                 outcome = "done" if code == 0 else "missed"
                 break
             hole = after.hole(s["hole"])
+            spot = parse_spot(s["hole"])
+            if spot is not None and getattr(after, "spots_known", False) and any(
+                    o.color == s.get("color") and (o.x - spot[0]) ** 2 + (o.y - spot[1]) ** 2 <= 25 ** 2
+                    for o in after.spots):
+                hole = Hole(name=s["hole"], occupied=True)      # pick-from-anywhere: the pill still lies there
             if hole is not None and hole.occupied:
                 outcome = "missed"
                 if attempt < self.retries and not self.stopped and not s.get("cancel"):
@@ -446,7 +454,8 @@ class Hands:
         elif out == "dropped?":
             self._say(f"The {color} pill left its hole, but I cannot see it in bin {s['bin']}. Please check.")
         elif out == "missed":
-            what = f"the {color} pill from the {s['hole']} hole"
+            what = (f"the {color} pill {s['where']}" if s.get("where")
+                    else f"the {color} pill from the {s['hole']} hole")
             # stalled = the model never moved the arm off its rest pose
             fail = (f"My arm did not start for {what}." if r.get("arm_outcome") == "stalled"
                     else f"I could not pick up {what}.")
