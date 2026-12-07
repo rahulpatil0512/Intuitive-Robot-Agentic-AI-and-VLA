@@ -652,6 +652,7 @@ class VLARuntime:
             return res
         self._emit("move_started", step=i + 1, of=n, hole=hole, bin=bin_, continuing=continuing)
         seg_start, seen = t0, 0
+        unjams = 0
 
         def give_up(outcome: str, note: str) -> None:
             """The arm went out but does not finish: smooth return home, never the same target again."""
@@ -734,6 +735,16 @@ class VLARuntime:
                 self.needs_home = not ok
                 break
             if tracker.went_far:
+                if (tracker.phase == "CARRY" and tracker.pill_held() and unjams < 2
+                        and tracker.still_for(now) > min(still_s, 3.0)):
+                    # holding the pill but not moving (pressed into the hole, 7 Dec): going home now
+                    # would drop it on the table. Restart the policy in place: a fresh plan from here.
+                    unjams += 1
+                    self._emit("unjam", step=i + 1, phase=tracker.phase, n=unjams)
+                    self._end_segment()
+                    self._start_segment()
+                    tracker.last_motion = now
+                    continue
                 if away > self.phase_cfg.back and tracker.still_for(now) > still_s:
                     give_up("stuck", f"arm stood still for {still_s:.0f} s away from rest "
                                      f"(phase {tracker.phase})")

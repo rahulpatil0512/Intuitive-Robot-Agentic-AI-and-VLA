@@ -154,3 +154,54 @@ def test_the_same_question_is_never_asked_twice_in_a_row():
     agent.handle("I don't know.")
     assert voice.lines[-1] != voice.lines[-2]
     agent.close()
+
+
+# ======================================================== 7 Dec 15:51 session ===
+def test_go_home_while_moving_stops_and_goes_home_and_continue_finishes():
+    """'Go home.' while the arm moved got 'I am still moving. Say stop first ...'."""
+    agent, arm, voice, eyes, llm = scene([plan(("top left", 1), ("bottom right", 1)), reply("home", "")],
+                                         outside=[], sync=False, move_s=2.0)
+    agent.handle("put the red pills in bin 1")
+    assert wait_for(arm.busy, 3)
+    agent.handle("Go home.")
+    assert any(l.startswith("Okay. I stop and go back to my rest pose") for l in voice.lines)
+    assert wait_for(lambda: arm.homes >= 1, 8)
+    agent.handle("Continue.")
+    assert wait_for(lambda: ("red", "bottom right", 1) in arm.moves, 12)
+    agent.close()
+
+
+def test_yes_to_try_again_while_stopped_is_remembered():
+    agent, arm, voice, eyes, llm = scene([reply("home", "")], layout=["red", "", "", ""], outside=[])
+    agent._offer_retry([{"hole": "top left", "bin": 1, "color": "red"}])
+    agent.hands.stopped = True
+    agent.handle("Yeah, I told you.")
+    assert voice.lines[-1] == "My arm is stopped. Say go home first, then I'll do that." and not arm.moves
+    agent.hands.stopped = False
+    agent.handle("Go home.")
+    assert wait_for(lambda: any(l.startswith("I'm back. Shall I now") for l in voice.lines))
+    agent.handle("yes")
+    assert arm.moves == [("red", "top left", 1)]
+    agent.close()
+
+
+def test_a_pill_outside_is_announced_only_when_the_vlm_confirms_it():
+    from robot.senses.live import Announcer, LivePerception
+    from tests.test_live import Clock, Mouth, setup
+    cfg, table, eyes = setup({"top left": "red"})
+    cfg["live"].update(announce_gap_s=0)
+    live = LivePerception(eyes, table, cfg)
+    mouth = Mouth()
+    verdict = {}
+    ann = Announcer(cfg, live, mouth, confirmed=lambda key: verdict.get(key[1]))
+    c = Clock(live, table, ann).run(6)
+    table.drop("yellow")
+    c.run(60)
+    assert mouth.lines == []                      # not checked yet: wait
+    verdict["yellow"] = False                     # the VLM: "reflection"
+    c.run(60)
+    assert mouth.lines == []
+    table.drop("green")
+    verdict["green"] = True
+    c.run(60)
+    assert len(mouth.lines) == 1 and "green" in mouth.lines[0] and "yellow" not in mouth.lines[0]

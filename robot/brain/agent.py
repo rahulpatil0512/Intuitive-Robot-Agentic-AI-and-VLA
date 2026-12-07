@@ -391,10 +391,7 @@ class Agent:
                     problem = self.arm.ready()
                 except Exception:  # noqa: BLE001
                     pass
-                if problem or self.hands.stopped:
-                    self._say(state, problem or "My arm is stopped. Say go home first.")
-                    return state
-                self._queue(state, pend["steps"], pend["mode"], pend["text"])
+                self._queue(state, pend["steps"], pend["mode"], pend["text"])   # stopped: remembered there
                 return state
             if p.no and is_correction(text) is not None and len(normalise_text(text).split()) > 2:
                 # "No, there are 3 blue pills." answers what the robot SAW, not its offer
@@ -1112,7 +1109,7 @@ class Agent:
 
     def _queue(self, state: Dict[str, Any], steps: List[Dict[str, Any]], mode: str, text: str) -> None:
         """Say the plan in one short sentence, then give it to the hands."""
-        if steps and text not in ("continue", "try again"):
+        if steps and text != "continue":
             problem = None
             try:
                 problem = self.arm.ready()
@@ -1200,9 +1197,16 @@ class Agent:
                 self._say(state, "There is nothing waiting to continue.")
         elif action == "home":
             if h.busy():
-                self._say(state, "I am still moving. Say stop first if you want me to stop.")
-                return
-            self._say(state, "Okay. I am going back to my rest pose, slowly.")
+                # 7 Dec: "Go home." while it moved got "I am still moving. Say stop first ...". The person
+                # wants it home: stop now (the rest is kept for "continue"), then the slow way home.
+                h.stop_now("asked to go home")
+                if not h.wait_idle(8):
+                    self._say_safety(state, "I stopped. Say go home again when it is safe.")
+                    return
+                self._say(state, "Okay. I stop and go back to my rest pose, slowly. Say continue later "
+                                 "and I finish the rest.")
+            else:
+                self._say(state, "Okay. I am going back to my rest pose, slowly.")
 
             def go() -> None:
                 ok = h.go_home()

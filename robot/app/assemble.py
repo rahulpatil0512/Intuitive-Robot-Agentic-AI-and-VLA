@@ -179,6 +179,22 @@ def sim_command(table, text: str, holes) -> str:
     return usage
 
 
+def vlm_confirmed(agent, key) -> Optional[bool]:
+    """Is the pill (where, colour) outside the holder confirmed by the VLM-checked scene reading?
+    True / False (not a pill) / None (not checked yet). No VLM: True (OpenCV alone decides)."""
+    r = getattr(agent, "scene_reader", None)
+    if r is None or r.vlm is None:
+        return True
+    latest = r.latest
+    if latest is None:
+        return None
+    where, color = key
+    places = ("table", "holder top", "bin edge", "floor") if where == "table" else (where, "bin edge")
+    if any(t.color == color and t.on in places for t in latest.things):
+        return True
+    return None if time.time() - latest.t > 4.0 else False
+
+
 def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
     """Continuous detection + spoken scene changes (+ the OpenCV/Tk live window). Returns
     (closers, live perception)."""
@@ -210,7 +226,8 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
 
     voice = agent.voice.channel(LOW) if mouth else agent.voice
     ann = Announcer(cfg, live, voice, can_speak=can_speak, on_said=said,
-                    log_event=agent.log_event, after_said=reprompt)
+                    log_event=agent.log_event, after_said=reprompt,
+                    confirmed=lambda key: vlm_confirmed(agent, key))
     closers.insert(0, ann.start().stop)
     if window:
         view = LiveView(cfg, frames, eyes, live, status=status,

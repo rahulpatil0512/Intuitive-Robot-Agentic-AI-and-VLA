@@ -546,8 +546,12 @@ class Announcer:
                  can_speak: Optional[Callable[[], bool]] = None,
                  on_said: Optional[Callable[[str], None]] = None,
                  log_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-                 after_said: Optional[Callable[[str], None]] = None) -> None:
+                 after_said: Optional[Callable[[str], None]] = None,
+                 confirmed: Optional[Callable[[Tuple[str, str]], Optional[bool]]] = None) -> None:
         lc = live_cfg(cfg)
+        # (where, colour) of a pill outside the holder -> True (the VLM checked it: a pill), False (not a
+        # pill), None (not checked yet: wait). 7 Dec: a reflection in bin 1 was announced as a yellow pill.
+        self.confirmed = confirmed
         self.enabled = bool(lc["announce"])
         self.delay = float(lc["announce_delay_s"])
         self.gone_too = bool(lc.get("announce_gone", False))
@@ -616,6 +620,17 @@ class Announcer:
                 return ""
             state, unsure = self._state()
             spots, places = self._spots()
+            if spots is not None and self.confirmed is not None:
+                waiting = False
+                for k in list(spots):
+                    if spots[k] > (self.told_spots or {}).get(k, 0):
+                        ok = self.confirmed(k)
+                        if ok is None:
+                            waiting = True                # ask again on a later tick
+                        if not ok:
+                            spots[k] = (self.told_spots or {}).get(k, 0)
+                if waiting and now - self.last_event < 15.0:
+                    return ""
             text = " ".join(t for t in (describe_change(self.told, state, unsure),
                                         describe_spot_change(self.told_spots or {}, spots or {}, places,
                                                              gone_too=self.gone_too)

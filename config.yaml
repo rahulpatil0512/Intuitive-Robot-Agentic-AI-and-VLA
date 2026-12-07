@@ -214,13 +214,11 @@ runtime:
   # 10 steps samples the same trained model about 10x faster.
   policy_overrides_by_type:
     diffusion: {noise_scheduler_type: DDIM, num_inference_steps: 10}
-    # ACT (7 Dec): a new plan every 25 actions (0.8 s) instead of 50 (1.7 s): the last plan before
-    # the grasp is made closer to the pill (offline: pan error at the grasp 1.5 -> 1.0 deg when the
-    # plan is made 0.7 s instead of 1.5 s before). Measured: one ACT plan takes 22 ms while the GPU
-    # runs at full clock (1350 MHz) but ~118 ms when Windows/NVIDIA let it drop to 420-690 MHz (it
-    # does between plans), and the arm holds still while a plan is made. With the NVIDIA setting
-    # "Prefer maximum performance" for python.exe (docs/PHASE6_REPORT.md section 12) use 15.
-    act: {n_action_steps: 25}
+    # ACT: 50 actions per plan, as trained. 7 Dec, robot test 15:51: with 25 the arm FROZE right after
+    # the grasp in 3 of 5 picks - the gripper sat slightly pressed into the hole, each short plan held
+    # only the slow first few degrees of the lift (commanded lift 128-131, arm stuck at 133.7), so it
+    # never broke free and the next plan started the same way. With 50 it carried every grasped pill.
+    act: {n_action_steps: 50}
   mock: false             # true = no arm, pretend motors (python main.py runtime-test --mock)
   mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
 
