@@ -31,6 +31,27 @@ from robot.senses.perception import Hole
 
 log = logging.getLogger(__name__)
 
+PALE = ("white", "grey")
+
+
+def still_holds(hole: Hole, color: Optional[str], in_bin: Optional[bool]) -> bool:
+    """After a pick: does the hole still hold THE pill that was taken (so a retry makes sense)?
+    The camera reads an emptied hole with glare as a pale, unsure "pill" (8 Dec: "white").
+      * the same colour (even if unsure)              -> still there
+      * pale or no colour, for a coloured pill         -> an empty hole
+      * another strong colour                          -> still there (the pill tilted), unless the
+                                                          pill was seen arriving in the bin"""
+    if not hole.occupied:
+        return False
+    got = hole.color or hole.cv_color
+    if not color or color in PALE:
+        return in_bin is not True                     # a white pill: only the bin can tell
+    if got == color:
+        return True                                   # the same colour (even if unsure): still there
+    if got in PALE or got is None:
+        return False
+    return in_bin is not True
+
 
 class Hands:
     def __init__(self, cfg: Dict[str, Any], eyes: Any, arm: Any, voice: Any,
@@ -326,6 +347,15 @@ class Hands:
         if hole is None:
             return None
         what = f"the {step['color']} pill" if step.get("color") else "the pill"
+        if hole.occupied and not still_holds(hole, step.get("color"), None):
+            # 8 Dec: an emptied hole reads as a pale, unsure "pill" (glare). Before skipping, let the
+            # VLM look at that hole once (a pale pink pill can read white to OpenCV).
+            try:
+                hole = self.eyes.look(use_vlm=True).hole(step["hole"]) or hole
+            except Exception:  # noqa: BLE001
+                pass
+            if hole.occupied and not still_holds(hole, step.get("color"), None):
+                hole = Hole(name=step["hole"], occupied=False)
         if not hole.occupied:
             return f"{what[0].upper() + what[1:]} in the {step['hole']} hole is not there any more. I skip it."
         if step.get("color") and hole.color and not hole.uncertain and hole.color != step["color"]:
@@ -400,8 +430,13 @@ class Hands:
                     break
                 continue
             try:
-                after = self.eyes.look(use_vlm=bool(self.opts.get("verify_with_vlm", True)),
-                                       fresh_after=moved_at)
+                # 8 Dec: OpenCV first. The VLM is only asked when OpenCV cannot tell (a white pill on
+                # the white holder) - it used to run after every pill and the arm stood still ~4 s.
+                after = self.eyes.look(use_vlm=False, fresh_after=moved_at)
+                h0 = after.hole(s["hole"])
+                if (h0 is not None and h0.occupied and (s.get("color") in PALE or not s.get("color"))
+                        and bool(self.opts.get("verify_with_vlm", True))):
+                    after = self.eyes.look(use_vlm=True, fresh_after=moved_at)
             except Exception as exc:  # noqa: BLE001
                 log.warning("Could not check the result: %s", exc)
                 outcome = "done" if code == 0 else "missed"
@@ -411,7 +446,15 @@ class Hands:
             if spot is not None and getattr(after, "spots_known", False) and any(
                     o.color == s.get("color") and (o.x - spot[0]) ** 2 + (o.y - spot[1]) ** 2 <= 25 ** 2
                     for o in after.spots):
-                hole = Hole(name=s["hole"], occupied=True)      # pick-from-anywhere: the pill still lies there
+                hole = Hole(name=s["hole"], occupied=True, color=s.get("color"))   # pick-anywhere: still there
+            in_bin = None
+            if before is not None and self.opts.get("verify_bin", True) and hasattr(self.eyes, "bin_gained"):
+                in_bin = self.eyes.bin_gained(before, after, s["bin"], s.get("color"))
+            if hole is not None and hole.occupied and not still_holds(hole, s.get("color"), in_bin):
+                # 8 Dec: the emptied hole read "white" (glare), the blue pill was already in bin 2 -
+                # and the arm went back into the empty hole. Only the SAME pill counts as "still there".
+                res["hole_after"] = f"{hole.color or '?'}{'?' if hole.uncertain else ''}"
+                hole = Hole(name=s["hole"], occupied=False)
             if hole is not None and hole.occupied:
                 outcome = "missed"
                 if attempt < self.retries and not self.stopped and not s.get("cancel"):
@@ -419,9 +462,9 @@ class Hands:
                               else "I missed it. Let me try once more.")
                     continue
                 break
-            seen = None
-            if before is not None and self.opts.get("verify_bin", True) and hasattr(self.eyes, "bin_gained"):
-                seen = self.eyes.bin_gained(before, after, s["bin"], s.get("color"))
+            seen = in_bin
+            if in_bin is not None or (before is not None and hasattr(self.eyes, "bin_gained")
+                                      and self.opts.get("verify_bin", True)):
                 res["bin_px"] = [before.bins.get(s["bin"], {}).get(s.get("color"), 0),
                                  after.bins.get(s["bin"], {}).get(s.get("color"), 0)]
             if before is not None and seen is not True and getattr(after, "spots_known", False) \
@@ -431,7 +474,11 @@ class Hands:
                 if len(new) > len(before.loose(s["color"])):
                     res["fell"] = new[-1].place()
                     seen = False
-            outcome = "dropped?" if seen is False else "done"
+            # 8 Dec: "left its hole, but I cannot see it in bin 1. Please check." for two pills that WERE in
+            # the bins (the black mesh hides few pixels). The bin's pixels alone are weak evidence: a
+            # warning needs the pill seen fallen elsewhere, or an arm that did not release over a bin.
+            dropped = bool(res.get("fell")) or (seen is False and arm_out not in ("done", None))
+            outcome = "dropped?" if dropped else "done"
             break
         result = {**s, "outcome": outcome, "attempts": attempts, **res}
         if note:

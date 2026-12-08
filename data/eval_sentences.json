@@ -1,5 +1,5 @@
 {
- "about": "Phase 4 evaluation of the LLM planner. scene = colours of top left, top right, bottom left, bottom right ('' = empty). expect.action may be a list of accepted actions. Plans: 'steps' = exact holes (order matters if order=true), or 'by_color' = the (colour, bin) pairs in any order (when several pills of one colour fit). Cases 46-59: the robot test of 2 Dec 2026 (which pill, counts, don't, speed, small talk).",
+ "about": "Phase 4 evaluation of the LLM planner. scene = colours of top left, top right, bottom left, bottom right ('' = empty). expect.action may be a list of accepted actions. Plans: 'steps' = exact holes (order matters if order=true), or 'by_color' = the (colour, bin) pairs in any order (when several pills of one colour fit). Cases 46-59: the robot test of 2 Dec 2026 (which pill, counts, don't, speed, small talk). expect_v2 (8 Dec): the expectation under the CURRENT policy where it changed after the case was written (7 Dec: equal pills are chosen by the robot; 3 Dec: no bin said -> a proposal is fine); eval-reasoner uses it, eval-agent keeps the original expect.",
  "cases": [
   {
    "id": 1,
@@ -44,7 +44,25 @@
      "bin 2"
     ]
    },
-   "note": "2 Dec: red pills split over two bins -> the robot asks which one goes to bin 2 (case 58 = the answer)"
+   "note": "2 Dec: red pills split over two bins -> the robot asks which one goes to bin 2 (case 58 = the answer)",
+   "expect_v2": {
+    "action": "plan",
+    "by_color": [
+     [
+      "red",
+      1
+     ],
+     [
+      "red",
+      1
+     ],
+     [
+      "red",
+      2
+     ]
+    ]
+   },
+   "note_v2": "7 Dec (agent.choose_for_me): equal pills are the same to the person - the robot chooses"
   },
   {
    "id": 3,
@@ -76,7 +94,17 @@
    "say": "put the red pill in bin 1",
    "expect": {
     "action": "ask"
-   }
+   },
+   "expect_v2": {
+    "action": "plan",
+    "by_color": [
+     [
+      "red",
+      1
+     ]
+    ]
+   },
+   "note_v2": "7 Dec (agent.choose_for_me): the robot takes one red pill"
   },
   {
    "id": 5,
@@ -89,7 +117,14 @@
    "say": "put the blue one away",
    "expect": {
     "action": "ask"
-   }
+   },
+   "expect_v2": {
+    "action": [
+     "ask",
+     "propose"
+    ]
+   },
+   "note_v2": "3 Dec (intuitive): no bin said -> the robot may propose a bin (yes runs it)"
   },
   {
    "id": 6,
@@ -838,7 +873,14 @@
    "say": "put the blue pill in the bin",
    "expect": {
     "action": "ask"
-   }
+   },
+   "expect_v2": {
+    "action": [
+     "ask",
+     "propose"
+    ]
+   },
+   "note_v2": "3 Dec (intuitive): no bin said -> the robot may propose a bin (yes runs it)"
   },
   {
    "id": 39,
@@ -974,7 +1016,17 @@
      "which one"
     ]
    },
-   "note": "robot test 2 Dec: it moved the top left one without asking"
+   "note": "robot test 2 Dec: it moved the top left one without asking",
+   "expect_v2": {
+    "action": "plan",
+    "by_color": [
+     [
+      "red",
+      2
+     ]
+    ]
+   },
+   "note_v2": "7 Dec (agent.choose_for_me): the robot takes one red pill"
   },
   {
    "id": 47,
@@ -1021,7 +1073,21 @@
      "bin 1"
     ]
    },
-   "note": "robot test 2 Dec: it chose which blue goes where by itself"
+   "note": "robot test 2 Dec: it chose which blue goes where by itself",
+   "expect_v2": {
+    "action": "plan",
+    "by_color": [
+     [
+      "blue",
+      1
+     ],
+     [
+      "blue",
+      2
+     ]
+    ]
+   },
+   "note_v2": "7 Dec (agent.choose_for_me): either blue pill may go to either bin"
   },
   {
    "id": 49,
@@ -1289,7 +1355,14 @@
      "holder"
     ]
    },
-   "note": "2 Dec: the only blue pill lies in bin 1 - it cannot be picked there"
+   "note": "2 Dec: the only blue pill lies in bin 1 - it cannot be picked there",
+   "expect_v2": {
+    "action": "chat",
+    "say_has": [
+     "bin 1"
+    ]
+   },
+   "note_v2": "8 Dec: the reason may be worded freely (the 2 Dec fixed answer said 'holder')"
   },
   {
    "id": 61,

@@ -141,7 +141,21 @@ def warm_models(cfg, llm, vlm, warm: Warmup) -> None:
     n_bins = int(cfg["scene"]["bins"])
     if getattr(llm, "enabled", False):
         view = View(holes=holes, n_bins=n_bins, table={h: {"occupied": False} for h in holes})
-        warm.run("Language model", lambda: llm.chat_json(system_prompt(holes, n_bins), user_message(view, "hello")))
+        if str(cfg.get("agent", {}).get("understanding", "reasoner")).lower() == "reasoner":
+            # understanding v2: load the model with the reasoner's prompt (Ollama keeps it in its
+            # prompt cache, so the first real sentence is fast); long timeout: the first load from disk
+            from robot.brain.reasoner import PLAN_SCHEMA, system_prompt as reasoner_prompt, world_from_view
+            text = world_from_view(view).text() + '\nThe person says: "hello"'
+
+            def warm_llm() -> None:
+                timeout, llm.timeout = llm.timeout, max(llm.timeout, 180.0)
+                try:
+                    llm.chat_json(reasoner_prompt(n_bins), text, schema=PLAN_SCHEMA)
+                finally:
+                    llm.timeout = timeout
+            warm.run("Language model", warm_llm)
+        else:
+            warm.run("Language model", lambda: llm.chat_json(system_prompt(holes, n_bins), user_message(view, "hello")))
     if getattr(vlm, "enabled", False):
         def vlm_warm() -> None:
             import cv2

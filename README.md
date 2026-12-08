@@ -73,6 +73,9 @@ A window opens:
 | "Put the red pill in bin 2." | does it |
 | "Top left to bin 1 and bottom right to bin 2." | two moves, in this order |
 | "Put all the pills in bin 1." / "Everything except the blue one into bin 2." | one move per pill |
+| "Pick the odd one out and put it in bin 2." / "One pair of red and blue in bin 1, the other pair in bin 2." / "The colour I have most of into bin 1." / "One of each colour into bin 1, the rest into bin 2." / "Three pills to bin 1, but not the blue one." | works it out from what it sees (no fixed rules: the language model reasons over the scene, a second independent reading checks the result) |
+| "How many blue pills are in bin 1?" / "How many colours are in the holder?" / "Why did you pick the blue one?" | answers from what it sees and from its memory of the session (it keeps the reason for every task) |
+| "You missed one, there are two green pills." | looks again carefully (camera + vision model), then answers |
 | "Put one red pill in bin 2." (two red pills on the table) | takes one and says which ("I'll take the red one from the top left, into bin 2.") - equal pills are the same to you |
 | "One blue pill in bin 1 and one in bin 2." (two blue pills) | does both at once |
 | "Put the pill in bin 1." (a red and a blue pill) | asks "Which one: the red or the blue one?" |
@@ -121,7 +124,16 @@ the table card to change its pill. Pills outside the holder, typed into the conv
 
 ---
 
-## 2. Status (7 Dec 2026)
+## 2. Status (8 Dec 2026)
+
+8 Dec: **understanding v2** - the language model reasons over a world model of the table (every pill
+with an id, its place and whether the arm can pick it, counts per place, the session's memory with
+reasons), plans moves of pill ids, and an independent second reading checks the end state. The fixed
+sentence rules are gone from this path. Evaluation with qwen3:8b: 42 held-out sentences (in no prompt
+and no code): **40 right, 2 right but asked first, 0 wrong moves**; all 104 sentences: 94 % right,
+**0 wrong moves**, 1.9 s per sentence (the old planner could not do "odd one out", pairs, "why",
+counting per bin at all). The arm no longer goes back into an emptied hole, and no
+longer stands still ~4 s between pills. Details: `docs/PHASE6_REPORT.md` section 14.
 
 7 Dec: whole-scene understanding (OpenCV finds every pill with its place and pose, the vision model
 checks each find), a robot that talks like a person (no "which one?" for equal pills, no scene
@@ -178,8 +190,9 @@ LeRobot is version 0.7.0, commit `410c095`. `requirements.txt` pins every other 
 
 ### 3.2 Models
 ```
-ollama pull qwen2.5:7b-instruct
+ollama pull qwen3:8b                 (the language model, since 8 Dec)
 ollama pull qwen2.5vl:7b
+ollama pull qwen2.5:7b-instruct      (optional: the earlier language model, to compare)
 hf download lerobot/smolvla_base --local-dir models/smolvla_base      (only for training)
 python main.py setup-voice                                            (the Kokoro voice, one time)
 ```
@@ -220,7 +233,7 @@ DATA AND TRAINING
 
 TESTS AND MEASUREMENTS (no arm, except test-vla and runtime-test)
   check-labels | check-model | compare-models | test-vla | runtime-test [--mock]
-  eval-agent | latency | gpu-report | phase-check | make-mock-frames
+  eval-reasoner [--model] [--set held-out|phase4] | eval-agent | latency | gpu-report | phase-check | make-mock-frames
 ```
 `python main.py <command> --help` lists the options of each command.
 
@@ -248,7 +261,27 @@ Everything is in one file, with a comment on every line. The most important ones
 
 ## 6. How the brain stays safe
 
-The LLM understands and plans; fixed code checks every plan before anything moves:
+**Since 8 Dec (understanding v2, `agent.understanding: reasoner`):** the language model gets a world
+model - every pill with an id (P1, P2, ...), its colour and place, and whether the arm can pick it
+(and why not) - thinks briefly, and answers with moves of pill ids (or an answer, a question, a
+proposal, "look again", or a control action). Then:
+
+- **hard checks in fixed code** (feasibility and safety, never the meaning of a sentence): the pill
+  exists, can be picked, is not moving or waiting, is used once; the bin exists; "go home" and
+  "goodbye" need words for them; an answer may not promise a move;
+- **an independent second reading**: a second call reads the request WITHOUT the plan and writes the
+  result it expects ("bin 2: 1 blue"); code compares it with the plan's end state. Agreement -> the
+  arm moves. Disagreement -> the planner looks again, quoting the words that decide; if it keeps its
+  plan, the robot **proposes** it ("Shall I put ...?", one yes runs it); if it keeps changing its
+  mind, the robot asks which is meant ("Do you mean the red one into bin 1, or the blue one?");
+- a change of the waiting steps never drops a waiting pill unless that is confirmed;
+- a pill only goes into a bin you chose; otherwise the plan is proposed and one "yes" runs it;
+- a pill it cannot pick (in a bin, on the floor, out of reach) is explained, never attempted.
+
+`python main.py eval-reasoner` measures all of this against the real model.
+
+**The 7 Dec planner** (`agent.understanding: legacy`, kept for comparison): the LLM plans holes ->
+bins; fixed code checks every plan before anything moves:
 
 - the hole exists, has a pill, is not moving now and is used once; the bin exists **and you said it**;
 - the colour fits what you said ("the red pill" never moves a blue one; it proposes and waits for "yes");

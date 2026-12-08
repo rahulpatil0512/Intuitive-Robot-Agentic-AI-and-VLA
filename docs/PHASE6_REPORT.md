@@ -401,3 +401,109 @@ sessions' sentences; mock runtime.
 **Still the model's limit:** the grasp point itself (top left: ~7 deg too far forward in both sessions).
 Fix: more demonstrations of the grasp (e.g. 6 more per hole) and a fine-tune - needs your recording
 time and OK.
+
+## 14. 8 Dec: understanding v2 - the language model reasons over a world model
+
+**Why.** The 8 Dec session (10:35) and the 7 Dec session (16:38) showed the limit of the planner:
+"pick the odd one out" -> "Which one should go to bin 2?" (the LLM had chosen the right pill; a fixed
+rule overruled it), "one pair of blue and red in bin 1 and the other pair in bin 2" -> two red pills
+into bin 1, "why did you pick the blue pill?" -> "The blue one is in bin 2. I can't pick it ...",
+"how many blue pills are in bin 1?" -> it listed bin 2. Every one of those needed yet another regular
+expression in `planner.py` (about 600 lines of them). That does not generalise.
+
+**What (robot/brain/reasoner.py, `agent.understanding: reasoner`, the default):**
+1. *World model.* Every pill the camera knows gets an id (P1, P2, ...), its colour and place (hole,
+   bin, table, floor), whether the arm can pick it and why not, and whether it is moving/waiting;
+   counts per place (one per line, plus the total); the session's memory with the REASON of every
+   task; the conversation; the robot's open question or proposal.
+2. *Think, then act.* The LLM writes a short reasoning first, then moves of pill ids (or answer /
+   ask / propose / look / control). Ollama's structured output (a JSON schema) makes every answer parse.
+3. *Hard checks* in code - feasibility and safety only: the pill exists, can be picked, is not
+   busy, is used once; the bin exists; "home"/"goodbye" need words for them; no promised move.
+4. *Two independent readings.* A second call reads the request WITHOUT the plan and writes the
+   result it expects ("bin 2: 1 blue"); code compares it with the plan's end state. Measured first: a
+   7B model asked to JUDGE a plan rejected right plans ("the blue pill is not the odd one out") and
+   passed wrong ones; asked to SOLVE the request itself it is far more reliable, and agreement is a
+   simple comparison. Disagreement -> the planner thinks again; still different -> the robot asks
+   which is meant ("Do you mean the red one into bin 1, or the blue one into bin 1?"). Queue changes
+   ("skip ...", "... first", "... instead") get their own reading of the waiting steps after the change.
+5. *A bin only if you chose it;* otherwise the plan is proposed ("Shall I put ...?", yes runs it).
+6. *Tool use:* "look" = a fresh camera reading with the VLM, then the LLM decides again.
+7. *Language model:* qwen3:8b (thinking mode off, the reasoner asks for its own short reasoning).
+   Same size class as qwen2.5:7b-instruct, fits GPU 0 next to Whisper.
+
+Fixed code still decides before the LLM: stop / pause / continue, yes / no to a proposal, prompt
+injection, "repeat after me", bin -> hole, speed or safety. The 7 Dec planner stays selectable
+(`agent.understanding: legacy`) for comparison.
+
+**Evaluation (`python main.py eval-reasoner`, real LLM, no arm).** `data/eval_reasoning.json` holds 42
+held-out sentences that are in no prompt and no code (odd one out - also misheard as "order 1 out" -,
+pairs, majority colour, "one of each", "three but not the blue one", "half of the red pills",
+"warm colours / cold colours", counting per bin, "why ...", things it cannot do, small talk).
+Scored by the END STATE (which colours land in which bin), so any right choice of equal pills counts.
+
+| understanding | model | held-out 42: right | right but asked first | wrong moves | time |
+|---|---|---|---|---|---|
+| v1 planner (7 Dec) | qwen2.5:7b | odd one out, pairs, why, per-bin counts: not possible | | | |
+| v2, judge-style check | qwen2.5:7b | 29 | 4 | 2 | 7.3 s (shared GPU) |
+| v2, two readings | qwen2.5:7b | 32 | 5 | 2 | 2.0 s |
+| v2, two readings | qwen3:8b | 39 | 1 | 0 | 2.6 s |
+| v2 final (readings + quote-the-words repair + queue reading + 8192 context) | **qwen3:8b** | **40** | 2 | **0** | 2.4 s |
+
+The 62 Phase 4 sentences with v2 (qwen3:8b, the robot's fixed pre-checks included): **58 right, 2 right
+but asked first, 0 wrong moves**, 2 other (both safe: "do the red one first" asks "Should I still
+move the blue one into bin 2 afterwards?"). Six of the 2 Dec expectations were written before the
+7 Dec rule "equal pills: the robot chooses"; their current-policy expectation is `expect_v2`.
+All 104: 98 right (94 %), 4 right-but-asked, **0 wrong moves**, 1.9 s per sentence on average.
+
+Rules found by measuring (not by sentence): when the two readings disagree, the planner had been
+right in 3 of 4 cases -> a plan it KEEPS after seeing the other reading is proposed (one yes runs it);
+"Do you mean A, or B?" only when it keeps changing its mind. The planner must QUOTE the words that
+decide (it gave in to a wrong second reading once). A queue change never drops a waiting pill on a
+guess. A reply may never claim a move that did not happen ("I've placed two red pills ..." was said
+once while nothing had moved). When one reading says the sentence moves nothing, no plan is proposed.
+
+**Replay of your real sentences** (real agent + qwen3:8b + simulated arm): "One pair of blue and red
+in bin 1 and other pair in bin 2" -> one blue + one red into each bin; "Pick the odd one out ..." -> the
+blue one; "why did you pick the blue pill?" -> "The blue pill was the odd one out in the holder, as
+there were three red pills and only one blue."; "how many blue pills are there in bin 1?" -> "There are
+no blue pills in bin 1. Bin 1 has only one green pill."; "do the same with the blue ones" -> bin 1.
+
+**Checked:** 249 tests pass (25 new in `tests/test_reasoner.py`: mechanisms, not sentences); the
+evaluation above; the end-to-end replay; GPU 0 with qwen3:8b at 8192 tokens: 6.0 GB, all on the GPU.
+
+**The arm (8 Dec 10:35 session, traces move04-move07).**
+* *It went back into an emptied hole.* The blue pill was in bin 2 (seen at 10:41:21), but the camera
+  read the emptied bottom left hole as a pale "white" pill (glare) -> "I missed it, let me try once
+  more" -> the arm reached into the empty hole and you said stop. Now only the SAME pill counts as
+  still there (`hands.still_holds`): the same colour = still there; a pale or no colour after taking
+  a coloured pill = empty; another colour = tilted, unless the pill was seen arriving in the bin.
+  The same rule now decides before each pick and which interrupted pills "continue" takes again.
+* *It stood still ~4-5 s between pills.* The check after each pill asked the vision model about
+  every unsure hole (~3 s, and the emptied hole always looked unsure). Now OpenCV decides; the vision
+  model is asked only for white/grey pills, which OpenCV cannot tell from the white holder.
+* *"It left its hole, but I cannot see it in bin 1. Please check."* was said for two pills that WERE
+  in the bins (the black mesh bins show few pixels). A warning now needs real evidence: the pill seen
+  fallen on the table, or an arm that did not release over a bin.
+* move04: the arm placed the red pill and paused ~2 s over the bin while releasing (normal); that
+  plan was the misunderstood "pair" request (two red pills into bin 1), now understood.
+
+**Next steps (proposals, in order of value; none started - training and recording need your OK).**
+1. *Data flywheel for the grasp.* Every move is already logged (trace + camera check). Label each
+   attempt success / miss automatically, collect the misses per hole, record targeted corrections
+   with the leader arm (DAgger-style: start from where the policy went wrong), fine-tune, and track
+   the per-hole success rate after every training. This is how the top left "7 deg too far forward"
+   gets fixed for good.
+2. *Grasp success from the wrist camera.* A small classifier (or the VLM on one wrist picture) that
+   says "pill in the gripper" right after the grasp: re-grasp at once instead of carrying nothing to
+   the bin. The planner can also use per-hole success rates ("the top left one is harder").
+3. *Point-conditioned picking.* The pick-from-anywhere pipeline is ready (section 12); it needs ~48
+   recorded episodes of pills lying around + one training. Then "the pill near bin 1" is pickable.
+4. *Show the reasoning.* The app can draw a ring around the pill the robot is about to take and show
+   its one-line reasoning ("three red, one blue -> blue is the odd one out") before it moves.
+5. *Hand in the workspace = pause.* The overhead camera already measures how much of the holder is
+   covered; wire it to an automatic pause while a hand is there.
+6. *Pointing.* "This one" + a finger: hand key points (MediaPipe) on the overhead picture -> the
+   nearest pill becomes the reference.
+7. *Bigger reasoner.* Two of the four GPUs show Windows error 43; with a third card a 14B model
+   (qwen3:14b) fits next to Whisper. Measure with `eval-reasoner --model qwen3:14b` first.

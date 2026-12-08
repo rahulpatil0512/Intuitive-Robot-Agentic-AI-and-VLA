@@ -239,9 +239,16 @@ gpus:
 # Phase 4: the LLM plans (robot/planner.py), a fixed validator only checks safety.
 # Without Ollama the old rule reader (robot/language.py) takes over.
 agent:
+  # 8 Dec - understanding v2: the LLM reasons over a world model (every pill with an id, place,
+  # pickable or not, counts, the session's memory with reasons), plans moves of pill ids, and an
+  # independent second reading checks the end state (robot/brain/reasoner.py). No fixed sentence
+  # rules. legacy = the 7 Dec planner with its fixed rules (kept for comparison: eval-reasoner).
+  understanding: reasoner
+  self_check: true               # the second reading (one more LLM call per move, ~0.5-1 s)
   confirm_before_moving: false   # true = robot always asks "Shall I?" first
   verify_after_move: true        # look again and check the pill is gone
-  verify_with_vlm: true          # the VLM checks too (slower, but it can see any colour)
+  verify_with_vlm: true          # the VLM checks a white/grey pill (OpenCV cannot tell it from the white
+                                 # holder). 8 Dec: no longer after every pill (the arm stood still ~4 s)
   verify_bin: true               # also try to see the pill inside the bin
   history_turns: 8               # how many earlier exchanges the LLM sees (person + robot);
                                  # older requests of the session are summed up ("earlier in this session")
@@ -255,9 +262,15 @@ agent:
 llm:                          # understands what you say
   enabled: true
   base_url: http://localhost:11434
-  model: qwen2.5:7b-instruct
+  model: qwen3:8b             # 8 Dec: held-out reasoning eval 39/42, 0 wrong moves (qwen2.5:7b-instruct:
+                              # 32/42, 2 wrong moves) - same size class, fits GPU 0 next to Whisper
   timeout_s: 40
   keep_alive: -1              # keep the model in its GPU for the whole session (never unload)
+  think: false                # qwen3 models: false = no hidden thinking text (the reasoner asks
+                              # for its own short "think"); null = do not send the option
+  num_ctx: 8192               # context window (tokens). The reasoner's prompt in a busy session with a
+                              # repair round is ~3900 tokens - Ollama's default 4096 would silently cut
+                              # the start of the instructions. +~1.2 GB on GPU 0 (fits: ~9 of 11 GB)
 
 vlm:                          # looks at the camera picture
   enabled: true

@@ -24,6 +24,12 @@ class Ollama:
         self.model = str(cfg.get("model", ""))
         self.timeout = float(cfg.get("timeout_s", 40))
         self.keep_alive = cfg.get("keep_alive", -1)
+        # context window in tokens (None = the server's default, 4096 in Ollama). The reasoner's
+        # world model + conversation stays well below 4096; set llm.num_ctx if you add more.
+        self.num_ctx = cfg.get("num_ctx")
+        # models with a thinking mode (qwen3): false = no hidden <think> text - the reasoner asks
+        # for its own short "think" field instead (faster). None = do not send the option.
+        self.think = cfg.get("think")
         self.last_timing: Dict[str, float] = {}
 
     def status(self) -> str:
@@ -43,17 +49,26 @@ class Ollama:
         return "ok"
 
     def _body(self, system: str, user: str, images: Optional[List[bytes]], stream: bool,
-              history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+              history: Optional[List[Dict[str, str]]] = None,
+              schema: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         message: Dict[str, Any] = {"role": "user", "content": user}
         if images:
             message["images"] = [base64.b64encode(b).decode("ascii") for b in images]
-        return {"model": self.model, "stream": stream, "format": "json", "keep_alive": self.keep_alive,
-                "options": {"temperature": 0},
+        options: Dict[str, Any] = {"temperature": 0}
+        if self.num_ctx:
+            options["num_ctx"] = int(self.num_ctx)
+        # schema: Ollama's structured output - the model can only write JSON of that shape
+        body = {"model": self.model, "stream": stream, "format": schema or "json", "keep_alive": self.keep_alive,
+                "options": options,
                 "messages": [{"role": "system", "content": system}, *(history or []), message]}
+        if self.think is not None:
+            body["think"] = bool(self.think)
+        return body
 
     def chat_json(self, system: str, user: str,
                   images: Optional[List[bytes]] = None,
-                  history: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+                  history: Optional[List[Dict[str, str]]] = None,
+                  schema: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Ask for a JSON answer. `images` are PNG/JPG bytes for a vision model."""
         if not self.enabled:
             return None
@@ -61,7 +76,7 @@ class Ollama:
         try:
             import requests
             r = requests.post(f"{self.base_url}/api/chat", timeout=self.timeout,
-                              json=self._body(system, user, images, False, history))
+                              json=self._body(system, user, images, False, history, schema))
             r.raise_for_status()
             data = json.loads(r.json()["message"]["content"])
             self.last_timing = {"total_s": round(time.monotonic() - t0, 3)}
@@ -71,7 +86,8 @@ class Ollama:
             return None
 
     def chat_stream(self, system: str, user: str, on_text: Callable[[str], None],
-                    history: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+                    history: Optional[List[Dict[str, str]]] = None,
+                    schema: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Like chat_json, but the answer arrives piece by piece: on_text(piece) for every piece,
         so the robot can start speaking while the rest is still being written."""
         if not self.enabled:
@@ -82,7 +98,7 @@ class Ollama:
         try:
             import requests
             with requests.post(f"{self.base_url}/api/chat", timeout=self.timeout, stream=True,
-                               json=self._body(system, user, None, True, history)) as r:
+                               json=self._body(system, user, None, True, history, schema)) as r:
                 r.raise_for_status()
                 for line in r.iter_lines():
                     if not line:
@@ -110,7 +126,11 @@ class Ollama:
     def warm(self, system: str = "Reply {}", user: str = "Reply {}") -> float:
         """Load the model into its GPU now (and keep it there). Returns the seconds it took."""
         t0 = time.monotonic()
-        self.chat_json(system, user)
+        timeout, self.timeout = self.timeout, max(self.timeout, 180.0)   # the first load from disk can take > 40 s
+        try:
+            self.chat_json(system, user)
+        finally:
+            self.timeout = timeout
         return round(time.monotonic() - t0, 2)
 
     def unload(self) -> None:

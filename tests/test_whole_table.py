@@ -215,6 +215,7 @@ def test_agent_answers_outside_pill_with_the_llm_plan():
     eyes.look = look
     arm = SimArm(eyes)
     voice = Lines(arm)
+    cfg["agent"]["understanding"] = "legacy"
     agent = Agent(cfg, eyes, arm, voice, FakeLLM([plan(("top left", 2))]), sync=True)
     agent.handle("put the blue pill in bin 2")
     assert arm.moves == []

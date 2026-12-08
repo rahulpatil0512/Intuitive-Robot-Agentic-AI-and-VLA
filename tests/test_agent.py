@@ -198,6 +198,9 @@ def test_say_stream_speaks_sentences_while_written():
 # ============================================================= brain ===
 def make(layout, answers, move_s=0.0, rest_s=0.0, sync=True, delay=0.0, uncertain=None, **opts):
     cfg = load_config()
+    # these tests speak the 7 Dec planner's reply format (hole -> bin); the reasoner (8 Dec) has
+    # its own tests in tests/test_reasoner.py
+    cfg["agent"]["understanding"] = opts.pop("understanding", "legacy")
     cfg["agent"].update(opts)
     eyes = SimEyes(dict(zip(HOLES, layout)), uncertain)
     arm = SimArm(eyes, move_s=move_s, rest_s=rest_s)

@@ -1,6 +1,14 @@
 """The brain (Phase 4): understands every sentence, plans, and hands the plan to the hands.
 
-One sentence runs through a LangGraph graph:
+8 Dec - understanding v2 (agent.understanding: reasoner, the default): after the fixed safety
+and control paths (stop, yes/no to a proposal, continue, prompt injection), every sentence goes to
+robot/brain/reasoner.py: a world model with pill ids -> the LLM thinks, then plans moves of pill
+ids (or answers / asks / proposes / looks again) -> hard checks + an independent second reading
+-> the hands. No fixed-code rules about what sentences mean.
+
+    understand --> reason (world model, think, plan, check) --> queue / answer / ask / control
+
+The older path (agent.understanding: legacy, kept to compare in the evaluation):
 
     understand --> plan (LLM) --> check (validator) --+--> apply
         |             |  ^             |              |
@@ -31,13 +39,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 
-from robot.body.hands import Hands
+from robot.body.hands import Hands, still_holds
 from robot.brain.language import Item, Parsed, combine, parse
 from robot.senses.mouth import Mouth, say_safety
 from robot.senses.perception import Hole, Scene, _join
 from robot.brain.scene_talk import (answer_correction, answer_question, colours_said, is_correction,
                                     is_scene_question, matches_place, place_said)
 from robot.brain.scene_talk import _place_words as place_words
+from robot.brain.reasoner import Decision, Reasoner, World, world_from_view
 from robot.brain.planner import (Plan, View, ask_llm, check_action, check_plan, check_promise, guard, json_dump,
                                  check_denial, delegates, holes_named, negation_only, normalise_plan,
                                  said_counts, said_counts_by_bin,
@@ -166,6 +175,11 @@ class Agent:
         self.hands.on_gave_up = self._offer_retry
         self.hands.start()
         self.system = system_prompt(self.holes, self.n_bins)
+        # 8 Dec: understanding v2 (robot/brain/reasoner.py) - the LLM reasons over a world model;
+        # "legacy" = the 7 Dec planner with its fixed sentence rules (kept for the evaluation)
+        self.understanding = str(self.opts.get("understanding", "reasoner")).lower()
+        self.reasoner = Reasoner(llm, self.n_bins, picks_anywhere=bool(getattr(arm, "picks_anywhere", False)),
+                                 self_check=bool(self.opts.get("self_check", True))) if llm is not None else None
         self.stream = isinstance(voice, Mouth) and bool(self.opts.get("stream_replies", True))
         self.graph = self._build_graph()
 
@@ -310,7 +324,7 @@ class Agent:
     def _build_graph(self):
         """LangGraph if it is installed, otherwise the same steps in plain Python."""
         steps = {"rules": self._rules, "look": self._look, "decide": self._decide, "act": self._act,
-                 "plan": self._plan, "check": self._check, "apply": self._apply}
+                 "plan": self._plan, "check": self._check, "apply": self._apply, "reason": self._reason}
         try:
             from langgraph.graph import END, StateGraph
             g = StateGraph(Turn)
@@ -391,18 +405,23 @@ class Agent:
                     problem = self.arm.ready()
                 except Exception:  # noqa: BLE001
                     pass
-                self._queue(state, pend["steps"], pend["mode"], pend["text"])   # stopped: remembered there
+                self._queue(state, pend["steps"], pend["mode"], pend["text"],
+                            reason=pend.get("reason", ""))               # stopped: remembered there
                 return state
             if p.no and is_correction(text) is not None and len(normalise_text(text).split()) > 2:
                 # "No, there are 3 blue pills." answers what the robot SAW, not its offer
                 self.pending, self.question, self.dialog = None, "", []
                 p = parse("")
-            if p.no or p.cancel:
+            short = len(normalise_text(text).split()) <= 3
+            if (p.no or p.cancel) and (short or self.understanding != "reasoner"):
                 self.pending = None
                 self.question, self.dialog = "", []
                 self._say(state, "Okay, I will not do that.")
                 return state
-            self.pending = None                          # something else: a new topic
+            # something else ("no, the red ones into bin 2"): the reasoner sees the proposal and the
+            # answer together (YOUR OPEN QUESTION); the yes/no offer itself is closed
+            state["proposal"] = self.question
+            self.pending = None
         blocked = guard(text)                            # fixed code, before any LLM (planner.guard)
         if blocked is not None:
             state["trace"]["guard"] = blocked[0]
@@ -414,6 +433,19 @@ class Agent:
             self._control(state, "resume")
             return state
         t_norm = normalise_text(text)
+        if self.understanding == "reasoner" and self.use_llm() and self.reasoner is not None:
+            if _ACK.match(t_norm) and not self.question and not self.pending:
+                state["trace"]["guard"] = "acknowledgement"
+                self._say(state, "You're welcome." if re.search(r"\bthank", t_norm) else "Okay.")
+                return state
+            note = speed_note(text)                      # speed / safety: never changed by talking
+            if note is not None:
+                state["trace"]["guard"] = "speed / safety change"
+                self._say(state, note)
+                if not any(i.color or i.where or i.all for i in p.items):
+                    return state
+            state["next"] = "reason"
+            return state
         if _CAPS.search(t_norm) and not parse(text).items:
             # "What can you do?" (7 Dec: the LLM answered "Which pill should I move next?")
             state["trace"]["guard"] = "capabilities"
@@ -477,6 +509,121 @@ class Agent:
                 return state                             # nothing else asked: done
         state["next"] = "plan" if self.use_llm() else "rules"
         return state
+
+    # ===================================================== reasoner path ===
+    def _world(self, view: View, reading: Any = None, proposal: str = "") -> World:
+        """The world model for the reasoner: every pill with an id, place, and whether it can be picked."""
+        from robot.body.target import spot_label
+        reach = None
+        try:
+            area = self.eyes._spot_masks((480, 640))["area"]
+            reach = lambda x, y: bool(area[min(479, max(0, y)), min(639, max(0, x))])   # noqa: E731
+        except Exception:  # noqa: BLE001
+            pass
+        w = world_from_view(view, reading, picks_anywhere=bool(getattr(self.arm, "picks_anywhere", False)),
+                            reachable=reach, spot_label=spot_label)
+        w.memory = self._session_notes()
+        w.proposal = proposal
+        return w
+
+    def _reason(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Understanding v2: world model -> the LLM thinks and decides -> checks -> act."""
+        state["next"] = "end"
+        text = state["text"]
+        view = self._view(text)
+        state["view"] = view
+        reading = self._reading(fresh=False)
+        world = self._world(view, reading, state.get("proposal", ""))
+        on_sentence = (lambda s: self._say(state, s)) if self.stream else None
+        d = self.reasoner.decide(text, world, on_sentence)
+        if d.action == "look":
+            # the tool: a fresh, careful look (OpenCV + the VLM while the arm rests), then decide again
+            state["trace"]["looked"] = True
+            reading = self._reading(fresh=True)
+            world = self._world(view, reading, state.get("proposal", ""))
+            world.looked = True
+            d = self.reasoner.decide(text, world, on_sentence)
+            if d.action == "look":
+                from robot.senses.scene_vlm import describe
+                d = Decision(action="answer", say="I looked again. " + (describe(reading) if reading else ""),
+                             trace=d.trace)
+        state["trace"]["reasoner"] = d.brief()
+        state["trace"]["reasoner_trace"] = d.trace
+        state["trace"]["llm_s"] = d.trace.get("total_s")                 # the latency report reads these
+        if d.trace.get("first_token_s") is not None:
+            state["trace"]["llm_first_token_s"] = d.trace["first_token_s"]
+        state["trace"]["world"] = [o.label() + (f" [{o.status}]" if o.status else "") for o in world.objs]
+        self._carry_out(state, d)
+        return state
+
+    def _carry_out(self, state: Dict[str, Any], d: Decision) -> None:
+        a, text = d.action, state["text"]
+        state["intent"] = a
+        if a in ("move", "propose") and (d.moves or d.mode == "replace"):
+            steps = d.steps()
+            if a == "propose" and not steps:
+                self.pending = {"kind": "confirm", "llm": True, "steps": [], "mode": "replace", "text": text,
+                                "reason": d.think}
+                self._ask(state, "Shall I drop all the waiting pills?")
+                return
+            if a == "propose":
+                self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": d.mode, "text": text,
+                                "reason": d.think}
+                state["trace"]["asked"] = "propose"
+                # the LLM's own question only if it names every colour and bin of the moves (a "yes"
+                # must run exactly what was asked); otherwise the sentence is built from the moves
+                said = (d.say or "").lower()
+                fits = said.rstrip().endswith("?") and all(
+                    f"bin {s['bin']}" in said and (s.get("color") or "") in said for s in steps)
+                q = d.say if fits else "Shall I put " + self._proposal(steps) + "?"
+                self._ask(state, q)
+                return
+            self.question, self.dialog = "", []
+            if self.hands.stop_epoch != state["epoch"]:
+                self._say(state, "I stopped, so I will not start that. Tell me again if you still want it.")
+                return
+            unsure = [o for o, _ in d.moves if o.unsure]
+            if unsure:
+                o = unsure[0]
+                self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": d.mode, "text": text,
+                                "reason": d.think}
+                state["trace"]["asked"] = "confirm colour"
+                self._say(state, f"I think the pill {o.where} is {o.color}, but I am not fully sure. Should I move it?")
+                return
+            if self.opts.get("confirm_before_moving") and steps:
+                self.pending = {"kind": "go", "llm": True, "steps": steps, "mode": d.mode, "text": text,
+                                "reason": d.think}
+                self._say(state, self._announce(steps) + " Shall I?")
+                return
+            self._queue(state, steps, d.mode, text, reason=d.think)
+            return
+        if a in ("move", "propose"):
+            a = "ask"                                     # nothing to move: ask what they want
+        if a == "ask":
+            if d.spoken:
+                self.question = d.spoken
+                self.dialog.insert(0, text)
+                del self.dialog[3:]
+            else:
+                self._ask(state, d.say or "Sorry, could you say that again?")
+            return
+        self.question, self.dialog = "", []
+        if a == "answer":
+            if not d.spoken:
+                self._say(state, d.say or "Sorry, I am not sure. Could you ask me again?")
+            if _SEE.search(normalise_text(text)):
+                self.tell_scene(d.say or d.spoken)
+        elif a == "goodbye":
+            self._say(state, d.say or "Goodbye. It was nice working with you.")
+            state["go_on"] = False
+        elif a == "ignore":
+            state["trace"]["ignored"] = True
+        elif a == "cancel" and not self.hands.busy() and d.say:
+            # nothing waits: "cancel" was the LLM's way of saying "I won't" - say its answer instead
+            # of "There is nothing to cancel." (eval 8 Dec: "Don't put the top left pill in bin 1.")
+            self._say(state, d.say)
+        else:
+            self._control(state, a)
 
     # ============================================================ LLM path ===
     def _view(self, text: str = "") -> View:
@@ -627,8 +774,10 @@ class Agent:
                 last[r.get("id")] = r
             done = [f"{r.get('color') or 'pill'} {r['hole']} -> bin {r['bin']}: {r.get('outcome')}" for r in last.values()]
             waiting = len(task.get("steps", [])) - len(last)
+            why = (task.get("reason") or "").strip()
             notes.append(f'asked "{task.get("text") or "?"}" -> ' + ("; ".join(done) or "not started")
-                         + (f" ({waiting} still to do)" if waiting > 0 and done else ""))
+                         + (f" ({waiting} still to do)" if waiting > 0 and done else "")
+                         + (f" | why: {why[:200]}" if why else ""))
         return notes
 
     def _told_note(self, table: Dict[str, Dict[str, Any]], outside: List[Dict[str, str]]) -> str:
@@ -1109,7 +1258,8 @@ class Agent:
             return
         self._queue(state, steps, plan.mode, state["text"])
 
-    def _queue(self, state: Dict[str, Any], steps: List[Dict[str, Any]], mode: str, text: str) -> None:
+    def _queue(self, state: Dict[str, Any], steps: List[Dict[str, Any]], mode: str, text: str,
+               reason: str = "") -> None:
         """Say the plan in one short sentence, then give it to the hands."""
         if steps and text != "continue":
             problem = None
@@ -1150,6 +1300,8 @@ class Agent:
                                 for s in steps]) + ".") if steps else self.last_why
         state["trace"]["steps"] = [f"{s['hole']}->bin {s['bin']}" for s in steps]
         tid = self.hands.add(steps, text, replace=(mode == "replace"))
+        if reason and tid in self.hands.tasks:
+            self.hands.tasks[tid]["reason"] = reason       # memory: "why did you pick the blue one?"
         state["tasks"].append(tid)
         state["trace"]["queued"] = {"task": tid, "mode": mode, "after_current": later}
 
@@ -1189,7 +1341,10 @@ class Agent:
             if back:
                 try:
                     scene = self.eyes.look(use_vlm=False)
-                    back = [s for s in back if (scene.hole(s["hole"]) is not None and scene.hole(s["hole"]).occupied)]
+                    # only the pills that are really still there (an emptied hole with glare reads
+                    # "white, unsure" - 8 Dec: "continue" sent the arm back into an empty hole)
+                    back = [s for s in back if scene.hole(s["hole"]) is not None
+                            and still_holds(scene.hole(s["hole"]), s.get("color"), None)]
                 except Exception:  # noqa: BLE001
                     pass
             if back:

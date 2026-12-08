@@ -31,7 +31,8 @@
     python main.py compare-models     offline: the model in use vs every checkpoint of the new training
     python main.py test-vla           ON THE ARM: all 8 hole/bin tests, accuracy table
     python main.py runtime-test       ON THE ARM (or --mock): several moves in a row, no reload
-    python main.py eval-agent         the evaluation sentences against the real LLM
+    python main.py eval-agent         the evaluation sentences against the real LLM (7 Dec planner)
+    python main.py eval-reasoner      understanding v2: held-out reasoning sentences + the Phase 4 set
     python main.py latency            reply times of ears, brain and mouth (pretend arm)
     python main.py gpu-report         GPU memory and speed of every model
     python main.py phase-check        offline: the arm-phase tracker on the recorded episodes
@@ -130,6 +131,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--seconds", type=float, default=8)
     sp = sub.add_parser("eval-agent", help="the evaluation sentences against the real LLM (no arm)")
     sp.add_argument("--model", default="", help="another pulled Ollama model, e.g. qwen2.5:3b")
+    sp = sub.add_parser("eval-reasoner", help="understanding v2 against the real LLM (no arm)")
+    sp.add_argument("--model", default="", help="another pulled Ollama model, e.g. qwen2.5:7b-instruct")
+    sp.add_argument("--set", default="both", choices=["both", "held-out", "phase4"])
+    sp.add_argument("--no-check", action="store_true", help="without the second, independent reading")
+    sp.add_argument("--only", default="", help="only cases whose id contains this text")
     sp = sub.add_parser("latency", help="reply times of the whole robot at the desk (pretend arm)")
     sp.add_argument("--play", action="store_true", help="also play the robot's voice")
     sp = sub.add_parser("gpu-report", help="measure GPU memory and speed of every model")
@@ -255,6 +261,9 @@ def _run(args, cfg) -> int:  # noqa: C901 - one plain dispatch
     if cmd == "eval-agent":
         from robot.tools.eval_agent import main_from_config as eval_agent
         return eval_agent(cfg, args.model)
+    if cmd == "eval-reasoner":
+        from robot.tools.eval_reasoner import main_from_config as eval_reasoner
+        return eval_reasoner(cfg, args.model, self_check=not args.no_check, only=args.only, sets=args.set)
     if cmd == "latency":
         from robot.app.assemble import WHISPER_HINT, Warmup, build_agent
         from robot.tools.latency_report import main_from_config as latency

@@ -116,6 +116,7 @@ def reply(action, say=""):
 
 def make_agent(layout, llm=None, fail_times=0, uncertain=None, **agent_opts):
     cfg = load_config()
+    cfg["agent"]["understanding"] = agent_opts.pop("understanding", "legacy")
     cfg["agent"].update(agent_opts)
     eyes = SimEyes(dict(zip(HOLES, layout)), uncertain)
     arm = SimArm(eyes, fail_times)
