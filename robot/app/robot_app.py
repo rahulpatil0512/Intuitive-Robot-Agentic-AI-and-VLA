@@ -160,6 +160,19 @@ class RobotApp:
                                           robot_said=self.mouth.spoken_between, on_barge_in=self.mouth.interrupt,
                                           log_event=self.agent.log_event,
                                           on_false_barge_in=self.mouth.repeat_interrupted).start()
+                if self.ears.ptt:
+                    # push-to-talk: also a key held anywhere (the app's Space works when its window is
+                    # in front; this one always)
+                    from robot.body.estop import KeyHold
+                    key = str((self.cfg.get("listen") or {}).get("ptt_key", "ctrl_r"))
+                    kh = KeyHold(key, self.ears.press, self.ears.release)
+                    why = kh.start()
+                    self._ptt_key = kh if not why else None
+                    if why:
+                        log.warning("Push-to-talk key %s not available: %s", key, why)
+                    self.agent.talk_hint = ("Hold the space bar, the Talk button" +
+                                            (" or the right Ctrl key" if not why and key == "ctrl_r" else "") +
+                                            " while you talk to me. Stop works without it.")
         except Exception as exc:  # noqa: BLE001
             log.exception("loading failed")
             self.error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, (RuntimeError, FileNotFoundError)) \
@@ -263,6 +276,11 @@ class RobotApp:
         if self.ears is not None:
             self.ears.muted = bool(on)
 
+    def talk(self, down: bool) -> None:
+        """Push-to-talk from the app: the Talk button or the space bar went down / up."""
+        if self.ears is not None:
+            (self.ears.press if down else self.ears.release)()
+
     def sim_table(self, text: str) -> str:
         from robot.app.assemble import sim_command
         table = getattr(self.agent, "sim_table", None) if self.agent is not None else None
@@ -318,6 +336,7 @@ class RobotApp:
         out["key_stop"] = bool(getattr(agent, "key_stop_active", False))
         ears = self.ears
         out["mic"] = {"available": ears is not None, "muted": bool(ears and ears.muted),
+                      "ptt": bool(ears and ears.ptt), "open": bool(ears and ears.is_open()),
                       "hearing": bool(ears and ears.active), "level": round(float(getattr(ears, "level", 0.0)), 4),
                       "error": getattr(ears, "error", "") if ears else
                       ("" if not self.listen_on else "speech recognition not available")}
@@ -326,7 +345,12 @@ class RobotApp:
         snap = agent.hands.snapshot()
         arm = snap.get("arm") or {}
         brief = lambda s: None if not s else {"hole": s["hole"], "bin": s["bin"], "color": s.get("color")}  # noqa: E731
+        try:
+            out["plan"] = agent.plan_overlay()          # the pills it is about to take + why
+        except Exception:  # noqa: BLE001
+            log.exception("plan overlay failed")
         out["arm"] = {"state": "stopped" if snap["stopped"] else (arm.get("state") or "idle"),
+                      "held": arm.get("held") or "",
                       "phase": arm.get("phase") or "", "target": arm.get("target") or "",
                       "paused": snap["paused"], "needs_home": bool(snap["stopped"])}
         out["queue"] = {"active": brief(snap["active"]), "pending": [brief(p) for p in snap["pending"]]}
@@ -395,6 +419,8 @@ class RobotApp:
             return
         self._closed.set()
         self.stage = "closing"
+        if getattr(self, "_ptt_key", None) is not None:
+            self._ptt_key.stop()
         if self.ears is not None:
             self.ears.stop()
         if self.session is not None:

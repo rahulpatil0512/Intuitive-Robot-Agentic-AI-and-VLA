@@ -220,6 +220,13 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
     live = LivePerception(eyes, frames, cfg, busy=busy).start()
     closers.append(live.stop)
     eyes.live = live                       # the agent now always uses the live scene
+    # 8 Dec: a hand in the arm's way -> the arm holds (robot/body/hand_guard.py)
+    from robot.body.hand_guard import HandGuard
+    from robot.brain.agent import _HandsVoice
+    guard = HandGuard(cfg, agent.arm, say=_HandsVoice(agent).say,
+                      busy=lambda: bool(agent.hands.busy() or busy()), log_event=agent.log_event)
+    live.add_hand_listener(guard.on_hand)
+    agent.hand_guard = guard
 
     def can_speak() -> bool:               # never while busy, moving or while the person talks
         talking = isinstance(agent.voice, Mouth) and agent.voice.busy()
@@ -244,8 +251,15 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
                     confirmed=lambda key: vlm_confirmed(agent, key))
     closers.insert(0, ann.start().stop)
     if window:
+        def talk(kind: str) -> None:       # space in the live window = push-to-talk
+            e = ears() if callable(ears) else None
+            if e is None or not getattr(e, "ptt", False):
+                return
+            {"down": e.press, "up": e.release, "tap": e.tap}[kind]()
+
         view = LiveView(cfg, frames, eyes, live, status=status,
-                        chat=lambda: (agent.last_heard, agent.last_said)).start()
+                        chat=lambda: (agent.last_heard, agent.last_said),
+                        plan=agent.plan_overlay, talk=talk).start()
         closers.insert(0, view.stop)
     return closers, live
 

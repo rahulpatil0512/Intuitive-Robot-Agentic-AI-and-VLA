@@ -9,7 +9,7 @@ the "End session" button, saying "goodbye" or Ctrl+C in the terminal all end the
 same way: the arm goes home, the torque goes off, every model is stopped.
 
 API (JSON): GET /api/state /api/layout /api/feed?since=N, GET /api/stream (server-sent events),
-GET /video?cam=overhead|wrist (MJPEG), POST /api/start /api/say /api/stop /api/control /api/mute
+GET /video?cam=overhead|wrist (MJPEG), POST /api/start /api/say /api/stop /api/control /api/mute /api/talk
 /api/table /api/end.
 """
 from __future__ import annotations
@@ -242,6 +242,9 @@ def _make_handler(server: AppServer):
                     return self._json({"ok": True})
                 if u.path == "/api/mute":
                     app.mute(bool(body.get("on")))
+                    return self._json({"ok": True})
+                if u.path == "/api/talk":
+                    app.talk(bool(body.get("down")))
                     return self._json({"ok": True})
                 if u.path == "/api/table":
                     return self._json({"result": app.sim_table(str(body.get("text") or ""))})

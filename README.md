@@ -63,8 +63,15 @@ A window opens:
      Cancel the rest, Go home);
    - right: the **table** (holder, what the camera sees in each bin, pills lying on the table) and
      the **conversation** (what you said, what the robot
-     said, each finished move). Type a command at the bottom or just speak. The microphone button
-     mutes the microphone.
+     said, each finished move). Type a command at the bottom, or speak.
+   - **Push-to-talk (8 Dec):** hold the **space bar**, the **Hold to talk** button or the **right Ctrl**
+     key (anywhere on this PC) while you speak; a short tap = it listens for one sentence. Pressing
+     it also makes the robot stop talking. **"Stop" is always heard, pressed or not.**
+     (`listen.push_to_talk: false` = always listening, as before.)
+   - **Its plan on the picture (8 Dec):** before and while it moves, every pill it is about to take
+     gets a numbered ring and an arrow to its bin (the one moving now pulses yellow); a proposal
+     waiting for your yes shows dashed rings with "?"; the line under the picture says why it chose
+     those pills ("Blue is the only pill that isn't red."). The live window shows the same.
    - top: **STOP** (also the **Esc** key, everywhere on this PC) and **End session**.
 
 ### What you can say (or type)
@@ -76,6 +83,7 @@ A window opens:
 | "Pick the odd one out and put it in bin 2." / "One pair of red and blue in bin 1, the other pair in bin 2." / "The colour I have most of into bin 1." / "One of each colour into bin 1, the rest into bin 2." / "Three pills to bin 1, but not the blue one." | works it out from what it sees (no fixed rules: the language model reasons over the scene, a second independent reading checks the result) |
 | "How many blue pills are in bin 1?" / "How many colours are in the holder?" / "Why did you pick the blue one?" | answers from what it sees and from its memory of the session (it keeps the reason for every task) |
 | "You missed one, there are two green pills." | looks again carefully (camera + vision model), then answers |
+| "Put **this one** in bin 2." while pointing at a pill with your finger (fingertip close to it) | takes the pill you pointed at; "what colour is this one?" works too |
 | "Put one red pill in bin 2." (two red pills on the table) | takes one and says which ("I'll take the red one from the top left, into bin 2.") - equal pills are the same to you |
 | "One blue pill in bin 1 and one in bin 2." (two blue pills) | does both at once |
 | "Put the pill in bin 1." (a red and a blue pill) | asks "Which one: the red or the blue one?" |
@@ -115,6 +123,10 @@ the table card to change its pill. Pills outside the holder, typed into the conv
 
 ### Safety, in short
 - The arm moves only after you ask for a move, and only from a hole into a bin.
+- **A hand over the holder (8 Dec):** while the arm is about to start, reaching for or grasping a pill,
+  it holds where it is ("I'll wait. Your hand is in my way.") and goes on by itself when the hand has
+  been gone for a second. A hand elsewhere on the table does not stop it. If something that is not a
+  hand keeps it waiting, say "continue". Calibrate with `python main.py hand-check`.
 - **Stop** (word, Esc, button) ends the policy at once; the arm holds its position (torque stays on, so
   it does not fall). Nothing moves again until you say "go home".
 - If a pick does not start, the policy is restarted without reloading (stall detector); if the arm
@@ -125,6 +137,8 @@ the table card to change its pill. Pills outside the holder, typed into the conv
 ---
 
 ## 2. Status (8 Dec 2026)
+
+8 Dec afternoon: its **plan is drawn on the picture** (numbered rings + arrows to the bins, the reason underneath), a **hand over the holder makes the arm wait**, **pointing** ("put this one in bin 2"), **push-to-talk** (stop always works). 108 test sentences: 99 right, 4 right-but-asked, 0 wrong moves. Not yet tried on the real arm with a real hand: run `python main.py hand-check` first. Details: `docs/PHASE6_REPORT.md` section 15.
 
 8 Dec: **understanding v2** - the language model reasons over a world model of the table (every pill
 with an id, its place and whether the arm can pick it, counts per place, the session's memory with
@@ -234,6 +248,7 @@ DATA AND TRAINING
 TESTS AND MEASUREMENTS (no arm, except test-vla and runtime-test)
   check-labels | check-model | compare-models | test-vla | runtime-test [--mock]
   eval-reasoner [--model] [--set held-out|phase4] | eval-agent | latency | gpu-report | phase-check | make-mock-frames
+  hand-check [--seconds 30] [--episodes]     your hand / pointing in the camera picture (nothing moves)
 ```
 `python main.py <command> --help` lists the options of each command.
 

@@ -267,6 +267,18 @@ class LivePerception:
         self.cover = 0.0
         self._last_img = None
         self._listeners: List[Callable[[SceneEvent], None]] = []
+        # 8 Dec: a person's hand (robot/senses/hands_watch.py) - looked for in EVERY picture, also
+        # while the arm moves (that is when a hand in the way matters). Pointing is kept ~10 s.
+        self.hand_watch = None
+        try:
+            from robot.senses.hands_watch import HandWatch
+            hw = HandWatch(cfg, eyes)
+            self.hand_watch = hw if hw.enabled and hasattr(eyes, "reference") else None
+        except Exception:  # noqa: BLE001
+            log.exception("hand watch not available")
+        self.hand = None                                  # the last HandSeen (or None)
+        self.pointing: collections.deque = collections.deque(maxlen=120)   # (t, key, x, y)
+        self._hand_listeners: List[Callable[[Any, float], None]] = []
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -275,6 +287,61 @@ class LivePerception:
     # -- wiring --
     def add_listener(self, fn: Callable[[SceneEvent], None]) -> None:
         self._listeners.append(fn)
+
+    def add_hand_listener(self, fn: Callable[[Any, float], None]) -> None:
+        """fn(hand or None, time) after every picture (robot/body/hand_guard.py)."""
+        self._hand_listeners.append(fn)
+
+    # -- hands --
+    def _hand_step(self, img, now: float) -> None:
+        if self.hand_watch is None:
+            return
+        try:
+            hand = self.hand_watch.detect(img)
+        except Exception:  # noqa: BLE001
+            log.exception("hand detection failed")
+            hand = None
+        key = None
+        if hand is not None:
+            key = self.hand_watch.pointed(hand, self.point_targets())
+        with self._cond:
+            self.hand = hand
+            if key is not None:
+                x, y = next(((tx, ty) for k, tx, ty in self.point_targets() if k == key), (-1, -1))
+                self.pointing.append((now, key, x, y))
+        for fn in list(self._hand_listeners):
+            try:
+                fn(hand, now)
+            except Exception:  # noqa: BLE001
+                log.exception("hand listener failed")
+
+    def point_targets(self) -> List[Tuple[str, int, int]]:
+        """What a finger can point at: occupied holes (by name), pills elsewhere ("spot:x,y"), bins."""
+        out: List[Tuple[str, int, int]] = []
+        m = self.eyes.map
+        for name, st in self.holes.items():
+            if st.occupied and name in m.holes:
+                x, y = m.holes[name]
+                out.append((name, int(x), int(y)))
+        for sp in list(self.spots):
+            if not sp.where.startswith("bin"):
+                out.append((f"spot:{sp.x},{sp.y}", int(sp.x), int(sp.y)))
+        for n, (x1, y1, x2, y2) in m.bins.items():
+            out.append((f"bin {n}", int((x1 + x2) / 2), int((y1 + y2) / 2)))
+        return out
+
+    def pointed_between(self, t0: float, t1: float) -> Optional[Tuple[str, int, int]]:
+        """What the person pointed at between t0 and t1 (monotonic): the target seen most often
+        (at least 2 pictures, ~0.2 s), or None."""
+        with self._cond:
+            hits = [(k, x, y) for t, k, x, y in self.pointing if t0 <= t <= t1]
+        if not hits:
+            return None
+        counts = collections.Counter(k for k, _, _ in hits)
+        key, n = counts.most_common(1)[0]
+        if n < 2:
+            return None
+        return next(h for h in reversed(hits) if h[0] == key)
 
     def start(self) -> "LivePerception":
         self._thread = threading.Thread(target=self._loop, name="live-perception", daemon=True)
@@ -312,6 +379,7 @@ class LivePerception:
 
     # -- one frame (called by the thread; tests call it directly) --
     def step(self, img, now: float) -> List[SceneEvent]:
+        self._hand_step(img, now)
         holes, bins, cover = self.eyes.measure(img)
         new_events: List[SceneEvent] = []
         spots: Optional[List[Spot]] = None
@@ -460,7 +528,10 @@ class LivePerception:
 
     def status(self) -> Dict[str, Any]:
         with self._cond:
-            return {"paused": self.paused, "fps": round(self.fps, 1), "ready": all(
+            hand = self.hand
+            return {"hand": None if hand is None else {"box": list(hand.box), "tip": list(hand.tip),
+                                                     "in_holder": hand.in_holder, "pointing": hand.pointing},
+                    "paused": self.paused, "fps": round(self.fps, 1), "ready": all(
                 st.occupied is not None for st in self.holes.values()), "cover": round(self.cover, 1),
                 "whole_table": self._find_spots is not None}
 
@@ -680,21 +751,78 @@ def _fit(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 3] + "..."
 
 
+def draw_plan(img, m: Any, plan: Dict[str, Any]) -> None:
+    """The robot's plan on the overhead picture: numbered rings around the pills it is about to take
+    with an arrow to each one's bin (the pill being moved now: thick yellow), dashed cyan rings and
+    "?" for a proposal, and the one-line reason at the top."""
+    import cv2
+    r = int(m.radius()) + 6
+
+    def pos(s: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+        if s.get("xy"):
+            return int(s["xy"][0]), int(s["xy"][1])
+        xy = m.holes.get(s.get("hole"))
+        return (int(xy[0]), int(xy[1])) if xy is not None else None
+
+    def bin_centre(b: Any) -> Optional[Tuple[int, int]]:
+        box = m.bins.get(int(b)) if str(b).isdigit() else None
+        if box is None:
+            return None
+        x1, y1, x2, y2 = box
+        return int((x1 + x2) / 2), int((y1 + y2) / 2)
+
+    for s in plan.get("proposal") or []:
+        p, bc = pos(s), bin_centre(s.get("bin"))
+        if p is None:
+            continue
+        for a in range(0, 360, 40):                        # a dashed ring: "only proposed"
+            cv2.ellipse(img, p, (r, r), 0, a, a + 22, (255, 230, 0), 2)
+        if bc is not None:
+            cv2.arrowedLine(img, p, bc, (255, 230, 0), 1, tipLength=0.06)
+        _text(img, "?", (p[0] + r + 2, p[1] - r + 4), 0.55, (255, 230, 0))
+    for s in reversed(plan.get("steps") or []):
+        p, bc = pos(s), bin_centre(s.get("bin"))
+        if p is None:
+            continue
+        active = bool(s.get("active"))
+        col = (0, 230, 255) if active else (255, 255, 255)
+        cv2.circle(img, p, r + (3 if active else 0), (0, 0, 0), 5)
+        cv2.circle(img, p, r + (3 if active else 0), col, 3 if active else 2)
+        if bc is not None:
+            cv2.arrowedLine(img, p, bc, col, 2 if active else 1, tipLength=0.06)
+        _text(img, str(s.get("n", "")), (p[0] - r - 14, p[1] - r + 2), 0.55, col)
+    why = (plan.get("why") or "").strip()
+    held = plan.get("held")
+    if why or held:
+        y = 58
+        text = "WAITING: a hand is in my way" if held else f"why: {why}"
+        width = min(img.shape[1] - 8, 12 + 8 * len(text))
+        img[y - 16:y + 8, 4:4 + width] = (img[y - 16:y + 8, 4:4 + width] * 0.35).astype(img.dtype)
+        _text(img, _fit(text, 78), (10, y), 0.5, (60, 60, 255) if held else (180, 255, 255))
+
+
 class LiveView:
     """The live window: overhead camera + what the robot sees, does, heard and said.
 
-    Keys in the window: w = wrist camera on/off, q = close the window (the robot keeps running).
-    The emergency stop key (Esc) works as always.
+    Keys in the window: w = wrist camera on/off, q = close the window (the robot keeps running),
+    space = push-to-talk (hold it while you speak). The emergency stop key (Esc) works as always.
+    8 Dec: the plan is drawn on the picture - a ring around every pill the robot is about to take
+    (numbered, an arrow to its bin), a dashed ring for a proposal that waits for yes / no, the one-line
+    reason, and a hand it sees (red = in the arm's way).
     """
 
     TITLE = "Intuitive Robot - live"
 
     def __init__(self, cfg: Dict[str, Any], frames: Any, eyes: Any, live: Optional[LivePerception] = None,
                  status: Optional[Callable[[], Dict[str, Any]]] = None,
-                 chat: Optional[Callable[[], Tuple[str, str]]] = None) -> None:
+                 chat: Optional[Callable[[], Tuple[str, str]]] = None,
+                 plan: Optional[Callable[[], Dict[str, Any]]] = None,
+                 talk: Optional[Callable[[str], None]] = None) -> None:
         lc = live_cfg(cfg)
         self.frames, self.eyes, self.live = frames, eyes, live
         self.status = status or (lambda: {})
+        self.plan = plan or (lambda: {})
+        self.talk = talk                      # talk("down" | "up" | "tap"): push-to-talk keys
         self.chat = chat or (lambda: ("", ""))
         self.fps = max(1.0, float(lc["view_fps"]))
         self.show_wrist = bool(lc["wrist"])
@@ -740,6 +868,18 @@ class LiveView:
             cv2.circle(main, (x, y), r + 2, (0, 0, 0), 3)
             cv2.circle(main, (x, y), r + 2, col, 2)
             labels.append((name, x, y, col, lab))
+        try:
+            draw_plan(main, m, self.plan() or {})
+        except Exception:  # noqa: BLE001
+            log.exception("drawing the plan failed")
+        hand = st.get("hand") if st else None
+        if hand:
+            col = (60, 60, 255) if hand.get("in_holder") else (255, 200, 0)
+            x1, y1, x2, y2 = hand["box"]
+            cv2.rectangle(main, (x1, y1), (x2, y2), col, 2)
+            cv2.circle(main, tuple(hand["tip"]), 6, col, -1)
+            _text(main, "hand in the way - the arm waits" if hand.get("in_holder") else "hand",
+                  (x1, max(56, y1 - 6)), 0.5, col)
         pw = w // 2
         panel = np.full((h, pw, 3), 30, np.uint8)
         yb = 48
@@ -845,7 +985,9 @@ class LiveView:
                 t0 = time.monotonic()
                 cv2.imshow(self.TITLE, self._picture())
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("w"):
+                if key == ord(" ") and self.talk is not None:
+                    self.talk("tap")              # OpenCV sees no key release: a tap = one sentence
+                elif key == ord("w"):
                     self.show_wrist = not self.show_wrist
                 elif key == ord("q"):
                     break
@@ -901,6 +1043,9 @@ class LiveView:
 
         root.bind("<Key-w>", toggle)
         root.bind("<Key-q>", close)
+        if self.talk is not None:
+            root.bind("<KeyPress-space>", lambda _e: self.talk("down"))
+            root.bind("<KeyRelease-space>", lambda _e: self.talk("up"))
         root.protocol("WM_DELETE_WINDOW", close)
         root.after(0, tick)
         try:

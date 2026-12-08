@@ -245,6 +245,7 @@ agent:
   # rules. legacy = the 7 Dec planner with its fixed rules (kept for comparison: eval-reasoner).
   understanding: reasoner
   self_check: true               # the second reading (one more LLM call per move, ~0.5-1 s)
+  think_filler_s: 1.8            # no reply after this long: "Let me think." (0 = off)
   confirm_before_moving: false   # true = robot always asks "Shall I?" first
   verify_after_move: true        # look again and check the pill is gone
   verify_with_vlm: true          # the VLM checks a white/grey pill (OpenCV cannot tell it from the white
@@ -326,6 +327,26 @@ live:
   sim_move_s: 3           # chat --sim: how long a pretend move takes
   sim_picks_anywhere: false  # --sim: pretend the arm runs a pick-from-anywhere model (point targets)
 
+# ---------------------------------------------- hands in the picture (8 Dec) --
+# robot/senses/hands_watch.py: skin colour + "differs from the empty table" + a big blob = a hand.
+# Checked on the 48 recorded episodes (the black arm over the holder, no hands): 0 of 4047 pictures.
+# Calibrate with your hands: python main.py hand-check (live picture, nothing moves).
+hands:
+  enabled: true
+  min_area: 1800              # pixels (640x480) - a pill is ~150, a hand from above several thousand
+  cr: [136, 175]              # skin colour range (YCrCb); covers light to dark skin
+  cb: [77, 130]
+  min_sat: 28                 # the cream table is greyish: skin needs a little colour
+  holder_min_px: 350          # this much hand over the holder zone = "in the arm's way"
+  point_near_px: 40           # a pill this close to the fingertip is the one pointed at
+  point_max_px: 120           # ... or one ahead of the finger, up to this far
+  point_window_s: 8           # "this one" refers to pointing within this many seconds before
+safety:
+  hand_pause: true            # a hand over the holder: the arm holds (at rest, reaching, grasping)
+                              # and goes on by itself when the hand is gone; "continue" overrides
+  on_s: 0.3                   # the hand must be there this long (no flicker)
+  off_s: 1.0                  # ... and gone this long before the arm goes on
+
 # ------------------------------------------------------------------ speech --
 stt:
   model_size: medium          # small = faster, medium = more accurate
@@ -338,6 +359,13 @@ audio:
   min_rms: 0.010
 # Phase 4 (voice): the microphone is ALWAYS on, also while the arm moves and the robot talks.
 listen:
+  # 8 Dec - push-to-talk: the robot only takes what you say while you HOLD the space bar (app or live
+  # window), the Talk button, or the right Ctrl key anywhere. A short tap = it listens for one
+  # sentence. "Stop" is ALWAYS heard, pressed or not. (The logs showed dozens of noise snippets the
+  # robot tried to understand.) false = always listening, as before.
+  push_to_talk: true
+  ptt_key: ctrl_r             # the global key (pynput name: ctrl_r, f8, ...)
+  tap_window_s: 6             # after a tap: start speaking within this many seconds
   mode: always                # always = the LLM decides if a sentence was meant for the robot
                               # wake_word = only sentences that start with a wake word ("robot, ...")
   wake_words: [robot, hey robot]

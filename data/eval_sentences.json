@@ -1139,7 +1139,14 @@
     "say_has": [
      "leave"
     ]
-   }
+   },
+   "expect_v2": {
+    "action": [
+     "chat",
+     "ask"
+    ]
+   },
+   "note_v2": "8 Dec: any reply that moves nothing is right ('I won't put the red pill in bin 1.')"
   },
   {
    "id": 51,

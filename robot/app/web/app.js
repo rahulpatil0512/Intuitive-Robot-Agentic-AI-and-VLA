@@ -253,6 +253,17 @@
     if (!mic.available) { micText = mic.error ? "Microphone off" : "Typing only"; micCls += " off"; }
     else if (mic.muted) { micText = "Microphone muted"; micCls += " muted"; }
     else if (mic.hearing) { micText = "Hearing you"; micCls += " hearing"; }
+    if (mic.available && mic.ptt && !mic.muted) {
+      // push-to-talk: the robot only takes what you say while the Talk button / space bar is held
+      micCls = "chip chip-mic";
+      if (mic.open) { micText = mic.hearing ? "Hearing you" : "Listening - talk now"; micCls += " hearing"; }
+      else micText = "Hold Space to talk";
+    }
+    const talk = $("btn-talk");
+    talk.classList.toggle("hidden", !(mic.available && mic.ptt));
+    talk.classList.toggle("on", !!(mic.ptt && mic.open));
+    talk.disabled = !!mic.muted;
+    $("btn-talk-text").textContent = mic.ptt && mic.open ? "Listening\u2026" : "Hold to talk";
     micChip.className = micCls;
     $("chip-mic-text").textContent = micText;
     micChip.title = mic.error || "";
@@ -318,7 +329,7 @@
     drawOverlay();
 
     // activity line
-    $("act-hear").classList.toggle("hidden", !(mic.hearing && !mic.muted));
+    $("act-hear").classList.toggle("hidden", !(mic.hearing && !mic.muted && (!mic.ptt || mic.open)));
     $("act-think").classList.toggle("hidden", !st.thinking);
     $("act-speak").classList.toggle("hidden", !st.speaking);
     const lvl = Math.min(1, (mic.level || 0) / 0.08);
@@ -447,7 +458,72 @@
       else out += `<circle class="hole hole-empty" cx="${x}" cy="${y}" r="${r}"/>`;
       if (active && active.hole === name) out += `<circle class="target" cx="${x}" cy="${y}" r="${r + 7}"/>`;
     }
+    out += drawPlan(r);
     svg.innerHTML = out;
+    renderWhy();
+  }
+
+  // 8 Dec: what the robot is about to do, drawn on the picture: a ring around every pill it will
+  // take (numbered, an arrow to its bin; the one being moved now pulses yellow), a dashed ring for a
+  // proposal that waits for yes / no, and a hand it sees (red = in the arm's way)
+  function drawPlan(r) {
+    const plan = S.plan || {};
+    const holes = layout.holes || {};
+    const pos = (s) => (s.xy ? s.xy : holes[s.hole]);
+    const binC = (b) => {
+      const box = (layout.bins || {})[String(b)];
+      return box ? [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2] : null;
+    };
+    const R = r + 9;
+    let out = "<defs>" + ["w:#ffffff", "y:#fde047", "c:#67e8f9"].map((m) => {
+      const [id, col] = m.split(":");
+      return `<marker id="arr-${id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="${col}"/></marker>`;
+    }).join("") + "</defs>";
+    const arrow = (p, b, cls, mk) => {
+      const c = binC(b);
+      if (!c) return "";
+      const dx = c[0] - p[0], dy = c[1] - p[1], d = Math.hypot(dx, dy) || 1;
+      const x1 = p[0] + dx / d * (R + 2), y1 = p[1] + dy / d * (R + 2);
+      const x2 = c[0] - dx / d * 14, y2 = c[1] - dy / d * 14;
+      return `<line class="plan-arrow ${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" marker-end="url(#arr-${mk})"/>`;
+    };
+    for (const s of plan.proposal || []) {
+      const p = pos(s);
+      if (!p) continue;
+      out += arrow(p, s.bin, "prop", "c");
+      out += `<circle class="plan-ring prop" cx="${p[0]}" cy="${p[1]}" r="${R}"/>`;
+      out += `<text class="plan-num prop" x="${p[0] + R + 3}" y="${p[1] - R + 4}">?</text>`;
+    }
+    for (const s of (plan.steps || []).slice().reverse()) {
+      const p = pos(s);
+      if (!p) continue;
+      const cls = s.active ? "active" : "";
+      out += arrow(p, s.bin, cls, s.active ? "y" : "w");
+      out += `<circle class="plan-ring ${cls}" cx="${p[0]}" cy="${p[1]}" r="${R + (s.active ? 3 : 0)}"/>`;
+      out += `<text class="plan-num" x="${p[0] - R - 13}" y="${p[1] - R + 4}">${s.n}</text>`;
+    }
+    const hand = ((S.table || {}).eyes || {}).hand;
+    if (hand && hand.box) {
+      const [x1, y1, x2, y2] = hand.box;
+      out += `<rect class="hand-box ${hand.in_holder ? "way" : ""}" x="${x1}" y="${y1}" width="${x2 - x1}" height="${y2 - y1}" rx="10"/>`;
+      out += `<circle class="hand-tip" cx="${hand.tip[0]}" cy="${hand.tip[1]}" r="5"/>`;
+      out += `<text class="label" x="${x1 + 6}" y="${Math.max(14, y1 - 6)}">${hand.in_holder ? "hand in the way - the arm waits" : (hand.pointing ? "pointing" : "hand")}</text>`;
+    }
+    return out;
+  }
+
+  function renderWhy() {
+    const plan = S.plan || {};
+    const cap = $("why-caption");
+    const held = !!(plan.held || (S.arm || {}).held);
+    const proposing = (plan.proposal || []).length > 0;
+    let label = "Why", txt = plan.why || "";
+    if (held) { label = "Waiting"; txt = "A hand is in my way. I go on when it is gone (or say continue)."; }
+    else if (proposing) { label = "Proposal"; txt = plan.question || plan.why || ""; }   // the question already starts with the why
+    cap.classList.toggle("hidden", !txt || cam !== "overhead");
+    cap.classList.toggle("held", held);
+    $("why-label").textContent = label;
+    $("why-text").textContent = txt;
   }
 
   // ----------------------------------------------------------------- feed --
@@ -517,6 +593,25 @@
     const muted = $("btn-mic").getAttribute("aria-pressed") === "true";
     post("/api/mute", { on: !muted });
   });
+  // push-to-talk: hold the Talk button (mouse / touch) or the space bar while you speak
+  let talking = false;
+  function talkDown() { if (!talking) { talking = true; $("btn-talk").classList.add("on"); post("/api/talk", { down: true }); } }
+  function talkUp() { if (talking) { talking = false; post("/api/talk", { down: false }); } }
+  const tb = $("btn-talk");
+  tb.addEventListener("pointerdown", (e) => { e.preventDefault(); tb.setPointerCapture?.(e.pointerId); talkDown(); });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach((ev) => tb.addEventListener(ev, talkUp));
+  const typing = () => document.activeElement === $("input");
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" || view !== "console" || typing() || !(S.mic || {}).ptt) return;
+    e.preventDefault();
+    if (!e.repeat) talkDown();
+  });
+  document.addEventListener("keyup", (e) => {
+    if (e.code !== "Space" || !talking) return;
+    e.preventDefault();
+    talkUp();
+  });
+  window.addEventListener("blur", talkUp);
   document.querySelectorAll(".seg").forEach((s) => s.addEventListener("click", () => {
     cam = s.dataset.cam;
     document.querySelectorAll(".seg").forEach((x) => x.classList.toggle("active", x === s));

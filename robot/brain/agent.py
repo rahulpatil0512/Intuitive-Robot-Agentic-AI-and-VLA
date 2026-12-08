@@ -178,6 +178,7 @@ class Agent:
         # 8 Dec: understanding v2 (robot/brain/reasoner.py) - the LLM reasons over a world model;
         # "legacy" = the 7 Dec planner with its fixed sentence rules (kept for the evaluation)
         self.understanding = str(self.opts.get("understanding", "reasoner")).lower()
+        self._fillers = itertools.cycle(["Let me think.", "One moment.", "Let me see."])
         self.reasoner = Reasoner(llm, self.n_bins, picks_anywhere=bool(getattr(arm, "picks_anywhere", False)),
                                  self_check=bool(self.opts.get("self_check", True))) if llm is not None else None
         self.stream = isinstance(voice, Mouth) and bool(self.opts.get("stream_replies", True))
@@ -244,6 +245,9 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
         text = "Hello, I'm ready." + (f" {seen}" if seen else "") + " " + self._offer(reading)
+        hint = getattr(self, "talk_hint", "")
+        if hint:
+            text += " " + hint                            # push-to-talk: once, at the start
         self.last_said = text
         self._remember("robot", text)
         if seen:
@@ -406,7 +410,7 @@ class Agent:
                 except Exception:  # noqa: BLE001
                     pass
                 self._queue(state, pend["steps"], pend["mode"], pend["text"],
-                            reason=pend.get("reason", ""))               # stopped: remembered there
+                            reason=pend.get("reason", ""), why=pend.get("why", ""))   # stopped: remembered there
                 return state
             if p.no and is_correction(text) is not None and len(normalise_text(text).split()) > 2:
                 # "No, there are 3 blue pills." answers what the robot SAW, not its offer
@@ -526,6 +530,56 @@ class Agent:
         w.proposal = proposal
         return w
 
+    def _pointed(self, t_heard: Optional[float], world: World) -> str:
+        """What the person pointed at with a finger while speaking (the live eyes keep ~10 s of it):
+        'P3 (the blue pill in the bottom right hole)' / 'bin 2' / ''."""
+        live = getattr(self, "live", None)
+        if live is None or not hasattr(live, "pointed_between"):
+            return ""
+        t1 = time.monotonic() if t_heard is None else float(t_heard)
+        window = float((self.cfg.get("hands") or {}).get("point_window_s", 8.0))
+        try:
+            hit = live.pointed_between(t1 - window, t1 + 0.5)
+        except Exception:  # noqa: BLE001
+            return ""
+        if hit is None:
+            return ""
+        key, x, y = hit
+        if key.startswith("bin "):
+            return key
+        o = world.by_target(key) if not key.startswith("spot:") else None
+        if o is None and x >= 0:
+            near = [(abs(p.x - x) + abs(p.y - y), p) for p in world.objs if p.x >= 0]
+            near.sort(key=lambda t: t[0])
+            o = near[0][1] if near and near[0][0] <= 30 else None
+        return f"{o.id} (the {o.color} pill {o.where})" if o is not None else ""
+
+    def plan_overlay(self) -> Dict[str, Any]:
+        """What the app and the live window draw: the pills the robot is about to take (numbered,
+        with the bin each goes to), a proposal waiting for yes / no, and the one-line reason."""
+        from robot.body.target import parse_spot
+
+        def item(s: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+            out = {"hole": s["hole"], "bin": s["bin"], "color": s.get("color"), **extra}
+            sp = parse_spot(str(s["hole"]))
+            if sp is not None:
+                out["xy"] = [int(sp[0]), int(sp[1])]
+            return out
+        snap = self.hands.snapshot()
+        queue = ([snap["active"]] if snap["active"] else []) + list(snap["pending"])
+        steps = [item(s, n=k + 1, active=bool(snap["active"]) and k == 0) for k, s in enumerate(queue)]
+        why = ""
+        if queue:
+            why = (self.hands.tasks.get(queue[0].get("task"), {}) or {}).get("why", "")
+        proposal: List[Dict[str, Any]] = []
+        pend = self.pending
+        if pend and pend.get("kind") in ("confirm", "go") and pend.get("steps"):
+            proposal = [item(s) for s in pend["steps"]]
+            why = pend.get("why") or why
+        return {"steps": steps, "proposal": proposal, "why": why,
+                "question": self.question if proposal else "", "held": bool(
+                    getattr(getattr(self, "hand_guard", None), "holding", False))}
+
     def _reason(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """Understanding v2: world model -> the LLM thinks and decides -> checks -> act."""
         state["next"] = "end"
@@ -534,15 +588,40 @@ class Agent:
         state["view"] = view
         reading = self._reading(fresh=False)
         world = self._world(view, reading, state.get("proposal", ""))
-        on_sentence = (lambda s: self._say(state, s)) if self.stream else None
-        d = self.reasoner.decide(text, world, on_sentence)
+        world.pointing = self._pointed(state.get("t_heard"), world)
+        if world.pointing:
+            state["trace"]["pointing"] = world.pointing
+        # 8 Dec: a move takes ~2-3.5 s of thinking; silence that long feels like "it did not hear me".
+        # If no reply has started after think_filler_s, a short "Let me think." (never for quick replies)
+        replied = threading.Event()
+        filler_s = float(self.opts.get("think_filler_s", 1.8) or 0)
+        timer = None
+        if filler_s > 0 and isinstance(self.voice, Mouth):
+            def filler() -> None:
+                if not replied.is_set():
+                    self.voice.say(next(self._fillers))
+                    state["trace"]["filler"] = True
+            timer = threading.Timer(filler_s, filler)
+            timer.daemon = True
+            timer.start()
+
+        def on_sentence(s: str) -> None:
+            replied.set()
+            self._say(state, s)
+        try:
+            d = self.reasoner.decide(text, world, on_sentence if self.stream else None)
+        finally:
+            replied.set()
+            if timer is not None:
+                timer.cancel()
         if d.action == "look":
             # the tool: a fresh, careful look (OpenCV + the VLM while the arm rests), then decide again
             state["trace"]["looked"] = True
             reading = self._reading(fresh=True)
             world = self._world(view, reading, state.get("proposal", ""))
             world.looked = True
-            d = self.reasoner.decide(text, world, on_sentence)
+            world.pointing = self._pointed(state.get("t_heard"), world)
+            d = self.reasoner.decide(text, world, on_sentence if self.stream else None)
             if d.action == "look":
                 from robot.senses.scene_vlm import describe
                 d = Decision(action="answer", say="I looked again. " + (describe(reading) if reading else ""),
@@ -568,14 +647,15 @@ class Agent:
                 return
             if a == "propose":
                 self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": d.mode, "text": text,
-                                "reason": d.think}
+                                "reason": d.think, "why": d.why}
                 state["trace"]["asked"] = "propose"
                 # the LLM's own question only if it names every colour and bin of the moves (a "yes"
                 # must run exactly what was asked); otherwise the sentence is built from the moves
                 said = (d.say or "").lower()
                 fits = said.rstrip().endswith("?") and all(
                     f"bin {s['bin']}" in said and (s.get("color") or "") in said for s in steps)
-                q = d.say if fits else "Shall I put " + self._proposal(steps) + "?"
+                q = d.say if fits else ((d.why.rstrip(".") + ". ") if d.why else "") + \
+                    "Shall I put " + self._proposal(steps) + "?"
                 self._ask(state, q)
                 return
             self.question, self.dialog = "", []
@@ -595,7 +675,7 @@ class Agent:
                                 "reason": d.think}
                 self._say(state, self._announce(steps) + " Shall I?")
                 return
-            self._queue(state, steps, d.mode, text, reason=d.think)
+            self._queue(state, steps, d.mode, text, reason=d.think, why=d.why)
             return
         if a in ("move", "propose"):
             a = "ask"                                     # nothing to move: ask what they want
@@ -1259,7 +1339,7 @@ class Agent:
         self._queue(state, steps, plan.mode, state["text"])
 
     def _queue(self, state: Dict[str, Any], steps: List[Dict[str, Any]], mode: str, text: str,
-               reason: str = "") -> None:
+               reason: str = "", why: str = "") -> None:
         """Say the plan in one short sentence, then give it to the hands."""
         if steps and text != "continue":
             problem = None
@@ -1284,7 +1364,10 @@ class Agent:
         elif later:
             self._say(state, "Okay. After this, I'll " + self._announce_short(steps) + ".")
         else:
-            self._say(state, "Okay. " + self._announce(steps, chose=bool(state.get("chose"))))
+            # 8 Dec: when choosing the pills took reasoning, the robot says why ("Blue is the only
+            # pill that isn't red.") - the app shows it next to the highlighted pills too
+            lead = (why.rstrip(".!") + ". ") if why else ""
+            self._say(state, "Okay. " + lead + self._announce(steps, chose=bool(state.get("chose"))))
         try:
             if state.get("scene") is not None:
                 scene_text = state["scene"].describe()
@@ -1302,6 +1385,8 @@ class Agent:
         tid = self.hands.add(steps, text, replace=(mode == "replace"))
         if reason and tid in self.hands.tasks:
             self.hands.tasks[tid]["reason"] = reason       # memory: "why did you pick the blue one?"
+        if why and tid in self.hands.tasks:
+            self.hands.tasks[tid]["why"] = why
         state["tasks"].append(tid)
         state["trace"]["queued"] = {"task": tid, "mode": mode, "after_current": later}
 
@@ -1329,6 +1414,10 @@ class Agent:
             else:
                 self._say(state, "Okay. I am not moving anything right now.")
         elif action == "resume":
+            guard = getattr(self, "hand_guard", None)
+            if guard is not None and guard.holding and guard.override():
+                self._say(state, "Okay, I go on.")
+                return
             n = h.resume()
             if n:
                 self._say(state, "Okay, I continue.")

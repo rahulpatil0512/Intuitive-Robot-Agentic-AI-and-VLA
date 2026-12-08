@@ -54,6 +54,9 @@ def case_world(case: Dict[str, Any], n_bins: int = 2):
                            last_bin=case.get("last_bin"), outside=[])
     world = world_from_view(view, SceneReading(things=things), picks_anywhere=False)
     world.memory = list(case.get("memory", []))
+    if case.get("pointing"):
+        o = world.by_target(case["pointing"])
+        world.pointing = f"{o.id} (the {o.color} pill {o.where})" if o else case["pointing"]
     return world
 
 

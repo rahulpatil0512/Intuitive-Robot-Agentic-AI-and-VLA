@@ -452,3 +452,33 @@ def test_runtime_soft_stop_after_leaving_rest_finishes_the_pick(fake_rt):
     r = fake_rt.move("top left", 1)
     arm.halt.set()
     assert r.outcome == "done" and not fake_rt._soft_stop.is_set()
+
+
+def test_runtime_holds_for_a_hand_then_goes_on(fake_rt):
+    """8 Dec: a hand over the holder -> the arm holds (the policy segment ends) and goes on with a
+    fresh segment when the hand is gone; the waiting time does not count for the stall detector."""
+    arm = ScriptedArm(fake_rt, [trajectory()])
+    fake_rt.hold(True, "hand in the way")
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", fake_rt.move("top left", 1)))
+    t.start()
+    time.sleep(1.0)                                      # longer than stall_leave_s: no restart, no stall
+    assert "hold" in fake_rt.events and not fake_rt.controller.running and "r" not in out
+    assert fake_rt.state.get("held") == "hand in the way"
+    arm.start()
+    fake_rt.hold(False)
+    t.join(10)
+    arm.halt.set()
+    assert out["r"].outcome == "done" and "hold_end" in fake_rt.events and out["r"].restarts == 0
+
+
+def test_runtime_cancel_while_held_at_rest_ends_the_move(fake_rt):
+    fake_rt.hold(True, "hand in the way")
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", fake_rt.move("top left", 1)))
+    t.start()
+    time.sleep(0.4)
+    fake_rt.request_soft_stop()
+    t.join(5)
+    fake_rt.hold(False)
+    assert out["r"].outcome == "cancelled"

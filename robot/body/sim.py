@@ -56,6 +56,8 @@ class SimArm:
         self.last: Optional[_SimResult] = None
         self._estop = threading.Event()
         self._soft = threading.Event()
+        self._hold = threading.Event()                # a hand in the way (like VLARuntime.hold)
+        self.holds: List[str] = []
         self.estops: List[str] = []
         self.homes = 0
 
@@ -76,6 +78,24 @@ class SimArm:
 
     def soft_stop(self) -> None:
         self._soft.set()
+
+    def hold(self, on: bool, reason: str = "") -> None:
+        if on:
+            self.holds.append(reason)
+            self._hold.set()
+        else:
+            self._hold.clear()
+
+    def _held(self) -> str:
+        """Like the real arm: wait while held (at rest, reaching or grasping)."""
+        if self._hold.is_set():
+            self.state["held"] = "hold"
+        while self._hold.is_set():
+            if self._estop.is_set():
+                return "estop"
+            time.sleep(0.005)
+        self.state.pop("held", None)
+        return ""
 
     def go_home(self) -> bool:
         self.homes += 1
@@ -100,9 +120,13 @@ class SimArm:
             if self._soft.is_set():
                 return "cancelled"
             time.sleep(0.005)
+        if self._held():
+            return "estop"
         step = self.move_s / len(self.PHASES)
         for ph in self.PHASES:
             self.state["phase"] = ph
+            if ph in ("REACH", "GRASP") and self._held():
+                return "estop"
             if hasattr(self.eyes, "arm_over"):
                 self.eyes.arm_over = ph in ("REACH", "GRASP")
             if self._wait(step):

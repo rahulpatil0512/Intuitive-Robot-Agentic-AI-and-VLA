@@ -507,3 +507,59 @@ evaluation above; the end-to-end replay; GPU 0 with qwen3:8b at 8192 tokens: 6.0
    nearest pill becomes the reference.
 7. *Bigger reasoner.* Two of the four GPUs show Windows error 43; with a third card a 14B model
    (qwen3:14b) fits next to Whisper. Measure with `eval-reasoner --model qwen3:14b` first.
+
+## 15. 8 Dec afternoon: the plan on the picture, a hand in the way, pointing, push-to-talk
+
+**Its plan on the picture.** `Agent.plan_overlay()` gives the app and the live window what the robot
+is about to do: every queued pill with a number and an arrow to its bin (the one moving now pulses
+yellow), a proposal waiting for yes / no (dashed rings, "?"), and the reason. The reasoner now writes
+a `why` - one short sentence for the person when choosing the pills took reasoning ("Blue is the
+only pill that isn't red."), empty when you named the pills. It is spoken with the plan ("Okay. Blue
+is the only pill that isn't red. I'll take the blue one from the bottom right, into bin 2.") and shown
+under the picture. Checked in the app (simulation, real LLM): proposal rings + caption, then the
+numbered queue while the pretend arm moved.
+
+**A hand in the way** (`robot/senses/hands_watch.py`, `robot/body/hand_guard.py`). MediaPipe is not
+an option in robot_v2 (it needs numpy < 2 and an older protobuf than LeRobot 0.7), so OpenCV: skin
+colour (YCrCb, light to dark skin) AND different from the empty-table picture (summed over the colour
+channels - light skin on the cream table differs by only ~40 in one channel) AND a big blob over the
+table. The arm is black, the table and holder cream/white, pills small - none of them look like a
+hand. **48 recorded episodes, 4047 pictures, the arm working over the holder: 0 false hands.**
+~5 ms per picture (detection at half size), in every picture, also while the arm moves.
+A hand over the holder for 0.3 s -> the arm HOLDS (VLARuntime.hold: while it is at rest, reaching or
+grasping, the policy segment ends - the motors keep their position - and a fresh segment starts when
+the hand has been gone for 1 s; the move's timers do not count the wait). Not while it carries a
+pill away (going on takes it away from the hand). "I'll wait. Your hand is in my way." ... "Thanks. I
+go on." After 15 s it asks you to say continue; "continue" overrides the guard for 20 s.
+*Not yet seen on the real arm with a real hand:* run `python main.py hand-check` (live picture,
+nothing moves) and tune `hands:` in config.yaml if your hand is not found.
+
+**Pointing.** The fingertip is the blob point farthest from where the hand comes in; the live eyes
+keep ~10 s of what it pointed at (a pill, a bin). The world model gets "POINTING: while speaking,
+the person pointed at P3 (the blue pill in the bottom right hole)"; "this one", "that pill", "there"
+mean it, and without pointing the robot asks. Honest limit: the holes are ~2 cm apart - point with
+the fingertip close to the pill; from further away a nearer pill on the same line wins.
+
+**Push-to-talk** (`listen.push_to_talk: true`). The robot takes only what you say while you hold the
+space bar (app or live window), the Talk button, or the right Ctrl key anywhere (pynput); a short tap
+= one sentence. Pressing makes the robot stop talking. **"Stop" is always heard, pressed or not**:
+unpressed speech up to 3.5 s is still transcribed and only a stop command acts. Longer unpressed
+speech is not even transcribed.
+
+**Also:** "Let me think." when no reply has started after 1.8 s (`agent.think_filler_s`).
+`python main.py hand-check [--episodes]`. Tests: `tests/test_hands_ptt.py` (synthetic hands for light
+and dark skin, the arm / cables / pills are not a hand, the guard's hold - wait - go on and override,
+the simulated arm waiting while held, pointing into the world model, the why spoken and shown,
+push-to-talk gating, stop without pressing, pressing stops the robot's voice).
+
+**Measured after these changes** (`eval-reasoner`, qwen3:8b, real LLM, no arm): 108 sentences - 46
+held-out (incl. 4 new pointing cases) + the 62 Phase 4 ones: **99 right, 4 right but asked first,
+0 wrong moves**, 2.1 s per sentence. Pointing: "put this one in bin 2" / "this one goes to bin 1" /
+"what colour is this pill?" ("This pill is green.") all right; without pointing it asks. The first
+try (the POINTING line in the middle of the world model) was ignored by the model - now it is the
+last line before the sentence and says what "this one" means; the second reading gets it too.
+The model wrote a "why" for nearly every move ("A red pill is being placed into bin 1."); spoken
+before each plan that is noise, so a why that mentions a bin / hole or only restates the move is
+dropped: 13 real reasons kept ("Red and yellow are warm, blue and green are cold."), 48 dropped.
+Tests: 262 + 2 runtime hold tests (the real control loop with a fake arm: it holds longer than the
+stall timer without a restart, goes on with a fresh segment; "cancel" while held ends the move).

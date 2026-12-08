@@ -137,6 +137,7 @@ class Utterance:
     t_end: float                    # time.monotonic() when the speech ended (silence detected)
     barge_in: bool = False          # started while the robot was talking
     peak_rms: float = 0.0
+    gated: bool = False             # push-to-talk: spoken while NOT pressed (only "stop" counts)
 
 
 @dataclass
@@ -416,10 +417,58 @@ class ListeningEars:
         self.active = False                       # True while the person is speaking
         self.muted = False                        # the app's microphone button (stop always works by key/button)
         self.level = 0.0                          # last microphone level (RMS), for the app's meter
+        # 8 Dec - push-to-talk (listen.push_to_talk): the robot only takes what you say while you hold
+        # the talk key / button (or within tap_window_s after a short tap). "Stop" is ALWAYS heard,
+        # pressed or not. The robot logs showed dozens of noise snippets it tried to understand.
+        lc = dict(cfg.get("listen") or {})
+        self.ptt = bool(lc.get("push_to_talk", False))
+        self.tap_s = float(lc.get("tap_s", 0.35))              # a press shorter than this = a tap
+        self.tap_window_s = float(lc.get("tap_window_s", 6.0))  # after a tap: start speaking within this
+        self.stop_max_s = float(lc.get("ptt_stop_max_s", 3.5))  # not pressed: only short speech is checked
+        self._held = False
+        self._press_t = 0.0
+        self._open_until = -1e9
+        self._utt_open = False
         self._work: "queue.Queue" = queue.Queue()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
         self.error = ""
+
+    # ------------------------------------------------------- push-to-talk --
+    def press(self, now: Optional[float] = None) -> None:
+        """The talk key / button went down: listen now (and the robot stops talking)."""
+        now = time.monotonic() if now is None else now
+        was = self._held
+        if was:
+            return                                     # key repeat while held
+        self._held, self._press_t = True, now
+        if not was and self.on_barge_in is not None and self.is_talking():
+            try:
+                self.on_barge_in()                     # you want to speak: the robot stops talking
+            except Exception:  # noqa: BLE001
+                log.exception("barge-in failed")
+
+    def release(self, now: Optional[float] = None) -> None:
+        """The talk key / button went up. A short tap opens the microphone for tap_window_s; after a
+        hold, a little grace lets the sentence you are finishing end normally."""
+        now = time.monotonic() if now is None else now
+        if not self._held:
+            return
+        self._held = False
+        tap = now - self._press_t < self.tap_s
+        self._open_until = now + (self.tap_window_s if tap else 0.8)
+
+    def tap(self, now: Optional[float] = None) -> None:
+        """One key press without a release event (the live window): listen for one sentence."""
+        now = time.monotonic() if now is None else now
+        self.press(now)
+        self.release(now)
+
+    def is_open(self, now: Optional[float] = None) -> bool:
+        if not self.ptt:
+            return True
+        now = time.monotonic() if now is None else now
+        return self._held or now <= self._open_until
 
     def start(self) -> "ListeningEars":
         for name, fn in (("ears-mic", self._mic_loop), ("ears-stt", self._stt_loop)):
@@ -459,15 +508,22 @@ class ListeningEars:
             return
         talking = bool(self.is_talking())
         utt = self.vad.feed(chunk, rms, talking, now)
+        if self.vad.started and self.is_open(now):
+            self._utt_open = True                     # (part of) this sentence was spoken while pressed
         if self.vad.started and not self.active:
             self.active = True
-            if getattr(self.vad, "barge_started", False):
+            if getattr(self.vad, "barge_started", False) and self.is_open(now):
                 self._event("barge_in", {"rms": round(rms, 4), "robot_voice_rms": round(self.vad.echo, 4),
                                          "threshold": round(self.vad.threshold, 4)})
                 if self.on_barge_in is not None:
                     self.on_barge_in()                   # you started talking: the robot stops
         if utt is not None:
             self.active = False
+            if self.ptt:
+                utt.gated = not self._utt_open
+                if self._utt_open and not self._held:
+                    self._open_until = -1e9           # a tap = one sentence
+            self._utt_open = False
             self._work.put(utt)
         elif not self.vad.started:
             if self.active and self.vad.barge:          # a barge-in that ended too short to be speech
@@ -494,6 +550,13 @@ class ListeningEars:
             utt = self._work.get()
             if utt is None:
                 return
+            gated = bool(getattr(utt, "gated", False))
+            if gated and utt.t_end - utt.t_start > self.stop_max_s:
+                # push-to-talk, not pressed, and too long to be "stop": not even transcribed
+                if self.log_event is not None:
+                    self.log_event("heard", {"text": "", "dropped": "push-to-talk: not pressed",
+                                             "speech_s": round(utt.t_end - utt.t_start, 2)})
+                continue
             try:
                 text, secs = self.transcriber.transcribe(utt.audio)
             except Exception as exc:  # noqa: BLE001
@@ -501,6 +564,8 @@ class ListeningEars:
                 continue
             heard = self.judge(Heard(text=text, t_end=utt.t_end, stt_s=secs, barge_in=utt.barge_in,
                                      t_start=utt.t_start))
+            if gated and not heard.dropped and quick_command(heard.text) != "stop":
+                heard.dropped = "push-to-talk: not pressed (only stop is heard)"
             if self.log_event is not None:
                 self.log_event("heard", {"text": heard.text, "stt_s": heard.stt_s, "barge_in": heard.barge_in,
                                          "dropped": heard.dropped,

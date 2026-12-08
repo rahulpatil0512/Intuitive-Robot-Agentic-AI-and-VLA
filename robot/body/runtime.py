@@ -204,6 +204,11 @@ class VLARuntime:
         self._tracker: Optional[PhaseTracker] = None
         self._estop = threading.Event()
         self._soft_stop = threading.Event()   # pause/cancel: stop only if the arm is still at rest
+        # 8 Dec: a hand in the arm's way (robot/body/hand_guard.py). While it is set, a move that is
+        # still at rest or reaching for / grasping its pill HOLDS where it is (the policy segment ends,
+        # the motors keep their position) and goes on with a fresh policy segment when it is cleared.
+        self._hold = threading.Event()
+        self.hold_reason = ""
         self.needs_home = False
         self.rest_joints: Optional[List[float]] = None
         self.rest_gripper: Optional[float] = None
@@ -677,6 +682,15 @@ class VLARuntime:
                 res.outcome = "estop"
                 self.needs_home = tracker.left_rest and not tracker.done
                 break
+            if (self._hold.is_set() and not tracker.done
+                    and not (self._soft_stop.is_set() and not tracker.left_rest)
+                    and tracker.phase in tuple(self.rc.get("hold_phases", ("REST", "REACH", "GRASP")))):
+                held = self._hold_here(i, tracker)
+                t0 += held
+                seg_start += held
+                if tracker.left_rest_at is not None:
+                    tracker.left_rest_at += held
+                continue
             if self._soft_stop.is_set() and not tracker.left_rest:
                 # pause / cancel before the arm left its rest pose: end the policy, nothing happened
                 self._end_segment()
@@ -785,6 +799,34 @@ class VLARuntime:
         return res
 
     # ------------------------------------------------------------- safety --
+    def hold(self, on: bool, reason: str = "") -> None:
+        """Hold the arm where it is (on) / let it go on (off). Any thread; see _hold_here."""
+        if on:
+            self.hold_reason = reason or "hold"
+            self._hold.set()
+        else:
+            self._hold.clear()
+
+    def _hold_here(self, i: int, tracker: Any) -> float:
+        """End the policy segment (the arm holds its position), wait until the hold is cleared (or an
+        emergency stop), then start a fresh segment from here - the same way the stall restart does.
+        Returns the seconds held (the move's timers do not count them)."""
+        t0 = time.monotonic()
+        self._emit("hold", step=i + 1, phase=tracker.phase, reason=self.hold_reason)
+        self.state["held"] = self.hold_reason
+        self._end_segment()
+        def cancelled() -> bool:              # pause / cancel while it still rests: end the move instead
+            return self._soft_stop.is_set() and not tracker.left_rest
+        while self._hold.is_set() and not self._estop.is_set() and not cancelled():
+            time.sleep(0.05)
+        self.state.pop("held", None)
+        held = time.monotonic() - t0
+        if not self._estop.is_set() and not cancelled():
+            self._emit("hold_end", step=i + 1, phase=tracker.phase, seconds=round(held, 1))
+            self._start_segment()
+            tracker.last_motion = time.monotonic()
+        return held
+
     def request_soft_stop(self) -> None:
         """Pause/cancel: if the arm has not left its rest pose yet, end this move now ('cancelled').
         Once it is out, the pick is finished normally (a pill must not hang in the air)."""
@@ -916,6 +958,9 @@ class PersistentArm:
 
     def soft_stop(self) -> None:
         self.runtime.request_soft_stop()
+
+    def hold(self, on: bool, reason: str = "") -> None:
+        self.runtime.hold(on, reason)
 
     def go_home(self) -> bool:
         return self.runtime.go_home()

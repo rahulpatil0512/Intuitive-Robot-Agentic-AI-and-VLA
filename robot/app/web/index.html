@@ -120,6 +120,7 @@
           <img id="video" alt="Live overhead camera">
           <svg id="overlay" class="overlay" viewBox="0 0 640 480" preserveAspectRatio="xMidYMid meet"></svg>
           <div class="cam-badge"><span class="live-dot"></span><span id="eyes-text">Live</span></div>
+          <div class="why-caption hidden" id="why-caption" aria-live="polite"><span class="why-label" id="why-label">Why</span><span id="why-text"></span></div>
           <div class="cam-switch hidden" id="cam-switch">
             <button class="seg active" data-cam="overhead">Overhead</button>
             <button class="seg" data-cam="wrist">Wrist</button>
@@ -181,6 +182,10 @@
           <button type="button" class="icon-btn" id="btn-mic" title="Microphone on/off" aria-pressed="false">
             <svg viewBox="0 0 24 24" aria-hidden="true" class="mic-on"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12z"/></svg>
             <svg viewBox="0 0 24 24" aria-hidden="true" class="mic-off"><path d="M15 11.2V6a3 3 0 0 0-5.9-.8zM4.3 3 3 4.3l6 6V12a3 3 0 0 0 4.4 2.6l1.5 1.5A5 5 0 0 1 7 12H5a7 7 0 0 0 6 6.9V21h2v-2.1a7 7 0 0 0 3.4-1.4l3.3 3.3 1.3-1.3zM19 12h-2a5 5 0 0 1-.4 2l1.5 1.5A7 7 0 0 0 19 12z"/></svg>
+          </button>
+          <button type="button" class="talk-btn hidden" id="btn-talk" title="Hold to talk - or hold the space bar">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-2.1A7 7 0 0 0 19 12z"/></svg>
+            <span id="btn-talk-text">Hold to talk</span>
           </button>
           <input id="input" type="text" placeholder="Type a command, or just speak &hellip;" aria-label="Command">
           <button type="submit" class="icon-btn send" title="Send (Enter)">

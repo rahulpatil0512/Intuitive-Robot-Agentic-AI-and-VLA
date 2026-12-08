@@ -33,6 +33,7 @@
     python main.py runtime-test       ON THE ARM (or --mock): several moves in a row, no reload
     python main.py eval-agent         the evaluation sentences against the real LLM (7 Dec planner)
     python main.py eval-reasoner      understanding v2: held-out reasoning sentences + the Phase 4 set
+    python main.py hand-check         your hand in the camera picture (calibration; nothing moves)
     python main.py latency            reply times of ears, brain and mouth (pretend arm)
     python main.py gpu-report         GPU memory and speed of every model
     python main.py phase-check        offline: the arm-phase tracker on the recorded episodes
@@ -136,6 +137,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--set", default="both", choices=["both", "held-out", "phase4"])
     sp.add_argument("--no-check", action="store_true", help="without the second, independent reading")
     sp.add_argument("--only", default="", help="only cases whose id contains this text")
+    sp = sub.add_parser("hand-check", help="hand / pointing detection on the live camera (nothing moves)")
+    sp.add_argument("--seconds", type=float, default=30)
+    sp.add_argument("--episodes", action="store_true", help="instead: false hands on the recorded episodes")
     sp = sub.add_parser("latency", help="reply times of the whole robot at the desk (pretend arm)")
     sp.add_argument("--play", action="store_true", help="also play the robot's voice")
     sp = sub.add_parser("gpu-report", help="measure GPU memory and speed of every model")
@@ -264,6 +268,20 @@ def _run(args, cfg) -> int:  # noqa: C901 - one plain dispatch
     if cmd == "eval-reasoner":
         from robot.tools.eval_reasoner import main_from_config as eval_reasoner
         return eval_reasoner(cfg, args.model, self_check=not args.no_check, only=args.only, sets=args.set)
+    if cmd == "hand-check":
+        from robot.senses.hands_watch import episode_check, live_check
+        from robot.senses.perception import Eyes
+        eyes = Eyes(cfg)
+        if args.episodes:
+            import glob
+            from robot.config import resolve
+            vids = sorted(glob.glob(str(resolve("datasets") / "*" / "videos" / "observation.images.camera1" / "*" / "*.mp4")))
+            vids = [v for v in vids if "intuitive_pills_48" in v and "target" not in v] or vids
+            r = episode_check(cfg, eyes, vids, every=10)
+            print(f"{r['frames']} pictures of recorded episodes (no hands in them): {r['hand_frames']} with a "
+                  f"'hand' ({r['rate_pct']} %), {r['in_holder_frames']} of them over the holder.")
+            return 0
+        return live_check(cfg, eyes, args.seconds)
     if cmd == "latency":
         from robot.app.assemble import WHISPER_HINT, Warmup, build_agent
         from robot.tools.latency_report import main_from_config as latency

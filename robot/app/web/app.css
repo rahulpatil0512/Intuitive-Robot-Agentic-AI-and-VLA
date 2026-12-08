@@ -271,6 +271,38 @@ kbd {
 .overlay .bin { fill: rgba(251, 191, 36, .06); stroke: rgba(251, 191, 36, .9); stroke-width: 2; }
 .overlay .target { fill: none; stroke: #fff; stroke-width: 2.5; stroke-dasharray: 5 5; animation: dash 1s linear infinite; }
 @keyframes dash { to { stroke-dashoffset: -20; } }
+/* 8 Dec: the robot's plan on the picture - numbered rings + arrows to the bins, a proposal dashed */
+.overlay .plan-ring { fill: none; stroke: #fff; stroke-width: 2.5; }
+.overlay .plan-ring.active { stroke: #fde047; stroke-width: 4; animation: glow 1.2s ease-in-out infinite; }
+.overlay .plan-ring.prop { stroke: #67e8f9; stroke-width: 2.5; stroke-dasharray: 6 5; animation: dash 1.2s linear infinite; }
+.overlay .plan-arrow { stroke: rgba(255, 255, 255, .85); stroke-width: 2; fill: none; }
+.overlay .plan-arrow.active { stroke: #fde047; stroke-width: 3; }
+.overlay .plan-arrow.prop { stroke: #67e8f9; stroke-dasharray: 5 4; }
+.overlay .plan-num { font: 700 13px var(--font); fill: #fff; paint-order: stroke; stroke: rgba(0, 0, 0, .85); stroke-width: 3.5px; }
+.overlay .plan-num.prop { fill: #67e8f9; }
+.overlay .hand-box { fill: rgba(251, 191, 36, .08); stroke: #fbbf24; stroke-width: 2; }
+.overlay .hand-box.way { fill: rgba(244, 63, 94, .14); stroke: #f43f5e; stroke-width: 3; }
+.overlay .hand-tip { fill: #fff; stroke: #fbbf24; stroke-width: 2; }
+@keyframes glow { 50% { stroke-opacity: .45; } }
+.why-caption {
+  position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; align-items: baseline; gap: 10px;
+  padding: 9px 13px; border-radius: 12px; font-size: 14px; line-height: 1.35; color: #f8fafc;
+  background: rgba(5, 8, 15, .72); border: 1px solid rgba(255, 255, 255, .14); backdrop-filter: blur(8px);
+}
+.why-caption.held { border-color: rgba(244, 63, 94, .7); }
+.why-label { flex: none; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
+.why-caption.held .why-label { color: #fb7185; }
+.talk-btn {
+  flex: none; display: inline-flex; align-items: center; gap: 7px; height: 42px; padding: 0 14px;
+  border-radius: 12px; border: 1px solid rgba(94, 234, 212, .45); background: rgba(94, 234, 212, .08);
+  color: var(--text); font: 600 13.5px var(--font); cursor: pointer; user-select: none; touch-action: none;
+  transition: background .15s, box-shadow .15s, transform .1s;
+}
+.talk-btn svg { width: 18px; height: 18px; fill: currentColor; }
+.talk-btn:hover { background: rgba(94, 234, 212, .14); }
+.talk-btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); transform: scale(1.03);
+  box-shadow: 0 0 0 0 rgba(94, 234, 212, .6); animation: ping 1.1s infinite; }
+.talk-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cam-badge {
   position: absolute; left: 12px; top: 12px; display: flex; align-items: center; gap: 8px;
   padding: 6px 11px; border-radius: 999px; font-size: 12.5px; color: #e5e7eb;
