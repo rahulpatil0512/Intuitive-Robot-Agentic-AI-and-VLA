@@ -254,3 +254,43 @@ def test_pressing_talk_makes_the_robot_stop_talking():
     ears.press()                                              # key repeat: once
     assert stopped == [1] and ears.is_open()
     ears.release()
+
+
+def test_a_sentence_without_pressing_gets_a_hint_once():
+    """8 Dec robot test: "Can you hear me?" (not pressed) got no answer at all."""
+    hints = []
+    ears = ptt_ears([])
+    ears.on_not_pressed = hints.append
+    ears.transcriber.transcribe = lambda audio: ("Can you hear me?", 0.1)
+    for _ in range(2):
+        ears._work.put(Utterance(audio=np.zeros(8000, np.float32), t_start=0.0, t_end=1.0, gated=True))
+    ears._work.put(None)
+    ears._stt_loop()
+    assert hints == ["Can you hear me?"]                       # once, not for every sentence
+
+
+def test_the_greeting_waits_for_a_settled_picture():
+    """8 Dec robot test: "I don't see any pills on the table. Shall I sort them by colour ...?" """
+    cfg = load_config()
+    eyes = SimEyes(dict(zip(HOLES, ["red", "blue", "blue", "red"])))
+    arm = SimArm(eyes)
+    voice = Lines(arm)
+    agent = Agent(cfg, eyes, arm, voice, None, sync=True)
+
+    class Live:
+        n = 0
+
+        def ready(self):
+            self.n += 1
+            return self.n > 5                                  # settled after ~0.5 s
+
+        def last_frame(self):
+            return np.zeros((4, 4, 3), np.uint8)
+
+        def scene(self, timeout=0.0):
+            return eyes.look()
+    eyes.live = Live()
+    agent.greet()
+    assert eyes.live.n > 5 and "don't see any pills" not in voice.lines[-1]
+    assert "red pill in the top left hole" in voice.lines[-1]
+    agent.close()

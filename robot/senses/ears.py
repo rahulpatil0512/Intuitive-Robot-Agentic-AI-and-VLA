@@ -425,6 +425,8 @@ class ListeningEars:
         self.tap_s = float(lc.get("tap_s", 0.35))              # a press shorter than this = a tap
         self.tap_window_s = float(lc.get("tap_window_s", 6.0))  # after a tap: start speaking within this
         self.stop_max_s = float(lc.get("ptt_stop_max_s", 3.5))  # not pressed: only short speech is checked
+        self.on_not_pressed: Optional[Callable[[str], None]] = None   # a sentence said without pressing
+        self._hint_t = -1e9
         self._held = False
         self._press_t = 0.0
         self._open_until = -1e9
@@ -566,6 +568,16 @@ class ListeningEars:
                                      t_start=utt.t_start))
             if gated and not heard.dropped and quick_command(heard.text) != "stop":
                 heard.dropped = "push-to-talk: not pressed (only stop is heard)"
+                # 8 Dec robot test: "Can you hear me?" got no answer at all. Tell the person once a
+                # minute how to talk to the robot (only for a real sentence, not a noise word)
+                now = time.monotonic()
+                if (self.on_not_pressed is not None and len(_words(heard.text).split()) >= 2
+                        and now - self._hint_t > 60.0):
+                    self._hint_t = now
+                    try:
+                        self.on_not_pressed(heard.text)
+                    except Exception:  # noqa: BLE001
+                        log.exception("push-to-talk hint failed")
             if self.log_event is not None:
                 self.log_event("heard", {"text": heard.text, "stt_s": heard.stt_s, "barge_in": heard.barge_in,
                                          "dropped": heard.dropped,

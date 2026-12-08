@@ -229,6 +229,19 @@ class Agent:
         """Hello + what is on the table (once; later only changes are told) + an offer."""
         seen = ""
         reading = None
+        live = getattr(self.eyes, "live", None)
+        if live is not None and hasattr(live, "ready"):
+            # 8 Dec robot test: "I don't see any pills on the table. Shall I sort them by colour ...?"
+            # The hello came before the live eyes had a settled picture (the first camera frames can
+            # be dark). Wait until every hole has a calm state (normally ~1 s; at most greet_wait_s).
+            t_end = time.monotonic() + float(self.opts.get("greet_wait_s", 8.0))
+            while time.monotonic() < t_end:
+                try:
+                    if live.ready() and live.last_frame() is not None:
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.1)
         if self.scene_reader is not None:
             try:
                 # OpenCV only: the hello is not kept waiting; the VLM checks the finds right after
@@ -236,9 +249,10 @@ class Agent:
                 reading = self.scene_reader.read(use_vlm=False)
                 from robot.senses.scene_vlm import describe
                 seen = describe(reading)
+                if not reading.things:
+                    seen = ""                      # nothing found: let the holder check below decide
             except Exception:  # noqa: BLE001
                 log.exception("scene reading for the greeting failed")
-        live = getattr(self.eyes, "live", None)
         if not seen:
             try:
                 seen = (live.scene(timeout=3.0) if live is not None else self.eyes.look(use_vlm=False)).describe()

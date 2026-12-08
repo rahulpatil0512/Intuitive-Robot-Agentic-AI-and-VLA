@@ -161,6 +161,8 @@ class RobotApp:
                                           log_event=self.agent.log_event,
                                           on_false_barge_in=self.mouth.repeat_interrupted).start()
                 if self.ears.ptt:
+                    self.ears.on_not_pressed = lambda text: self.mouth.say(
+                        "I heard you, but please hold the space bar or the Talk button while you talk.")
                     # push-to-talk: also a key held anywhere (the app's Space works when its window is
                     # in front; this one always)
                     from robot.body.estop import KeyHold
