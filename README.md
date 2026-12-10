@@ -136,7 +136,9 @@ the table card to change its pill. Pills outside the holder, typed into the conv
 
 ---
 
-## 2. Status (8 Dec 2026)
+## 2. Status (10 Dec 2026)
+
+10 Dec: the camera had moved ~10 px since setup-scene and the robot misread the whole table (an empty holder read as "three white pills", shadows as yellow pills). The eyes now **align themselves to the camera** (at start and every 30 s), shadows are no longer pill colours, and confirmations like "so do that" run the proposal. If the camera moved a lot, the robot asks you to run `python main.py setup-scene`. Details: `docs/PHASE6_REPORT.md` section 16.
 
 8 Dec afternoon: its **plan is drawn on the picture** (numbered rings + arrows to the bins, the reason underneath), a **hand over the holder makes the arm wait**, **pointing** ("put this one in bin 2"), **push-to-talk** (stop always works). 108 test sentences: 99 right, 4 right-but-asked, 0 wrong moves. Not yet tried on the real arm with a real hand: run `python main.py hand-check` first. Details: `docs/PHASE6_REPORT.md` section 15.
 

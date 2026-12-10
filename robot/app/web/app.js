@@ -84,7 +84,9 @@
     }
   }
 
+  let layoutV = 0;
   function onState(st) {
+    if (st.layout_v != null && st.layout_v !== layoutV && layout) { layoutV = st.layout_v; fetchLayout(); }
     S = st;
     const stage = st.stage;
     if (stage === "start") { renderStart(); show("start"); return; }

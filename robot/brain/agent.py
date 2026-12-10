@@ -76,6 +76,14 @@ def _answer_bin(text: str, n_bins: int) -> Optional[int]:
 _ACK = re.compile(r"^(?:yes|yeah|yep|sure|ok|okay|alright|all right|fine|good|great|cool|perfect|nice|"
                   r"thanks|thank you|well done|good job)(?:\s+(?:please|thanks|thank you|robot))?$")
 
+# 8 Dec robot test: after "Shall I put the red pill in bin 1?" the person said "So do that.",
+# "Complete the task.", "then do the needful", "just do it, do not ask me anything" - each went to
+# the LLM as a NEW request and got the same proposal again (or "anything you want me to move?").
+# With a proposal open, these mean yes.
+_GO = re.compile(r"^(?:(?:so|then|and|ok|okay|yes|yeah|yep|sure|please|now|just|alright|all right|right|"
+                 r"well|fine)\s+)*(?:(?:please\s+)?(?:do|complete|finish|execute|perform|carry out)\s+"
+                 r"(?:it|that|this|so|the (?:task|work|job|needful|move|plan)|what (?:i|you) (?:said|asked))|"
+                 r"go ahead|go for it|proceed|make it so|let s do it|let s go|yes please|please do|do it now)\b")
 _CONTINUE = re.compile(r"^(?:ok(?:ay)?\s+|and\s+|then\s+|so\s+|now\s+|please\s+|yes\s+|yeah\s+)*(?:continue|go on|"
                        r"carry on|resume|keep going|finish|do the rest|complete)(?:\s+(?:with\s+)?(?:the|your|my|our|that)"
                        r"(?:\s+(?:previous|last|old|same|current|remaining|unfinished|interrupted))?\s+(?:action|task|"
@@ -259,6 +267,11 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
         text = "Hello, I'm ready." + (f" {seen}" if seen else "") + " " + self._offer(reading)
+        align = getattr(self.eyes, "align_info", {}) or {}
+        if align and not align.get("ok", True):
+            # the camera's view moved more than the eyes can correct by themselves
+            text += (" Careful: my camera picture does not match my table setup any more, so I may "
+                     "misread the holes. Please run setup-scene.")
         hint = getattr(self, "talk_hint", "")
         if hint:
             text += " " + hint                            # push-to-talk: once, at the start
@@ -414,7 +427,7 @@ class Agent:
                 state["trace"]["confirmed"] = f"{kind}, bin {other_bin}"
                 self._queue(state, [{**s, "bin": other_bin} for s in pend["steps"]], pend["mode"], pend["text"])
                 return state
-            if (p.yes or again) and not p.no:
+            if (p.yes or again or _GO.match(normalise_text(text))) and not p.no:
                 pend, self.pending = self.pending, None
                 self.question, self.dialog = "", []
                 state["trace"]["confirmed"] = kind
@@ -436,10 +449,13 @@ class Agent:
                 self.question, self.dialog = "", []
                 self._say(state, "Okay, I will not do that.")
                 return state
-            # something else ("no, the red ones into bin 2"): the reasoner sees the proposal and the
-            # answer together (YOUR OPEN QUESTION); the yes/no offer itself is closed
+            # something else ("no, the red ones into bin 2", "what was the task?"): the reasoner sees
+            # the proposal and the sentence together. 8 Dec: a question in between ("What was the
+            # task?") closed the offer, and the "Yeah, please." after the answer did nothing. With the
+            # reasoner the offer stays open until it is answered or replaced (see _carry_out).
             state["proposal"] = self.question
-            self.pending = None
+            if self.understanding != "reasoner" or not self.use_llm():
+                self.pending = None
         blocked = guard(text)                            # fixed code, before any LLM (planner.guard)
         if blocked is not None:
             state["trace"]["guard"] = blocked[0]
@@ -452,6 +468,12 @@ class Agent:
             return state
         t_norm = normalise_text(text)
         if self.understanding == "reasoner" and self.use_llm() and self.reasoner is not None:
+            if p.bye and len(t_norm.split()) <= 6 and not p.items:
+                # 8 Dec: "Bye." got "Goodbye! If you need anything else..." and the session went on
+                state["trace"]["guard"] = "goodbye"
+                self._say(state, "Goodbye. It was nice working with you.")
+                state["go_on"] = False
+                return state
             if _ACK.match(t_norm) and not self.question and not self.pending:
                 state["trace"]["guard"] = "acknowledgement"
                 self._say(state, "You're welcome." if re.search(r"\bthank", t_norm) else "Okay.")
@@ -652,6 +674,8 @@ class Agent:
     def _carry_out(self, state: Dict[str, Any], d: Decision) -> None:
         a, text = d.action, state["text"]
         state["intent"] = a
+        if a not in ("answer", "ask", "look", "ignore"):
+            self.pending = None                  # an open offer is replaced by what happens now
         if a in ("move", "propose") and (d.moves or d.mode == "replace"):
             steps = d.steps()
             if a == "propose" and not steps:
@@ -1366,6 +1390,11 @@ class Agent:
                 self.after_home = {"steps": steps, "mode": mode, "text": text}
                 self._say(state, "My arm is stopped. Say go home first, then I'll do that.")
                 return
+        if steps and self.hands.paused:
+            # 8 Dec: after "Wait." every new "yes" / "pick that" only queued behind the pause and the
+            # arm never moved. A new request or a yes means: go on.
+            self.hands.resume()
+            state["trace"]["resumed_pause"] = True
         later = self.hands.busy()
         if mode == "replace":
             active = self.hands.snapshot()["active"]

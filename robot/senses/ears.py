@@ -382,6 +382,10 @@ class WhisperWorker:
 
 
 # ============================================================== listening ===
+_FOR_ROBOT = re.compile(r"\b(?:robot|pills?|bins?|holes?|holder|pick|put|move|place|sort|hear me|"
+                       r"can you (?:see|hear|do|pick|put|move))\b")
+
+
 @dataclass
 class Heard:
     text: str
@@ -571,8 +575,10 @@ class ListeningEars:
                 # 8 Dec robot test: "Can you hear me?" got no answer at all. Tell the person once a
                 # minute how to talk to the robot (only for a real sentence, not a noise word)
                 now = time.monotonic()
+                # 10 Dec: most unpressed sentences were the person talking to colleagues - only a
+                # sentence about the robot's world gets the hint, and at most every 2 minutes
                 if (self.on_not_pressed is not None and len(_words(heard.text).split()) >= 2
-                        and now - self._hint_t > 60.0):
+                        and _FOR_ROBOT.search(_words(heard.text)) and now - self._hint_t > 120.0):
                     self._hint_t = now
                     try:
                         self.on_not_pressed(heard.text)

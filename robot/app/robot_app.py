@@ -335,6 +335,7 @@ class RobotApp:
             out["model_kind"] = f"{NAMES.get(rt.policy_type, rt.policy_type)}, {rt.inference_kind}"
 
         out["mock"] = bool(rt is not None and getattr(rt, "mock", False))
+        out["layout_v"] = int(getattr(getattr(agent, "eyes", None), "map_version", 0) or 0)   # map moved: redraw
         out["key_stop"] = bool(getattr(agent, "key_stop_active", False))
         ears = self.ears
         out["mic"] = {"available": ears is not None, "muted": bool(ears and ears.muted),

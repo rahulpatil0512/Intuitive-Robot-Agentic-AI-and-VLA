@@ -170,6 +170,11 @@ def _join(parts: List[str]) -> str:
 
 
 # --------------------------------------------------------- colour (OpenCV) --
+# 10 Dec robot test: shadows of a cable and of the rail (olive-brown, brightness ~95) were read as
+# "yellow pills". Yellow and orange plastic pills are bright (~200); a dark warm colour is brown.
+WARM_MIN_VAL = 130
+
+
 def classify_pixels(bgr) -> Dict[str, int]:
     """Count the pixels of each colour class in a BGR pixel array of shape (N, 3)."""
     import cv2
@@ -186,8 +191,9 @@ def classify_pixels(bgr) -> Dict[str, int]:
         "white": int((pale & (v >= 150)).sum()),
         "grey": int((pale & (v < 150)).sum()),
         "red": int((col & ((h < 9) | (h >= 170))).sum()),
-        "orange": int((col & (h >= 9) & (h < 21)).sum()),
-        "yellow": int((col & (h >= 21) & (h < 35)).sum()),
+        "orange": int((col & (h >= 9) & (h < 21) & (v >= WARM_MIN_VAL)).sum()),
+        "yellow": int((col & (h >= 21) & (h < 35) & (v >= WARM_MIN_VAL)).sum()),
+        "brown": int((col & (h >= 9) & (h < 35) & (v < WARM_MIN_VAL)).sum()),   # shadows, cables, wood
         "green": int((col & (h >= 35) & (h < 88)).sum()),
         "blue": int((col & (h >= 88) & (h < 131)).sum()),
         "purple": int((col & (h >= 131) & (h < 150)).sum()),
@@ -313,6 +319,16 @@ class Eyes:
         self._ref = reference
         self._ref_loaded = reference is not None
         self._masks: Dict[Tuple[str, Tuple[int, int]], Any] = {}
+        # 10 Dec: the camera had moved ~10 px since setup-scene: every hole sampled the white plate
+        # beside it ("three white pills" in an empty holder), the bin boxes reached onto the cream
+        # table ("a yellow pill in bin 2"). align() finds the shift and moves the map with it.
+        self.base_holes = {k: list(v) for k, v in self.map.holes.items()}   # as setup-scene saved them
+        self.base_bins = {k: list(v) for k, v in self.map.bins.items()}
+        self._ref_raw = None                 # the saved empty-table picture, unwarped
+        self._ref_holes: Optional[Dict[str, List[int]]] = None   # the holes in the (warped) reference
+        self._align_m = None                 # the last camera transform (reference -> now), 2x3
+        self.align_info: Dict[str, Any] = {}
+        self.map_version = 0                 # +1 whenever the map moves (the app redraws, caches reset)
         self.live = None            # robot.senses.live.LivePerception, when the live view runs
         # The VLM shares GPU 1 with the VLA. Measured 26 Nov (gpu-report): one VLA inference takes
         # 485 ms alone but 1023 ms while the VLM works. So the VLM is not asked while the arm moves
@@ -335,13 +351,100 @@ class Eyes:
         x, y = self.map.holes[name]
         return img[self._mask(img.shape, name, x, y, self.map.radius())]
 
+    def _disc_ref(self, ref, name: str):
+        """The same hole in the empty-table picture (where it lies THERE - the holder may have been
+        bumped on its own, see align())."""
+        x, y = (self._ref_holes or self.map.holes)[name]
+        return ref[self._mask(ref.shape, "ref:" + name, x, y, self.map.radius())]
+
     def reference(self):
-        """The picture of the EMPTY holder (loaded once)."""
+        """The picture of the EMPTY holder (loaded once), aligned to the camera's view now."""
         if not self._ref_loaded:
             import cv2
             self._ref = cv2.imread(str(self.map.empty_image)) if self.map.empty_image.exists() else None
             self._ref_loaded = True
         return self._ref
+
+    # -- the camera or the holder moved since setup-scene --
+    def align(self, img, max_shift: float = 40.0, max_deg: float = 4.0, min_cc: float = 0.6) -> Dict[str, Any]:
+        """Find how the camera's view moved since setup-scene (ECC, a shift + a small turn, ~50 ms),
+        then move the holes, the bins and the empty-table picture with it. Then a local search moves
+        the holes again if the holder alone was bumped. Refuses big or doubtful shifts (then
+        setup-scene is needed). Returns {"ok", "changed", "dx", "dy", "deg", "cc", "holder", "why"}."""
+        import cv2
+        import numpy as np
+        if self._ref_raw is None:
+            self._ref_raw = self.reference()
+        raw = self._ref_raw
+        if raw is None or img is None or raw.shape != img.shape or not self.base_holes:
+            return {"ok": False, "why": "no reference picture"}
+        h, w = img.shape[:2]
+        f = 2
+        g0 = cv2.resize(cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY), (w // f, h // f)).astype(np.float32)
+        g1 = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (w // f, h // f)).astype(np.float32)
+        m = np.eye(2, 3, dtype=np.float32)
+        if self._align_m is not None:
+            m = self._align_m.astype(np.float32).copy()
+            m[:, 2] /= f
+        try:
+            cc, m = cv2.findTransformECC(g0, g1, m, cv2.MOTION_EUCLIDEAN,
+                                         (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 80, 1e-5), None, 5)
+        except cv2.error:
+            return {"ok": False, "why": "the pictures do not match"}
+        m[:, 2] *= f
+        deg = float(np.degrees(np.arctan2(m[1, 0], m[0, 0])))
+        pts = np.array([[x, y, 1.0] for x, y in self.base_holes.values()])
+        moved = pts @ m.T
+        centre_shift = float(np.abs(moved - pts[:, :2]).max())
+        info: Dict[str, Any] = {"cc": round(float(cc), 3), "dx": round(float(m[0, 2]), 1),
+                                "dy": round(float(m[1, 2]), 1), "deg": round(deg, 2),
+                                "shift_px": round(centre_shift, 1)}
+        if cc < min_cc or abs(deg) > max_deg or centre_shift > max_shift:
+            info.update(ok=False, why=f"the view moved too much or is unclear (shift {centre_shift:.0f} px, "
+                                      f"turn {deg:.1f} deg, match {cc:.2f}) - run setup-scene")
+            self.align_info = info
+            return info
+        holes_g = {k: [int(round(p[0])), int(round(p[1]))] for k, p in zip(self.base_holes, moved)}
+        bins = {}
+        for n, (x1, y1, x2, y2) in self.base_bins.items():
+            c = np.array([[x1, y1, 1.0], [x2, y1, 1.0], [x1, y2, 1.0], [x2, y2, 1.0]]) @ m.T
+            bins[n] = [int(round(c[:, 0].min())), int(round(c[:, 1].min())),
+                       int(round(c[:, 0].max())), int(round(c[:, 1].max()))]
+        warped = cv2.warpAffine(raw, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        # the holder alone may have been bumped: look for it near where the camera shift puts it
+        holes = dict(holes_g)
+        xs = [p[0] for p in holes_g.values()]
+        ys = [p[1] for p in holes_g.values()]
+        d = int(0.9 * self.map.spacing())
+        x1, y1, x2, y2 = max(0, min(xs) - d), max(0, min(ys) - d), min(w, max(xs) + d), min(h, max(ys) + d)
+        s = 14
+        info["holder"] = [0, 0]
+        if x2 - x1 > 10 and y2 - y1 > 10 and x1 - s >= 0 and y1 - s >= 0 and x2 + s <= w and y2 + s <= h:
+            tpl = cv2.cvtColor(warped[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            area = cv2.cvtColor(img[y1 - s:y2 + s, x1 - s:x2 + s], cv2.COLOR_BGR2GRAY)
+            res = cv2.matchTemplate(area, tpl, cv2.TM_CCOEFF_NORMED)
+            _, best, _, loc = cv2.minMaxLoc(res)
+            ox, oy = loc[0] - s, loc[1] - s
+            info["holder_match"] = round(float(best), 3)
+            if best >= 0.6 and max(abs(ox), abs(oy)) >= 2:
+                holes = {k: [p[0] + ox, p[1] + oy] for k, p in holes_g.items()}
+                info["holder"] = [int(ox), int(oy)]
+        old = {k: list(v) for k, v in self.map.holes.items()}
+        change = max(max(abs(holes[k][0] - old[k][0]), abs(holes[k][1] - old[k][1])) for k in holes)
+        change = max(change, max((max(abs(a - b) for a, b in zip(bins[n], self.map.bins.get(n, bins[n])))
+                                  for n in bins), default=0))
+        info["ok"] = True
+        info["changed"] = change >= 2 or self._align_m is None and centre_shift >= 2
+        if info["changed"]:
+            self.map.holes = holes
+            self.map.bins = bins
+            self._ref = warped
+            self._ref_holes = holes_g
+            self._masks.clear()
+            self.map_version += 1
+        self._align_m = m
+        self.align_info = info
+        return info
 
     def _crop(self, img, name: str, size: int = 224):
         import cv2
@@ -406,7 +509,7 @@ class Eyes:
         for name in self.map.holes:
             px = self._disc(img, name)
             if ref is not None:
-                diff = float(np.abs(px.astype(np.int16) - self._disc(ref, name).astype(np.int16)).mean())
+                diff = float(np.abs(px.astype(np.int16) - self._disc_ref(ref, name).astype(np.int16)).mean())
             elif name in self.map.empty:
                 diff = float(np.abs(px.mean(axis=0) - np.array(self.map.empty[name])).mean())
             else:
@@ -554,11 +657,12 @@ class Eyes:
         if ref is not None:
             allowed = allowed & (cv2.absdiff(img, ref).max(axis=2) > float(pc.get("spot_diff", 35)))
         colourful = (sat >= int(pc.get("spot_sat", 90))) & (val >= 50)
+        warm_val = int(pc.get("warm_min_val", WARM_MIN_VAL))
         in_bin = masks["in_bin"]
         classes = {
             "red": colourful & ((hue < 9) | (hue >= 170)),
-            "orange": colourful & (hue >= 9) & (hue < 21),
-            "yellow": colourful & (hue >= 21) & (hue < 35),
+            "orange": colourful & (hue >= 9) & (hue < 21) & (val >= warm_val),
+            "yellow": colourful & (hue >= 21) & (hue < 35) & (val >= warm_val),
             "green": colourful & (hue >= 35) & (hue < 88),
             "blue": colourful & (hue >= 88) & (hue < 131),
             "purple": colourful & (hue >= 131) & (hue < 150),

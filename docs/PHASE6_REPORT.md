@@ -563,3 +563,55 @@ before each plan that is noise, so a why that mentions a bin / hole or only rest
 dropped: 13 real reasons kept ("Red and yellow are warm, blue and green are cold."), 48 dropped.
 Tests: 262 + 2 runtime hold tests (the real control loop with a fake arm: it holds longer than the
 stall timer without a restart, goes on with a fresh segment; "cancel" while held ends the move).
+
+## 16. 10 Dec: the camera had moved - the robot misread the whole scene; conversation dead ends
+
+**What you saw:** "The holder has three white pills and a yellow pill" for an EMPTY holder, yellow
+pills "in bin 1", "in bin 2", "on the edge of bin 1", "on top of the holder" that were not there,
+"there are no pills in the pill holder" for a filled one. The language model answered correctly
+from what the camera told it - the camera reading was wrong.
+
+**Why:** the overhead camera had moved since setup-scene: 2-3 px right, 4-5 px down and turned
+0.6-0.8 deg, ~10 px at the holder. Every hole circle sampled the white plate beside its hole (the
+empty-table picture had a dent there: "occupied", colour white), the bin boxes reached onto the cream
+table, and the masks that keep the pill search off the holder were in the wrong place. On top of
+that, dark shadows of a cable and of a rail (olive-brown, brightness ~95) were classed as yellow.
+
+**Fixes (robot/senses/perception.py Eyes.align, robot/senses/live.py):**
+* The eyes align themselves: ECC (a shift + a small turn) between the empty-table picture and the
+  camera picture, ~50 ms, at the first picture and every 30 s while the arm rests and no hand is in
+  view (`live.align_every_s`). The holes, the bins and the empty-table picture move with it; a local
+  search then moves the holes again if the holder alone was bumped (here 2 px). Big or doubtful
+  shifts (> 40 px, > 4 deg, poor match) are refused and the greeting says "please run setup-scene".
+  The app redraws the holes and bins when the map moves. On the real camera: shift 10 px, match
+  0.87-0.89, the empty holder reads empty.
+* Orange / yellow need brightness >= 130 (`perception.warm_min_val`); darker warm colours are
+  "brown" (shadows, cables, wood), never a pill colour.
+* `perception.spot_min_area` 0.8 -> 2.0 (x hole radius^2): the cable's shadow edge was 41 px, the
+  real pills 239-418 px.
+* Result on the real camera, same table: before - 4 pills in the empty holder, 8 spots (3 false
+  yellow); after - empty holder, the 5 real pills (red in bin 1; green, 2 red, yellow on the table).
+  Still missed: the white pill lying on the white table (no colour, too little contrast).
+
+**Conversation (8 Dec 12:55 and 10 Dec sessions):**
+* "So do that." / "Complete the task." / "then do the needful" / "go ahead" with a proposal open now
+  run the proposal (fixed code); before, each went to the LLM as a new request and got the same
+  proposal again, or "Is there anything you want me to move?".
+* A question in between ("What was the task?") no longer closes the proposal; the next "Yeah,
+  please." runs it.
+* After "Wait.", a new request or a yes resumes the queue (it used to queue silently behind the pause).
+* "Bye." ends the session.
+* "pick the odd one out ... bin 1" got "Is there anything you want me to move?" - the second reading
+  claimed there was no red pill in the holder. A plan the planner keeps after seeing the other
+  reading is now proposed, never dropped. A bin chosen by a rule ("the bin where the pill count is
+  less") is done without asking when the second reading confirms the words decided it
+  (`bins_from_words`); "put the blue one away" is still proposed.
+* The push-to-talk hint ("please hold the space bar ...") only for sentences about the robot's world,
+  at most every 2 minutes - most unpressed speech was you talking to colleagues.
+Tests: tests/test_robot_test_10dec.py (a shifted synthetic table misread before and right after
+aligning, a pill still found after aligning, too-big shifts refused, shadows are not yellow, the
+conversation cases above).
+Evaluation after these changes (eval-reasoner, qwen3:8b, 108 sentences): 100 right, 2 right but asked
+first, **0 wrong moves**, 6 that ask or propose instead (safe). One intermediate version moved "put
+the blue one away" into bin 1 (both readings invented the bin) - hence `bins_from_words`.
+Tests: 275 passed.

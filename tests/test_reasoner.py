@@ -319,11 +319,21 @@ def test_a_proposal_never_drops_a_waiting_pill_silently():
     assert d.action == "ask" and d.say == "Should I still move the blue one into bin 2 afterwards?"
 
 
-def test_no_whole_plan_is_proposed_when_the_sentence_moves_nothing():
-    """Replay 8 Dec: "Don't put the top left pill in bin 1." -> it proposed moving all four pills."""
+def test_a_kept_plan_is_proposed_even_when_the_other_reading_moves_nothing():
+    """10 Dec robot test: "pick the odd one out color from the holder and put in the bin 1" - the second
+    reading claimed "there are no red pills in the holder" (wrong), the planner kept its right plan,
+    and the robot asked "Is there anything you want me to move?". A kept plan is proposed."""
+    w = world(["blue", "blue", "blue", "red"])
+    odd = move(("P4", 1))
+    mind = FakeMind([odd, odd], [goal()])
+    d = Reasoner(mind, 2).decide("pick the odd one out color from the holder and put in the bin 1", w)
+    assert d.action == "propose" and [(o.color, b) for o, b in d.moves] == [("red", 1)]
+
+
+def test_a_planner_that_changes_its_mind_against_a_nothing_reading_asks():
+    """ "Don't put the top left pill in bin 1." - one reading: nothing moves; the planner keeps changing."""
     w = world(["red", "red", "blue", "blue"])
-    plan4 = move(("P1", 2), ("P2", 1), ("P3", 2), ("P4", 1))
-    mind = FakeMind([plan4, plan4], [goal()])
+    mind = FakeMind([move(("P1", 2), ("P2", 1)), move(("P3", 2)), move(("P4", 1))], [goal()])
     d = Reasoner(mind, 2).decide("Don't put the top left pill in bin 1.", w)
     assert d.action == "ask" and not d.moves and d.say == "Okay. Is there anything you want me to move?"
 

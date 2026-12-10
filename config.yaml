@@ -295,7 +295,8 @@ perception:
   spot_diff: 35               # a pill must look this different from the empty-table picture
   spot_sat: 90                # ... and be this colourful (black pills: only on the table,
                               # white pills: only in the black bins)
-  spot_min_area: 0.8          # pill size limits, x (hole circle radius)^2
+  spot_min_area: 2.0          # pill size limits, x (hole circle radius)^2. 10 Dec: 0.8 let a cable's
+                              # shadow edge (41 px) count as a pill; real pills 239-418 px (r = 7)
   spot_max_area: 18.0
   bin_margin: 0.3             # a pill counts as "in bin N" up to this much outside its box
                               # (3 Dec, real camera: bin 2 reaches ~5 px past its box at 0.25)
@@ -326,6 +327,9 @@ live:
   zoom: 3                 # holder close-up in the window (0 = off)
   sim_move_s: 3           # chat --sim: how long a pretend move takes
   sim_picks_anywhere: false  # --sim: pretend the arm runs a pick-from-anywhere model (point targets)
+  align_every_s: 30       # 10 Dec: the camera had moved ~10 px since setup-scene and every hole was
+                          # misread. The eyes align the holes, bins and empty-table picture to the
+                          # camera (at start, then this often while the arm rests). 0 = off
 
 # ---------------------------------------------- hands in the picture (8 Dec) --
 # robot/senses/hands_watch.py: skin colour + "differs from the empty table" + a big blob = a hand.

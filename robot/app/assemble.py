@@ -227,6 +227,7 @@ def attach_live(cfg, agent, eyes, frames, busy, status, ears=None, window=None):
                       busy=lambda: bool(agent.hands.busy() or busy()), log_event=agent.log_event)
     live.add_hand_listener(guard.on_hand)
     agent.hand_guard = guard
+    live.on_align = lambda info: agent.log_event("scene_align", info)
 
     def can_speak() -> bool:               # never while busy, moving or while the person talks
         talking = isinstance(agent.voice, Mouth) and agent.voice.busy()

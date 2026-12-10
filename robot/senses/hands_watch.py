@@ -88,7 +88,7 @@ class HandWatch:
     def _small_area(self, shape) -> Any:
         """Where the table is (the pill search area, grown a little), at the detection size."""
         import cv2
-        key = ("area", shape[:2])
+        key = ("area", shape[:2], getattr(self.eyes, "map_version", 0))   # the map can move (align)
         if key not in self._kernels:
             area = None
             try:

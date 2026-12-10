@@ -279,6 +279,11 @@ class LivePerception:
         self.hand = None                                  # the last HandSeen (or None)
         self.pointing: collections.deque = collections.deque(maxlen=120)   # (t, key, x, y)
         self._hand_listeners: List[Callable[[Any, float], None]] = []
+        # 10 Dec: the camera had moved since setup-scene - align the map to the picture on the first
+        # picture and then every align_every_s while the arm rests and no hand is in view
+        self.align_every_s = float(lc.get("align_every_s", 30.0))
+        self._next_align = 0.0
+        self.on_align: Optional[Callable[[Dict[str, Any]], None]] = None
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -378,8 +383,32 @@ class LivePerception:
             self._stop.wait(max(0.0, period - (now - t0)))
 
     # -- one frame (called by the thread; tests call it directly) --
+    def _align_step(self, img, now: float) -> None:
+        if (self.align_every_s <= 0 or now < self._next_align or not hasattr(self.eyes, "align")
+                or self.busy() or self.hand is not None):
+            return
+        self._next_align = now + self.align_every_s
+        try:
+            info = self.eyes.align(img)
+        except Exception:  # noqa: BLE001
+            log.exception("aligning the scene failed")
+            return
+        if info.get("changed"):
+            with self._cond:                      # the holes moved: count them again from here
+                for st in self.holes.values():
+                    st.window.clear()
+                self._bin_hist.clear()
+                self._spot_hist.clear()
+            log.info("Scene aligned to the camera: %s", info)
+        if (info.get("changed") or not info.get("ok")) and self.on_align is not None:
+            try:
+                self.on_align(info)
+            except Exception:  # noqa: BLE001
+                log.exception("on_align failed")
+
     def step(self, img, now: float) -> List[SceneEvent]:
         self._hand_step(img, now)
+        self._align_step(img, now)
         holes, bins, cover = self.eyes.measure(img)
         new_events: List[SceneEvent] = []
         spots: Optional[List[Spot]] = None
@@ -531,6 +560,7 @@ class LivePerception:
             hand = self.hand
             return {"hand": None if hand is None else {"box": list(hand.box), "tip": list(hand.tip),
                                                      "in_holder": hand.in_holder, "pointing": hand.pointing},
+                    "align": dict(getattr(self.eyes, "align_info", {}) or {}),
                     "paused": self.paused, "fps": round(self.fps, 1), "ready": all(
                 st.occupied is not None for st in self.holes.values()), "cover": round(self.cover, 1),
                 "whole_table": self._find_spots is not None}

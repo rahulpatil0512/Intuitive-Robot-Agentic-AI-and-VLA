@@ -71,8 +71,9 @@ GOAL_SCHEMA: Dict[str, Any] = {
             "properties": {"bin": {"type": "integer"}, "color": {"type": "string"}, "count": {"type": "integer"}},
             "required": ["bin", "color", "count"]}},
         "open": {"type": "boolean"},
+        "bins_from_words": {"type": "boolean"},
     },
-    "required": ["think", "into", "open"],
+    "required": ["think", "into", "open", "bins_from_words"],
 }
 
 REGIONS_OUTSIDE = ("table", "holder top", "bin edge")       # all counted as "table" for the person
@@ -364,11 +365,13 @@ moved now - not the ones already in the bins, not the ones already waiting).
 A sentence that only says what NOT to do moves nothing.
 
 Reply with ONE JSON object:
-{{"think": "<1 to 4 short sentences>", "into": [{{"bin": 1, "color": "red", "count": 2}}], "open": false}}
+{{"think": "<1 to 4 short sentences>", "into": [{{"bin": 1, "color": "red", "count": 2}}], "open": false, "bins_from_words": true}}
 into: [] when the request moves nothing (a question, small talk, stop, go home, a pill that
   cannot be picked, ...).
 open: true when the request leaves the colours, the numbers or the bins to the robot ("any two
   pills", "split them evenly", "tidy up", no bin said), so several results are right.
+bins_from_words: true only if the person's words decide every bin: a bin number, "the same / the
+  other bin", or a rule like "the bin with fewer pills". false if no bin was said ("put it away").
 The text comes from speech recognition and may contain words that SOUND like the real ones
 ("been" = bin, "order one out" = odd one out). Judge what the person most likely meant.
 Pills of the same colour are the same to the person."""
@@ -563,7 +566,7 @@ def goal_message(text: str, world: World) -> str:
     return "\n".join(lines)
 
 
-def goal_counts(data: Any, n_bins: int) -> Optional[Tuple[Counter, bool, str]]:
+def goal_counts(data: Any, n_bins: int) -> Optional[Tuple[Counter, bool, str, bool]]:
     """The goal pass's answer -> (Counter{(bin, colour): n}, open, think). None = unusable."""
     if not isinstance(data, dict) or not isinstance(data.get("into"), list):
         return None
@@ -578,7 +581,7 @@ def goal_counts(data: Any, n_bins: int) -> Optional[Tuple[Counter, bool, str]]:
         c = _colour(str(e.get("color") or ""))
         if n > 0 and 1 <= b <= n_bins and c:
             out[(b, c)] += n
-    return out, bool(data.get("open")), str(data.get("think") or "")
+    return out, bool(data.get("open")), str(data.get("think") or ""), bool(data.get("bins_from_words"))
 
 
 def _colour(word: str) -> str:
@@ -796,7 +799,8 @@ class Reasoner:
                     goal_mode = d.mode
                     goal = self.goal(text, world, queue=d.mode == "replace")
                     if goal is not None:
-                        trace["goal"] = {"into": counts_words(goal[0]), "open": goal[1], "think": goal[2]}
+                        trace["goal"] = {"into": counts_words(goal[0]), "open": goal[1], "think": goal[2],
+                                         "bins_from_words": goal[3]}
                 if goal is not None and not goal[1] and goal[0] != plan_counts(d):
                     what = ("the waiting steps after the change" if d.mode == "replace"
                             else "the request")
@@ -841,14 +845,20 @@ class Reasoner:
             d = fixed
         if d.action == "move" and d.mode == "add":
             allowed = bins_said(text, world)
-            if allowed is not None and any(b not in allowed for _, b in d.moves):
+            # 8 Dec: "put it in the bin where the pill count is less" - the person chose the bin by a
+            # rule, not a number. When the independent reading arrives at the same bins, the words
+            # decided them: move. Only a bin nobody's words decided is proposed first.
+            # (10 Dec eval: "put the blue one away" - both readings invented bin 1. Agreement counts
+            # only when the second reading says the WORDS decided the bins.)
+            agreed = goal is not None and not goal[1] and goal[3] and goal[0] == plan_counts(d)
+            if allowed is not None and not agreed and any(b not in allowed for _, b in d.moves):
                 # nobody chose that bin: propose it (one yes runs it) instead of doing it
                 d.action, d.say = "propose", ""
                 trace["proposed"] = "no bin said"
         d.trace = {**trace, "repairs": rounds, "total_s": round(time.monotonic() - t0, 2)}
         return d
 
-    def goal(self, text: str, world: World, queue: bool = False) -> Optional[Tuple[Counter, bool, str]]:
+    def goal(self, text: str, world: World, queue: bool = False) -> Optional[Tuple[Counter, bool, str, bool]]:
         """The independent second reading: which colours, how many, into which bin (queue: the
         waiting steps after a change of them)."""
         data, _ = _ask_json(self.llm, self.queue_system if queue else self.goal_system,
@@ -858,6 +868,7 @@ class Reasoner:
     @staticmethod
     def _give_up(d: Decision, problems: List[str], goal: Any, trace: Dict[str, Any],
                  world: Optional[World] = None) -> Decision:
+        trace.setdefault("total_s", None)
         """Still not right after the repairs. The two readings disagree -> ask which one is meant
         ("Do you mean the red one into bin 1, or the blue one into bin 1?"), like a person would.
         A plan that is feasible but doubted otherwise is PROPOSED (yes / no); else the robot asks."""
@@ -873,7 +884,10 @@ class Reasoner:
                 out.trace = {**trace, "gave_up": "asked which reading", "readings": [moves_words(d.moves),
                                                                                       moves_words(alt)]}
                 return out
-        if goal is not None and not goal[1] and not goal[0] and d.mode == "add" and d.moves:
+        if (goal is not None and not goal[1] and not goal[0] and d.mode == "add" and d.moves
+                and not trace.get("kept")):
+            # (10 Dec: when the planner KEPT its plan after seeing this reading, the plan is proposed
+            # instead - the second reading had claimed "there are no red pills in the holder")
             # one reading says this sentence moves NOTHING ("Don't put the top left pill in bin 1"),
             # the planner wants to move pills: do not propose a whole plan - check with the person
             out = Decision(action="ask", think=d.think, raw=d.raw, spoken=d.spoken,
