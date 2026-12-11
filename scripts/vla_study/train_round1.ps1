@@ -11,8 +11,13 @@ Fallback for GPU 2 if Multitask DiT is not usable:
 Options:
     -Gpu <n>    override the default GPU (nvidia-smi index, PCI bus order)
     -Seed <n>   default 1000 (same seed as the ACT / Diffusion / smolVLA runs)
-    -Resume     continue from outputs/train/vla_study/<model>_seed<seed>/checkpoints/last
+    -Resume     continue from the newest checkpoint in outputs/train/vla_study/<model>_seed<seed>/checkpoints
+    -MaxRestarts <n>  if training crashes, resume automatically from the newest checkpoint up to n times (default 3)
     -DryRun     only print the exact arguments Python would receive; trains nothing
+
+Training runs through scripts\vla_study\lerobot_train_win.py: LeRobot marks the newest checkpoint
+with a `checkpoints\last` symlink, which Windows only allows with admin rights / Developer Mode
+(WinError 1314 right after the first checkpoint). The launcher uses a directory junction instead.
 
 Environment: conda env robot_vla (clone of robot_v2, LeRobot 0.7.0 from lerobot_latest).
 The robot_vla python.exe is called directly: robot_vla\Scripts\lerobot-train.exe still
@@ -40,6 +45,7 @@ param(
     [int]$Seed = 1000,
     [int]$Gpu = -1,
     [switch]$Resume,
+    [int]$MaxRestarts = 3,
     [switch]$DryRun
 )
 
@@ -128,10 +134,23 @@ $CommonArgs = @(
     "--policy.push_to_hub=false"
 )
 
+# Newest complete numbered checkpoint (000000-style folder with model config + training state).
+function Get-ResumeArgs {
+    $CkptRoot = Join-Path $RepoRoot "$OutDir\checkpoints"
+    if (-not (Test-Path $CkptRoot)) { return $null }
+    $Latest = Get-ChildItem $CkptRoot -Directory |
+        Where-Object { $_.Name -match '^\d+$' } |
+        Where-Object { (Test-Path (Join-Path $_.FullName "pretrained_model\train_config.json")) -and
+                       (Test-Path (Join-Path $_.FullName "training_state\training_step.json")) } |
+        Sort-Object { [int]$_.Name } | Select-Object -Last 1
+    if ($null -eq $Latest) { return $null }
+    Write-Host "Resuming from checkpoint $($Latest.Name)"
+    return @("--config_path=$(Join-Path $Latest.FullName 'pretrained_model\train_config.json')", "--resume=true")
+}
+
 if ($Resume) {
-    $Cfg = Join-Path $RepoRoot "$OutDir\checkpoints\last\pretrained_model\train_config.json"
-    if (-not (Test-Path $Cfg)) { throw "Nothing to resume: $Cfg not found" }
-    $AllArgs = @("--config_path=$Cfg", "--resume=true")
+    $AllArgs = Get-ResumeArgs
+    if ($null -eq $AllArgs) { throw "Nothing to resume: no complete checkpoint in $OutDir\checkpoints" }
 } else {
     if (Test-Path $OutDir) { throw "$OutDir already exists. Use -Resume, or pick another -Seed. Nothing was deleted." }
     $AllArgs = $CommonArgs + $PolicyArgs
@@ -151,5 +170,17 @@ if ($DryRun) {
 # lines into errors, and tqdm/logging write to stderr). Progress is also visible from the
 # checkpoint folders: outputs\train\vla_study\<model>_seed<seed>\checkpoints\<step>.
 $ErrorActionPreference = "Continue"
-& $Python -m lerobot.scripts.lerobot_train @AllArgs
-exit $LASTEXITCODE
+$Launcher = Join-Path $PSScriptRoot "lerobot_train_win.py"
+$Restarts = 0
+while ($true) {
+    & $Python $Launcher @AllArgs
+    $Code = $LASTEXITCODE
+    if ($Code -eq 0) { Write-Host "Training finished: $OutDir"; exit 0 }
+    if ($Restarts -ge $MaxRestarts) { Write-Host "Training failed (exit $Code) after $Restarts automatic restarts."; exit $Code }
+    $Next = Get-ResumeArgs
+    if ($null -eq $Next) { Write-Host "Training failed (exit $Code) before the first checkpoint; not restarting."; exit $Code }
+    $Restarts++
+    Write-Host "Training stopped with exit $Code. Automatic restart $Restarts of $MaxRestarts in 30 s (Ctrl+C to cancel)..."
+    Start-Sleep -Seconds 30
+    $AllArgs = $Next
+}
