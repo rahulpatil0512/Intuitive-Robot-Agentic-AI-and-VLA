@@ -50,6 +50,15 @@ Set-Location $RepoRoot
 $Python = Join-Path $env:USERPROFILE "miniconda3\envs\robot_vla\python.exe"
 if (-not (Test-Path $Python)) { throw "robot_vla python not found: $Python" }
 
+# All model downloads and caches go to the "model" folder next to the repo (on E:), never to C:.
+$ModelDir = Join-Path (Split-Path $RepoRoot -Parent) "model"
+if (-not (Test-Path $ModelDir)) { throw "Model folder not found: $ModelDir" }
+$env:HF_HUB_CACHE = Join-Path $ModelDir "huggingface\hub"            # InternVL3-1B, CLIP, bart tokenizer
+$env:HF_DATASETS_CACHE = Join-Path $ModelDir "huggingface\datasets"
+$env:HF_XET_CACHE = Join-Path $ModelDir "huggingface\xet"
+$env:HF_LEROBOT_HOME = Join-Path $ModelDir "huggingface\lerobot"
+$env:TORCH_HOME = Join-Path $ModelDir "torch"
+
 # Same data as act_intuitive_pills_48_target_trim2: 48 episodes minus 17, 26, 39 (45 kept), image augmentation on.
 $DatasetRoot = Join-Path $RepoRoot "datasets\intuitive_pills_48_target_trim2"
 $Episodes = "[" + ((0..47 | Where-Object { $_ -notin 17, 26, 39 }) -join ",") + "]"
@@ -75,7 +84,7 @@ switch ($Model) {
         # Our cameras are renamed to the names X-VLA was pretrained with; the 3rd view is an empty camera.
         $DefaultGpu = 1; $Batch = 6; $Steps = 60000
         $PolicyArgs = @(
-            "--policy.path=$RepoRoot\models\xvla-base",
+            "--policy.path=$ModelDir\xvla-base",
             "--policy.dtype=float32",
             "--policy.action_mode=auto",
             "--policy.freeze_vision_encoder=true",
