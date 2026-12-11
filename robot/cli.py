@@ -98,7 +98,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--resume", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--trimmed", action="store_true", help="train on the trimmed copy (trim-dataset)")
-    sp.add_argument("--gpu", type=int, default=None, help="train on this GPU only (0 or 1)")
+    sp.add_argument("--gpu", type=int, default=None, help="train on this GPU only (0 to 3, nvidia-smi numbers)")
     sp.add_argument("--model", default=None, help="which entry of training.policies (smolvla, act, diffusion, ...)")
     sp.add_argument("--dataset", default="", help="train on this dataset folder in datasets/ (e.g. a point dataset)")
     sp = sub.add_parser("record-anywhere", help="record pickings of pills lying anywhere (leader arm)")

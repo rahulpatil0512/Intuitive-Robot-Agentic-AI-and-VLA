@@ -223,14 +223,20 @@ runtime:
   mock_frames: data/mock_frames.npz   # recorded camera pictures for the mock (make-mock-frames)
 
 # ---------------------------------------------------------------- GPUs --
-# Numbers as in nvidia-smi. This PC: 4 x RTX 2080 Ti, but only GPU 0 and 1 work
-# (2 cards show Windows error code 43). GPU 0 also drives the screens.
-# Measured plan: python main.py gpu-report  (see docs/PHASE2_REPORT.md)
+# Numbers as in nvidia-smi (PCI bus order; the code sets CUDA_DEVICE_ORDER=PCI_BUS_ID).
+# 11 Dec 2026: ALL 4 x RTX 2080 Ti work (the 2 cards with Windows error code 43 are back). The
+# numbering moved with them:
+#   GPU 0 = bus 17 (back, was code 43)   GPU 1 = bus 65 (back, was code 43)
+#   GPU 2 = bus 66 (drives the screens, ~1.4 GB used; was "GPU 0" before)
+#   GPU 3 = bus B3 (the VLA's card since Phase 2; was "GPU 1" before)
+# Every model now has a card of its own: the VLA never shares (its timing matters most), the
+# vision model no longer slows the VLA down (26 Nov: 485 -> 1023 ms when they shared).
+# Measure the plan: python main.py gpu-report  (see docs/PHASE2_REPORT.md)
 gpus:
-  vla: 1                  # smolVLA (1.2 GB)
-  whisper: 0              # speech to text, medium (2 GB), in its OWN process (Phase 4). "cpu" = no GPU
-  llm: 0                  # Ollama text model (4.5 GB). Used while the arm moves -> not on the VLA's GPU
-  vlm: 1                  # Ollama vision model (5.1 GB). Only on demand -> may share with the VLA
+  vla: 3                  # the arm policy (ACT ~0.5 GB, smolVLA 1.2-2.8 GB) - alone, the same card as before
+  whisper: 2              # speech to text, medium (2 GB), own process; shares only with the screens
+  llm: 0                  # Ollama text model qwen3:8b (~6 GB at 8192 tokens) - alone
+  vlm: 1                  # Ollama vision model qwen2.5vl:7b (5.1 GB) - alone
   manage_ollama: true     # start one Ollama server per GPU (your normal Ollama is not changed)
   ollama_ports: {0: 11435, 1: 11436}
   ollama_max_models: 2
