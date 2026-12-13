@@ -124,6 +124,30 @@ Lessons that carry over to pi0.5 / GR00T / VLA-JEPA:
 - On Windows `--policy.path=lerobot/xvla-base` breaks (becomes `lerobot\xvla-base`); download to
   `models/` and pass the local path. Inside WSL this should not happen.
 
+## 6b. What actually happened (13 Dec 2026, round 2)
+
+Chosen: VLA-JEPA and GR00T N1.7 (pi0.5 postponed: PaliGemma needs a manual licence review).
+
+- **VLA-JEPA** runs on ONE GPU on Windows (no FSDP needed): `lerobot/VLA-JEPA-Pretrain`, Qwen3-VL
+  frozen in fp16 (this disables the world model), DiT action head (155M) in fp32, new action/state
+  layers via `reinit_modules`. Batch 6, 0.6 s/step, ~9.5 GB. Script `scripts/vla_study/train_round2_vla_jepa.ps1`.
+- **GR00T N1.7** needed WSL2 + FSDP over GPUs 0,1,3, and five fixes before it trained at a usable speed:
+  1. Every rank first moved the full fp32 model (12 GB) to its GPU → built on CPU instead
+     (`scripts/vla_study/lerobot_train_fsdp.py`), FSDP2 then places one shard per GPU.
+  2. Even with the backbone frozen GR00T trains **1.62B** params (DiT 1.08B) → LoRA r=16 on the
+     action-head transformer blocks + full training of the embodiment encoders/decoder (344M trainable).
+     LoRA requires `--policy.pretrained_path` = the LOCAL raw NVIDIA snapshot folder.
+  3. The Qwen embedding and embodiment encoders stayed in the unsharded FSDP root (~4 GB per GPU)
+     → added to `wrap_modules`.
+  4. Memory at the 11 GB edge (Windows driver pages to RAM, 40 s/step) → FSDP CPU offload
+     (`cpu_offload=true`, process group `cpu:gloo,cuda:nccl`).
+  5. **GR00T computes under bf16 autocast by default (`use_bf16=True`)**: emulated on Turing, ~15x
+     slower → `--policy.use_bf16=false` (fp16 autocast instead). 80 s/step → 5.5 s/step.
+  Result: batch 8 per GPU (24 per step), 5.5 s/step, 8.5 GB per GPU, ~66 GB RAM while loading
+  (WSL memory limit raised to 96 GB). 15,000 steps ≈ 23 h. Script `scripts/vla_study/train_round2_groot_wsl.sh`.
+- WSL Ubuntu was moved to `D:\Intuitive Robot VLA Models\wsl_ubuntu` (C: was full); NCCL over 3 GPUs
+  in WSL works (no P2P needed). Round-2 outputs: `D:\Intuitive Robot VLA Models\outputs`.
+
 ## 7. Dataset copy without the 6 target numbers (for real language following)
 
 Plan: a NEW copy `datasets/intuitive_pills_48_trim2_notarget` made from
