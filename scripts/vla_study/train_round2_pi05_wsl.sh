@@ -96,7 +96,11 @@ else
         --accelerator.mixed_precision=fp16
         --accelerator.fsdp.mixed_precision_policy.param_dtype=float16
         --accelerator.fsdp.mixed_precision_policy.reduce_dtype=float32
-        '--accelerator.fsdp.wrap_modules=["_PiGemmaDecoderLayerBase","SiglipEncoderLayer","Embedding"]'
+        # FSDP2 gathers a unit's weights only when the unit itself is CALLED. pi0.5's joint layer
+        # (compute_layer_complete) never calls the decoder layer; it calls its parts directly
+        # (input_layernorm, q/k/v/o_proj, mlp). So the units are those parts, not the layer.
+        # 16 Dec 2026: wrapping _PiGemmaDecoderLayerBase failed at step 1 ("mixed torch.Tensor and DTensor").
+        '--accelerator.fsdp.wrap_modules=["PiGemmaRMSNorm","Linear","SiglipEncoderLayer","Embedding"]'
     )
 fi
 
