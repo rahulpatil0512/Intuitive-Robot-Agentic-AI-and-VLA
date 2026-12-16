@@ -94,6 +94,24 @@ def _frozen_pi05_vlm_without_autograd() -> None:
     PaliGemmaWithExpertModel.forward = forward
 
 
+def _freeze_unused_pi05_expert_head(policy) -> None:
+    """Freeze pi0.5's action-expert lm_head: it is never used, so it never gets a gradient.
+
+    Adam then never creates state for it and the sharded optimizer checkpoint has no entry for it,
+    while resume expects one for every trainable weight (16 Dec 2026: "Missing key in checkpoint
+    state_dict: optimizer.state....gemma_expert.lm_head.weight.step"). Training is unchanged: a
+    weight without a gradient is skipped by the optimizer either way (no update, no weight decay).
+    """
+    import torch
+
+    model = getattr(policy, "model", None)
+    expert = getattr(getattr(model, "paligemma_with_expert", None), "gemma_expert", None)
+    head = getattr(expert, "lm_head", None)
+    if isinstance(head, torch.nn.Module):
+        head.requires_grad_(False)
+        logging.info("pi0.5: froze the unused gemma_expert.lm_head (no gradient, no optimizer state).")
+
+
 def main() -> None:
     import lerobot.policies.factory as factory
     import lerobot.scripts.lerobot_train as lerobot_train
@@ -129,6 +147,7 @@ def main() -> None:
         dist.destroy_process_group(turns)
         base = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
         base.config.device = wanted
+        _freeze_unused_pi05_expert_head(base)
         logging.info("Policy built on CPU; FSDP will place one shard per GPU (device=%s).", wanted)
         return policy
 
