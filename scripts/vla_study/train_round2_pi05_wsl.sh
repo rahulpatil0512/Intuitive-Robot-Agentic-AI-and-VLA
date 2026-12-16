@@ -10,7 +10,11 @@
 # - pi0.5 (~3.6B) only allows float32 or bfloat16 weights; RTX 2080 Ti has no bf16, so float32
 #   weights sharded with FSDP (needs >= 2 GPUs, NCCL -> Linux/WSL), CPU offload, fp16 compute.
 # - train_expert_only: the PaliGemma VLM (Gemma 2B + SigLIP) is frozen, the ~300M action expert and
-#   projections train. Gradient checkpointing on.
+#   projections train.
+# - pi0.5-specific FSDP fixes (16 Dec 2026, each found in a forward/backward test on GPUs 0,1,3):
+#   wrap units = the layer parts pi0.5 calls (see wrap_modules); FSDP params float32, autocast does
+#   the fp16 math; no gradient checkpointing; and lerobot_train_fsdp.py keeps the images on the GPU
+#   and runs the frozen VLM without autograd. Result: batch 8 per GPU, peak 5.0 GB of 11 GB.
 # - Weights only from lerobot/pi05_base (`pretrained_path`); feature names from our dataset
 #   (camera1 = overhead, camera2 = wrist), the missing 3rd camera is an empty image.
 # - Needs the gated tokenizer google/paligemma-3b-pt-224 (licence accepted on Hugging Face) in the
@@ -86,7 +90,9 @@ else
         --policy.empty_cameras=1
         --policy.train_expert_only=true
         --policy.freeze_vision_encoder=true
-        --policy.gradient_checkpointing=true
+        # No gradient checkpointing: with the frozen VLM run without autograd there is little to
+        # save, and its recompute did not mix with FSDP here (CheckpointError, then OOM).
+        --policy.gradient_checkpointing=false
         --policy.dtype=float32
         --policy.scheduler_decay_steps="$STEPS"
         --policy.device=cuda --policy.push_to_hub=false
@@ -94,8 +100,13 @@ else
         --accelerator.fsdp.cpu_offload="$OFFLOAD"
         --accelerator.init_process_group.backend=cpu:gloo,cuda:nccl
         --accelerator.mixed_precision=fp16
-        --accelerator.fsdp.mixed_precision_policy.param_dtype=float16
+        # FSDP param_dtype float32: the gathered weights stay float32, autocast (mixed_precision=fp16)
+        # does the fp16 math, so no per-unit input casting. pi0.5 reads o_proj.weight.dtype inside
+        # its layers; with fp16 FSDP params that dtype depends on whether the unit is gathered at
+        # that moment (16 Dec 2026: CheckpointError, forward and recompute disagreed).
+        --accelerator.fsdp.mixed_precision_policy.param_dtype=float32
         --accelerator.fsdp.mixed_precision_policy.reduce_dtype=float32
+        --accelerator.fsdp.mixed_precision_policy.cast_forward_inputs=false
         # FSDP2 gathers a unit's weights only when the unit itself is CALLED. pi0.5's joint layer
         # (compute_layer_complete) never calls the decoder layer; it calls its parts directly
         # (input_layernorm, q/k/v/o_proj, mlp). So the units are those parts, not the layer.

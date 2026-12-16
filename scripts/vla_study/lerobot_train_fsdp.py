@@ -35,9 +35,72 @@ def _release_free_memory() -> None:
         pass
 
 
+def _keep_pi05_images_on_their_device() -> None:
+    """pi0.5 moves the camera images to `next(self.parameters()).device` (_preprocess_images).
+
+    Under FSDP with CPU offload that first weight may still be an un-gathered shard on the CPU, so
+    the images went to the CPU while the gathered vision weights were on the GPU (16 Dec 2026:
+    "weight is on cuda:0, different from other tensors on cpu" in the vision patch_embedding).
+    FSDP already put the batch on this rank's GPU; this keeps the images where they are.
+    """
+    try:
+        from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+    except ImportError:
+        return
+    import torch
+
+    original = PI05Policy._preprocess_images
+
+    @functools.wraps(original)
+    def preprocess_on_input_device(self, batch):
+        dev = next((v.device for k, v in batch.items() if "image" in k and torch.is_tensor(v)), None)
+        if dev is None or dev.type != "cuda":
+            return original(self, batch)
+        marker = torch.empty(0, device=dev)
+        self.parameters = lambda recurse=True: iter([marker])  # instance attribute shadows the method
+        try:
+            return original(self, batch)
+        finally:
+            del self.parameters
+
+    PI05Policy._preprocess_images = preprocess_on_input_device
+
+
+def _frozen_pi05_vlm_without_autograd() -> None:
+    """With train_expert_only, run pi0.5's frozen VLM stream without recording it for backward.
+
+    The joint layers concatenate VLM and action tokens, so autograd recorded the whole frozen 2B
+    VLM forward (~1000 tokens x 18 layers): 9.6 GB of activations, OOM at batch 4 (16 Dec 2026).
+    pi0.5 has switches for this (suppress_prefix_grads + knowledge_insulation) that its training
+    never turns on. With the VLM frozen they change no gradient of a trainable weight: the VLM
+    tokens only attend to VLM tokens, so nothing trainable feeds into them, and the forward values
+    stay the same (see compute_layer_complete).
+    """
+    try:
+        from lerobot.policies.pi05.modeling_pi05 import PaliGemmaWithExpertModel
+    except ImportError:
+        return
+    import torch
+
+    original = PaliGemmaWithExpertModel.forward
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        if getattr(self, "train_expert_only", False) and self.training and torch.is_grad_enabled():
+            self.knowledge_insulation = True
+            kwargs.setdefault("suppress_prefix_grads", True)
+        return original(self, *args, **kwargs)
+
+    PaliGemmaWithExpertModel.forward = forward
+
+
 def main() -> None:
     import lerobot.policies.factory as factory
     import lerobot.scripts.lerobot_train as lerobot_train
+
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        _keep_pi05_images_on_their_device()
+        _frozen_pi05_vlm_without_autograd()
 
     original_make_policy = factory.make_policy
 
