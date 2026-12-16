@@ -28,6 +28,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+# Every $env: change and the folder change below are undone when the script ends (also after an
+# error or Ctrl+C), so the terminal is clean afterwards. 14 Dec 2026: a leftover HF_LEROBOT_HOME
+# made the robot app (started later in the same terminal) look for the arm's calibration in
+# E:\Rahul\model and start a NEW calibration; a leftover CUDA_VISIBLE_DEVICES hides GPUs.
+$EnvNames = "HF_HUB_CACHE", "HF_DATASETS_CACHE", "HF_XET_CACHE", "HF_LEROBOT_HOME", "TORCH_HOME", "HF_HUB_OFFLINE",
+            "CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES", "PYTHONUNBUFFERED"
+$EnvBefore = @{}
+foreach ($n in $EnvNames) { $EnvBefore[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
+$LocationBefore = Get-Location
+try {
 Set-Location $RepoRoot
 
 $Python = Join-Path $env:USERPROFILE "miniconda3\envs\robot_vla\python.exe"
@@ -37,7 +47,6 @@ $ModelDir = Join-Path (Split-Path $RepoRoot -Parent) "model"
 $env:HF_HUB_CACHE = Join-Path $ModelDir "huggingface\hub"
 $env:HF_DATASETS_CACHE = Join-Path $ModelDir "huggingface\datasets"
 $env:HF_XET_CACHE = Join-Path $ModelDir "huggingface\xet"
-$env:HF_LEROBOT_HOME = Join-Path $ModelDir "huggingface\lerobot"
 $env:TORCH_HOME = Join-Path $ModelDir "torch"
 $env:HF_HUB_OFFLINE = "1"                 # everything needed is already in the cache
 
@@ -123,4 +132,8 @@ while ($true) {
     Write-Host "Training stopped with exit $Code. Automatic restart $Restarts of $MaxRestarts in 30 s (Ctrl+C to cancel)..."
     Start-Sleep -Seconds 30
     $AllArgs = $Next
+}
+} finally {
+    foreach ($n in $EnvNames) { [Environment]::SetEnvironmentVariable($n, $EnvBefore[$n], "Process") }
+    Set-Location $LocationBefore
 }
