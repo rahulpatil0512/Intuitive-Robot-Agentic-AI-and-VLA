@@ -9,6 +9,11 @@ and then restores `device=cuda`. Under FSDP, Accelerate does not move the model 
 `fully_shard` places only each rank's shard on its GPU. Training then runs on the GPUs as normal.
 LeRobot itself is not modified.
 
+The ranks build the policy ONE AFTER ANOTHER, not at the same time. Loading pi0.5 (3.6B, float32)
+peaks at 32.7 GB RAM per process (measured 16 Dec 2026); 3 ranks at once = ~98 GB > the 96 GB WSL
+limit, so Linux killed the run before the first checkpoint. Taking turns keeps the peak at about
+one load plus the already-loaded models of the earlier ranks.
+
 Usage: torchrun --nproc_per_node=N scripts/vla_study/lerobot_train_fsdp.py <lerobot_train args>
 """
 
@@ -16,6 +21,18 @@ import functools
 import logging
 import os
 import sys
+
+
+def _release_free_memory() -> None:
+    """Hand the freed loading buffers (state dict copy) back to the OS so the next rank has room."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:  # not glibc (e.g. Windows): nothing to trim
+        pass
 
 
 def main() -> None:
@@ -28,12 +45,25 @@ def main() -> None:
     def make_policy_on_cpu(cfg, *args, **kwargs):
         if int(os.environ.get("WORLD_SIZE", "1")) <= 1:
             return original_make_policy(cfg, *args, **kwargs)
+        import datetime
+
+        import torch.distributed as dist
+
+        rank, world = int(os.environ.get("RANK", "0")), int(os.environ["WORLD_SIZE"])
+        # Own CPU (gloo) group with a long timeout: a rank may wait several minutes for its turn.
+        turns = dist.new_group(backend="gloo", timeout=datetime.timedelta(hours=1))
         wanted = cfg.device
         cfg.device = "cpu"
         try:
-            policy = original_make_policy(cfg, *args, **kwargs)
+            for turn in range(world):
+                if turn == rank:
+                    logging.info("Rank %d/%d: building the policy on CPU (one rank at a time).", rank, world)
+                    policy = original_make_policy(cfg, *args, **kwargs)
+                    _release_free_memory()
+                dist.barrier(group=turns)
         finally:
             cfg.device = wanted
+        dist.destroy_process_group(turns)
         base = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
         base.config.device = wanted
         logging.info("Policy built on CPU; FSDP will place one shard per GPU (device=%s).", wanted)
