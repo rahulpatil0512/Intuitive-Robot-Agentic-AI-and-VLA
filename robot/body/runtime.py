@@ -111,6 +111,23 @@ def policy_label(path: str) -> str:
     return Path(str(path)).name
 
 
+def training_rename_map(policy_dir: str) -> Dict[str, str]:
+    """The camera renaming the model was trained with (train_config.json next to the weights).
+
+    16 Dec 2026: VLA-JEPA was trained with camera1 -> exterior_1_left, camera2 -> exterior_2_left
+    (the names its pretrained base expects); without the same map the rollout refuses to start
+    ("Visual feature mismatch"). Models trained without a map get {} (nothing changes for them).
+    """
+    import json
+
+    f = Path(str(policy_dir)) / "train_config.json"
+    try:
+        rename = json.loads(f.read_text(encoding="utf-8")).get("rename_map") or {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in rename.items()} if isinstance(rename, dict) else {}
+
+
 @dataclass
 class MoveResult:
     hole: str
@@ -302,10 +319,14 @@ class VLARuntime:
         else:
             inference = SyncInferenceConfig()
 
+        rename_map = training_rename_map(policy)
+        if rename_map:
+            log.info("camera names as in training: %s", rename_map)
         saved_argv = sys.argv
         sys.argv = [saved_argv[0]]            # RolloutConfig reads --policy.path from sys.argv
         try:
             return RolloutConfig(robot=rcfg, policy=pcfg, strategy=BaseStrategyConfig(), inference=inference,
+                                 rename_map=rename_map,
                                  fps=float(self.rc.get("fps", 30)), duration=0.0, task=task,
                                  play_sounds=False, interactive=False, device=self.device or "cuda",
                                  status_interval_s=float(self.rc.get("health_log_s", 5.0)),

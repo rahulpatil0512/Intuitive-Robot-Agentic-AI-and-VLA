@@ -17,6 +17,13 @@ from pathlib import Path
 # gripper got a 5-step range). Must be set before lerobot is imported.
 os.environ["HF_LEROBOT_CALIBRATION"] = str(Path.home() / ".cache" / "huggingface" / "lerobot" / "calibration")
 
+# Hugging Face models (base models of the VLAs, Whisper) come from / download to the model folder on
+# E:, never to C:. 16 Dec 2026: VLA-JEPA in the app downloaded Qwen3-VL-2B (4 GB) to the C: cache
+# although it was already in E:\Rahul\model. A value set in the terminal still wins.
+_MODEL_HUB = Path(r"E:\Rahul\model\huggingface\hub")
+if _MODEL_HUB.is_dir():
+    os.environ.setdefault("HF_HUB_CACHE", str(_MODEL_HUB))
+
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
