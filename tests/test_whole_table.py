@@ -256,6 +256,7 @@ def test_model_list_and_choice(tmp_path):
     from robot.body.models import list_models
     cfg = load_config()
     cfg["training"]["output_dir"] = str(tmp_path)
+    cfg["vla"]["models"] = []                    # no curated list: every checkpoint in output_dir
     _fake_model(tmp_path, "smolvla_pills_target_trim2", "020000", "smolvla", "pills_target_trim2")
     _fake_model(tmp_path, "act_pills_target_trim2", "010000", "act", "pills_target_trim2")
     _fake_model(tmp_path, "diffusion_pills_target", "020000", "diffusion", "pills_target")
@@ -273,3 +274,40 @@ def test_model_list_and_choice(tmp_path):
     assert cfg["vla"]["policy_path"] == ms["act_pills_target_trim2"].path
     assert app.choose_model(ms["diffusion_pills_target"].path) == ""
     assert cfg["runtime"]["stall_leave_s"] == 20           # untrimmed data: it waits at rest first
+
+
+def test_the_app_offers_only_the_models_listed_in_config(tmp_path):
+    """17 Dec: one checkpoint per trained model, in the order of vla.models - not every checkpoint."""
+    from robot.body.models import list_models
+    cfg = load_config()
+    cfg["training"]["output_dir"] = str(tmp_path)
+    act = _fake_model(tmp_path, "act_pills_target_trim2", "020000", "act", "pills_target_trim2")
+    _fake_model(tmp_path, "act_pills_target_trim2", "010000", "act", "pills_target_trim2")   # not listed
+    jepa = _fake_model(tmp_path, "vla_jepa_seed1000", "060000", "vla_jepa", "pills_target_trim2")
+    cfg["vla"]["models"] = [str(act), {"path": str(jepa), "label": "VLA-JEPA - step 60000"},
+                            {"path": str(tmp_path / "missing"), "label": "pi0.5 - not trained yet"}]
+    cfg["vla"]["policy_path"] = str(act)
+    ms = list_models(cfg)
+    assert [m.name for m in ms] == ["ACT", "VLA-JEPA", "pi0.5"]
+    assert ms[0].default and ms[0].step == "020000" and ms[1].label == "VLA-JEPA - step 60000"
+    assert ms[1].language and ms[1].usable
+    assert not ms[2].usable and "not found" in ms[2].why_not
+
+
+def test_after_that_adds_to_the_waiting_steps_and_unchecked_finds_are_not_pills():
+    from robot.brain.reasoner import appends_to_queue, careful_question
+    assert appends_to_queue("and after that the green one to bin 1")
+    assert not appends_to_queue("no wait, the blue one should go to bin 1 instead")
+    assert not appends_to_queue("do the red one first")
+    assert careful_question("which colour has the most pills?")
+    assert not careful_question("put the red pill in bin 1")
+
+    from types import SimpleNamespace
+    from robot.senses.scene_vlm import SceneReader
+    r = SceneReader.__new__(SceneReader)
+    r.check_with_vlm, r.vlm, r._cache = True, object(), {}
+    r.eyes = SimpleNamespace(vlm_ok=lambda: True)
+    sp = SimpleNamespace(x=100, y=50, color="red")
+    assert not r.confirmed(sp) and not r.rejected(sp)       # not checked yet
+    r._cache[(100 // 12, 50 // 12, "red")] = "screw"
+    assert r.rejected(sp) and not r.confirmed(sp)

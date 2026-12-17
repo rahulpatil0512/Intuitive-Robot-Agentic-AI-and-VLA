@@ -172,9 +172,9 @@ class RobotApp:
                     self._ptt_key = kh if not why else None
                     if why:
                         log.warning("Push-to-talk key %s not available: %s", key, why)
-                    self.agent.talk_hint = ("Hold the space bar, the Talk button" +
+                    self.agent.talk_hint = ("To talk: hold the space bar, the Talk button" +
                                             (" or the right Ctrl key" if not why and key == "ctrl_r" else "") +
-                                            " while you talk to me. Stop works without it.")
+                                            " while you speak. \"Stop\" works without it.")
         except Exception as exc:  # noqa: BLE001
             log.exception("loading failed")
             self.error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, (RuntimeError, FileNotFoundError)) \
@@ -190,6 +190,8 @@ class RobotApp:
         self.stage = "ready"
         self.feed.add("event", f"Ready in {self.load_s} s. Everything is loaded.", kind="ready")
         self.agent.greet()
+        for note in getattr(self.agent, "startup_notes", []):    # shown, not spoken (17 Dec)
+            self.feed.add("event", note, kind="hint")
         threading.Thread(target=self._watch_goodbye, name="goodbye-watch", daemon=True).start()
         return True
 
@@ -360,6 +362,7 @@ class RobotApp:
         live = getattr(agent, "live", None)
         holes: List[Dict[str, Any]] = []
         spots: List[Any] = []
+        unsure: set = set()
         known = False
         try:
             scene = live.scene(timeout=0.0) if live is not None else agent.eyes.look(use_vlm=False)
@@ -367,6 +370,10 @@ class RobotApp:
                 holes.append({"name": h.name, "occupied": bool(h.occupied), "color": h.color if h.occupied else None,
                               "uncertain": bool(h.uncertain)})
             spots, known = list(getattr(scene, "spots", [])), bool(getattr(scene, "spots_known", False))
+            reader = getattr(agent, "scene_reader", None)
+            if reader is not None and hasattr(reader, "rejected"):
+                spots = [sp for sp in spots if not reader.rejected(sp)]   # 17 Dec: VLM said "not a pill"
+                unsure = {id(sp) for sp in spots if not reader.confirmed(sp)}   # not checked yet
         except Exception:  # noqa: BLE001
             pass
         moved: Dict[str, int] = {}
@@ -378,10 +385,13 @@ class RobotApp:
                     bins.setdefault(str(r["bin"]), {"seen": [], "moved": 0})["seen"].append(r.get("color") or "pill")
         for sp in spots:
             if sp.where.startswith("bin "):
-                bins.setdefault(sp.where[4:], {"seen": [], "moved": 0})["seen"].append(sp.color)
+                # 17 Dec: a find the VLM has not checked yet is shown grey ("checking"), not as a pill
+                b = bins.setdefault(sp.where[4:], {"seen": [], "moved": 0})
+                b.setdefault("unsure", []).append(sp.color) if id(sp) in unsure else b["seen"].append(sp.color)
         for b, n in moved.items():
             bins.setdefault(b, {"seen": [], "moved": 0})["moved"] = n
-        loose = [{"color": sp.color, "place": ("lying " if sp.pose == "lying" else "") + sp.place()}
+        loose = [{"color": sp.color, "place": ("lying " if sp.pose == "lying" else "") + sp.place(),
+                  "unsure": id(sp) in unsure}
                  for sp in spots if sp.where == "table" or getattr(sp, "detail", "") == "bin edge"]
         reading = getattr(getattr(agent, "scene_reader", None), "latest", None)
         if reading is not None and time.time() - reading.t < 90:
@@ -391,8 +401,8 @@ class RobotApp:
                      for t in reading.elsewhere() if t.on not in ("bin 1", "bin 2", "bin 3")]
         out["table"] = {"holes": holes, "bins": bins, "n_bins": int(self.cfg["scene"]["bins"]),
                         "loose": loose,
-                        "spots": [{"x": sp.x, "y": sp.y, "r": sp.r, "color": sp.color, "where": sp.where}
-                                  for sp in spots],
+                        "spots": [{"x": sp.x, "y": sp.y, "r": sp.r, "color": sp.color, "where": sp.where,
+                                   "unsure": id(sp) in unsure} for sp in spots],
                         "whole_table": known, "eyes": live.status() if live is not None else {}}
         done = [r for r in agent.hands.history if r.get("outcome") not in ("cancelled", "requeued")]
         out["stats"] = {"moves": len(done), "done": sum(1 for r in done if r.get("outcome") == "done")}

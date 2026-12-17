@@ -21,11 +21,11 @@ from robot.config import PROJECT_ROOT, resolve
 # policy types whose model class has supports_rtc() (LeRobot 0.7, lerobot/policies/*/modeling_*.py)
 RTC_TYPES = {"smolvla", "pi0", "pi05", "groot", "evo1", "molmoact2", "lingbot_vla_v2"}
 NAMES = {"smolvla": "smolVLA", "act": "ACT", "diffusion": "Diffusion Policy", "pi0": "pi0", "pi05": "pi0.5",
-         "pi0_fast": "pi0-FAST", "xvla": "X-VLA", "groot": "GR00T N1.5", "vqbet": "VQ-BeT", "tdmpc": "TD-MPC",
-         "wall_x": "WALL-OSS", "multi_task_dit": "Multi-task DiT"}
+         "pi0_fast": "pi0-FAST", "xvla": "X-VLA", "groot": "GR00T N1.7", "vqbet": "VQ-BeT", "tdmpc": "TD-MPC",
+         "wall_x": "WALL-OSS", "multi_task_dit": "Multi-task DiT", "evo1": "EVO-1", "vla_jepa": "VLA-JEPA"}
 # policies that read the sentence (vision-language-action); the others only see cameras + state
 LANGUAGE = {"smolvla", "pi0", "pi05", "pi0_fast", "xvla", "groot", "wall_x", "evo1", "molmoact2",
-            "lingbot_vla_v2", "multi_task_dit"}
+            "lingbot_vla_v2", "multi_task_dit", "vla_jepa"}
 
 
 @dataclass
@@ -116,13 +116,33 @@ def model_info(path: Any) -> Optional[ModelInfo]:
                      trimmed=trimmed, size_mb=round(size, 1), usable=usable, why_not=why, label=label)
 
 
+def listed_models(entries: List[Any]) -> Dict[str, ModelInfo]:
+    """vla.models in config.yaml (17 Dec): the app offers exactly these, in this order - one checkpoint
+    per trained model. An entry is a path, or {path: ..., label: ...}."""
+    found: Dict[str, ModelInfo] = {}
+    for entry in entries:
+        path, label = (entry, "") if isinstance(entry, str) else (str(entry.get("path") or ""), str(entry.get("label") or ""))
+        info = model_info(path)
+        if info is None:
+            p = resolve(path)
+            info = ModelInfo(path=_rel(p), run=p.name, step="", type="?", name=label.split(" - ")[0] or p.name,
+                             language=False, inference="sync", dataset="", target=False, trimmed=False,
+                             size_mb=0.0, usable=False, why_not="not found on this PC: " + str(p))
+        if label:
+            info.label = label
+        found[info.path] = info
+    return found
+
+
 def list_models(cfg: Dict[str, Any]) -> List[ModelInfo]:
-    """Every checkpoint under training.output_dir (newest training first), plus vla.policy_path."""
+    """vla.models from config.yaml when set (the curated list), else every checkpoint under
+    training.output_dir (newest training first); plus vla.policy_path, marked as the default."""
     from robot.tools.lerobot_cli import LeRobot
     out = resolve(str(cfg["training"].get("output_dir", "outputs/train")))
-    found: Dict[str, ModelInfo] = {}
+    entries = (cfg.get("vla") or {}).get("models") or []
+    found: Dict[str, ModelInfo] = listed_models(entries) if entries else {}
     runs = sorted((d for d in out.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True) \
-        if out.is_dir() else []
+        if out.is_dir() and not entries else []
     for run in runs:
         ckpts = run / "checkpoints"
         if not ckpts.is_dir():

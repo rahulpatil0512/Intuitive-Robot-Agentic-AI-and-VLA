@@ -656,9 +656,13 @@ class Eyes:
         allowed = masks["skip"]
         if ref is not None:
             allowed = allowed & (cv2.absdiff(img, ref).max(axis=2) > float(pc.get("spot_diff", 35)))
-        colourful = (sat >= int(pc.get("spot_sat", 90))) & (val >= 50)
-        warm_val = int(pc.get("warm_min_val", WARM_MIN_VAL))
         in_bin = masks["in_bin"]
+        # 17 Dec: in the black bins a pill is often only partly visible (the bin's wall, other pills)
+        # and in shadow: there a smaller, darker coloured patch counts too. Every candidate outside the
+        # holes is checked by the VLM before the person hears of it (robot/senses/scene_vlm.py).
+        colourful = ((sat >= int(pc.get("spot_sat", 90))) & (val >= 50)) | \
+                    (in_bin & (sat >= int(pc.get("bin_spot_sat", 70))) & (val >= int(pc.get("bin_spot_val", 35))))
+        warm_val = int(pc.get("warm_min_val", WARM_MIN_VAL))
         classes = {
             "red": colourful & ((hue < 9) | (hue >= 170)),
             "orange": colourful & (hue >= 9) & (hue < 21) & (val >= warm_val),
@@ -672,25 +676,29 @@ class Eyes:
         }
         r = self.map.radius()
         a_min = max(20, int(float(pc.get("spot_min_area", 0.8)) * r * r))
+        a_min_bin = max(12, int(float(pc.get("bin_spot_min_area", 0.7)) * r * r))   # a partly hidden pill
         a_max = int(float(pc.get("spot_max_area", 18.0)) * r * r)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         found: List[Spot] = []
         for color, m in classes.items():
             m = (m & allowed).astype(np.uint8)
-            if int(m.sum()) < a_min:
+            strict = color in ("black", "white")         # no colour to go by: shape must be pill-like
+            if int(m.sum()) < (a_min if strict else min(a_min, a_min_bin)):
                 continue
             m = cv2.morphologyEx(cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
             n, lab, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
-            strict = color in ("black", "white")         # no colour to go by: shape must be pill-like
             for i in range(1, n):
                 x, y, w, h, area = (int(v) for v in stats[i])
-                if not a_min <= area <= a_max:
+                cx, cy = int(cents[i][0]) + x0, int(cents[i][1]) + y0
+                partial = not strict and bool(in_bin[min(int(cents[i][1]), in_bin.shape[0] - 1),
+                                                     min(int(cents[i][0]), in_bin.shape[1] - 1)])
+                if not (a_min_bin if partial else a_min) <= area <= a_max:
                     continue
                 aspect = max(w, h) / max(1, min(w, h))
                 fill = area / float(max(1, w * h))
-                if aspect > (3.0 if strict else 4.0) or fill < (0.45 if strict else 0.3):
+                if aspect > (3.0 if strict else 5.0 if partial else 4.0) or \
+                        fill < (0.45 if strict else 0.25 if partial else 0.3):
                     continue
-                cx, cy = int(cents[i][0]) + x0, int(cents[i][1]) + y0
                 el, ang = _elongation(lab == i)
                 found.append(Spot(where=self._where(cx, cy, masks["bins"]), color=color, x=cx, y=cy,
                                   r=max(4, int(max(w, h) / 2)), area=area, elong=el, angle=ang))

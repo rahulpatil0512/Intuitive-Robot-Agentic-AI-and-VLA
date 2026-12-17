@@ -116,6 +116,28 @@ vla:
   # after ~0.9 s every time. smolVLA trim2:
   # outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model
   policy_path: "outputs/train/act_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model"
+  # 17 Dec: the app's start screen offers exactly these - ONE checkpoint per trained model, the final
+  # (highest) step. Only ACT, smolVLA and Diffusion were compared offline (3 Dec, all at their final
+  # step: ACT and smolVLA 81 % target accuracy, Diffusion 75 %); the others are untested on the arm.
+  # Empty list = every checkpoint under training.output_dir (the old behaviour).
+  models:
+    - {path: "outputs/train/act_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model",
+       label: "ACT - step 20000 (2 Dec, the default)"}
+    - {path: "outputs/train/smolvla_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model",
+       label: "smolVLA - step 20000 (1 Dec)"}
+    - {path: "outputs/train/diffusion_intuitive_pills_48_target_trim2/checkpoints/020000/pretrained_model",
+       label: "Diffusion Policy - step 20000 (2 Dec)"}
+    - {path: "outputs/train/vla_study/dit_seed1000/checkpoints/060000/pretrained_model",
+       label: "Multi-task DiT - step 60000 (12 Dec)"}
+    - {path: "outputs/train/vla_study/evo1_seed1000/checkpoints/060000/pretrained_model",
+       label: "EVO-1 - step 60000 (12 Dec)"}
+    - {path: "outputs/train/vla_study/xvla_seed1000/checkpoints/060000/pretrained_model",
+       label: "X-VLA - step 60000 (12 Dec)"}
+    - {path: "D:/Intuitive Robot VLA Models/outputs/vla_jepa_seed1000/checkpoints/060000/pretrained_model",
+       label: "VLA-JEPA - step 60000 (13 Dec)"}
+    # GR00T: the app copy (Windows paths, bfloat16 so the 3B model fits one 11 GB card; README_app_copy.txt)
+    - {path: "D:/Intuitive Robot VLA Models/app_models/groot_seed1000_015000",
+       label: "GR00T N1.7 - step 15000 (14 Dec, LoRA, bfloat16: slower)"}
   # The sentence the VLA gets. It MUST be the same in recording and at runtime.
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
@@ -265,6 +287,8 @@ agent:
   talk: brief                    # brief = say the plan once, then only problems and "All done."
                                  # full = also "First, ..." / "Done. The red pill is in bin 2." per pill
   stream_replies: true           # speak the first sentence while the LLM still writes the rest
+  speak_scene_notes: false       # 17 Dec: no "By the way, I also see a pill on the floor" unasked
+                                 # (the table panel shows it)
 
 llm:                          # understands what you say
   enabled: true
@@ -324,7 +348,9 @@ live:
   cover_diff: 25          # this % of the holder area changed = a hand or the arm over it: pause
                           # (7 Dec: a pill lying ON the holder changes ~2 %, a hand most of it)
   after_move_quiet_s: 3   # changes this soon after the arm moved were made by the robot: not announced
-  announce: true          # say scene changes ("I can see a red pill in the top left hole now")
+  announce: false         # say scene changes ("I can see a red pill in the top left hole now").
+                          # 17 Dec: false - the robot speaks only when spoken to; the app's table
+                          # panel shows every change at once
   announce_delay_s: 3.0   # wait until the table is calm this long, then one sentence for everything
                           # (7 Dec: 1.5 s announced hands moving pills around, every second)
   announce_gone: false    # also say "... is gone" / "bin 2 is empty now" (false: the person did it)

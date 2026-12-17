@@ -284,6 +284,23 @@ class SceneReader:
         threading.Thread(target=loop, daemon=True, name="scene-auto").start()
         return stop.set
 
+    def confirmed(self, spot) -> bool:
+        """The VLM said this candidate IS a pill (or there is no VLM check at all)."""
+        if not self.check_with_vlm or self.vlm is None:
+            return True
+        try:
+            if not self.eyes.vlm_ok():          # VLM down: nothing would ever be checked
+                return True
+        except Exception:
+            pass
+        return _is_pill(self._cache.get((spot.x // 12, spot.y // 12, spot.color), ""))
+
+    def rejected(self, spot) -> bool:
+        """The VLM already said this candidate is NOT a pill (a reflection, a cable, the bin's mesh).
+        17 Dec: the app's table panel and picture leave such finds out, also in the bins."""
+        ans = self._cache.get((spot.x // 12, spot.y // 12, spot.color), "")
+        return bool(ans) and not _is_pill(ans)
+
     def _check(self, img, spot) -> str:
         """Ask the VLM about one candidate (cached by position and colour)."""
         key = (spot.x // 12, spot.y // 12, spot.color)

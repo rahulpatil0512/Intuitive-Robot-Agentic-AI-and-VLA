@@ -141,24 +141,18 @@
     modelsKey = key;
     const sel = $("model-select");
     sel.textContent = "";
-    const groups = {};
-    for (const m of models) (groups[m.name] = groups[m.name] || []).push(m);
     let remembered = "";
     try { remembered = localStorage.getItem("robot.model") || ""; } catch (e) { /* private window */ }
     const def = models.find((m) => m.default && m.usable) || models.find((m) => m.usable);
     const pick = models.find((m) => m.path === remembered && m.usable) || def;
-    for (const [name, list] of Object.entries(groups)) {
-      const g = document.createElement("optgroup");
-      g.label = name + (list[0].language ? " (vision-language-action)" : "");
-      for (const m of list) {
-        const o = document.createElement("option");
-        o.value = m.path;
-        o.textContent = m.label.replace(name + " - ", "") + (m.default ? "  (default)" : "")
-          + (m.usable ? "" : "  - cannot drive this arm");
-        o.disabled = !m.usable;
-        g.appendChild(o);
-      }
-      sel.appendChild(g);
+    // 17 Dec: one line per trained model (config.yaml vla.models), in that order
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m.path;
+      o.textContent = m.label.replace(/ \(([^)]*), the default\)$/, " ($1)") + (m.default ? "  - default" : "")
+        + (m.usable ? "" : "  - " + (m.why_not.startsWith("not found") ? "not found" : "cannot drive this arm"));
+      o.disabled = !m.usable;
+      sel.appendChild(o);
     }
     if (pick) sel.value = pick.path;
     aboutModel();
@@ -166,7 +160,7 @@
   function aboutModel() {
     const m = (S.models || []).find((x) => x.path === $("model-select").value);
     if (!m) { $("model-about").textContent = ""; return; }
-    const bits = [m.name, m.inference === "rtc" ? "real-time chunking" : "one chunk at a time",
+    const bits = [m.name + (m.language ? " (vision-language-action)" : ""), m.inference === "rtc" ? "real-time chunking" : "one chunk at a time",
       m.trimmed ? "trained on the trimmed recordings (starts at once)" : "trained on the full recordings (waits at rest first)",
       Math.round(m.size_mb) + " MB"];
     $("model-about").textContent = bits.join(" \u00b7 ");
@@ -387,22 +381,25 @@
     for (let i = 1; i <= n; i++) {
       const info = (t.bins || {})[String(i)] || { seen: [], moved: 0 };
       const pills = info.seen || [];
+      const unsure = info.unsure || [];                  // 17 Dec: found, the vision model still checks it
       const b = bins.children[i - 1];
-      const key = pills.join(",") + "/" + (info.moved || 0);
+      const key = pills.join(",") + "/" + unsure.join(",") + "/" + (info.moved || 0);
       if (b.dataset.key === key) continue;
       b.dataset.key = key;
       b.title = t.whole_table ? "What the camera sees in this bin" : "Pills the arm put here";
       let note = b.querySelector(".bin-moved");
       if (!note) { note = el("div", "bin-moved"); b.appendChild(note); }
       note.textContent = info.moved ? info.moved + " moved here this session" : "";
-      b.querySelector(".cnt").textContent = pills.length ? `${pills.length} pill${pills.length > 1 ? "s" : ""}` : "empty";
+      b.querySelector(".cnt").textContent = (pills.length ? `${pills.length} pill${pills.length > 1 ? "s" : ""}` : "empty")
+        + (unsure.length ? ` (+${unsure.length} checking)` : "");
       const box = b.querySelector(".bin-pills");
       box.textContent = "";
       pills.forEach((c) => box.appendChild(pillDot(c)));
+      unsure.forEach(() => { const d = pillDot("unknown"); d.classList.add("checking"); d.title = "Checking if this is a pill"; box.appendChild(d); });
     }
     const loose = t.loose || [];
     const lb = $("loose");
-    const lkey = loose.map((x) => x.color + x.place).join("|");
+    const lkey = loose.map((x) => x.color + x.place + (x.unsure ? "?" : "")).join("|");
     if (lb.dataset.key !== lkey) {
       lb.dataset.key = lkey;
       lb.textContent = "";
@@ -412,7 +409,9 @@
         for (const x of loose) {
           const it = el("span", "item");
           if (x.checked) it.title = "Vision model: " + x.checked;
-          it.append(pillDot(x.color), el("span", null, x.place || "loose"));
+          const dot = pillDot(x.unsure ? "unknown" : x.color);
+          if (x.unsure) { dot.classList.add("checking"); it.title = "Checking if this is a pill"; }
+          it.append(dot, el("span", null, (x.unsure ? "something " : "") + (x.place || "loose")));
           lb.appendChild(it);
         }
         lb.appendChild(el("span", "muted", "(seen; the arm picks from the holder)"));
@@ -443,6 +442,7 @@
     const area = layout.area || [];
     if (area.length > 2) out += '<polygon class="area" points="' + area.map((p) => p.join(",")).join(" ") + '"/>';
     for (const sp of ((S.table || {}).spots || [])) {
+      if (sp.unsure) continue;                           // drawn once the vision model said "pill"
       const rr = Math.max(7, sp.r + 5);
       out += '<circle class="spot-ring" cx="' + sp.x + '" cy="' + sp.y + '" r="' + rr + '"/>';
       out += '<circle class="spot" cx="' + sp.x + '" cy="' + sp.y + '" r="' + rr + '" stroke="' + pillColor(sp.color) + '"/>';

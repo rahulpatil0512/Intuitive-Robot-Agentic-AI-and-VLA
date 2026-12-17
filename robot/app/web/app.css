@@ -353,6 +353,7 @@ kbd {
 .hole-slot button.editable { cursor: pointer; }
 .hole-slot button.editable:hover { transform: scale(1.06); }
 .hole-slot .bead { width: 32px; height: 32px; border-radius: 50%; box-shadow: inset -3px -4px 6px rgba(0, 0, 0, .28), inset 3px 3px 5px rgba(255, 255, 255, .35), 0 2px 5px rgba(0, 0, 0, .3); animation: pop .3s ease; }
+.pill.checking { background: transparent !important; border: 1.5px dashed var(--faint); }
 .hole-slot .bead.unsure { outline: 2px dashed rgba(15, 23, 42, .5); outline-offset: 2px; }
 @keyframes pop { from { transform: scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
 .hole-slot span { font-size: 10.5px; color: #475569; font-weight: 600; white-space: nowrap; }
@@ -431,6 +432,18 @@ kbd {
   padding: 5px 10px; border-radius: 999px; font-size: 12.5px; cursor: pointer;
 }
 .hint:hover { color: var(--text); border-color: rgba(94, 234, 212, .4); }
+/* 17 Dec: "What you can say" (instead of the long spoken greeting) */
+.help { margin-top: 10px; border: 1px solid var(--card-border); border-radius: 12px; background: var(--card); }
+.help summary { cursor: pointer; padding: 8px 12px; font-size: 13px; color: var(--muted); list-style: none; user-select: none; }
+.help summary::-webkit-details-marker { display: none; }
+.help summary::before { content: "?"; display: inline-grid; place-items: center; width: 18px; height: 18px; margin-right: 8px;
+  border-radius: 50%; border: 1px solid var(--card-border); font-size: 11px; font-weight: 700; color: var(--accent); }
+.help[open] summary { color: var(--text); border-bottom: 1px solid var(--line); }
+.help-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; padding: 10px 12px 4px; font-size: 13px; }
+.help-grid b { display: block; margin-bottom: 4px; color: var(--text); font-weight: 600; }
+.help-grid ul { margin: 0; padding-left: 16px; color: var(--muted); }
+.help-grid li { margin: 2px 0; }
+.help-note { margin: 4px 12px 10px; font-size: 12px; color: var(--faint); }
 
 /* dialog, toast, ended */
 .modal { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: rgba(3, 6, 14, .55); backdrop-filter: blur(4px); animation: fade .2s ease; }
