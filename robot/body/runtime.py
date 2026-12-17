@@ -393,7 +393,11 @@ class VLARuntime:
         self._serve_thread.start()
         if self.rc.get("warmup", True):
             t1 = time.monotonic()
-            self.timings["warmup_inferences_ms"] = self.warmup(int(self.rc.get("warmup_inferences", 2)))
+            try:
+                self.timings["warmup_inferences_ms"] = self.warmup(int(self.rc.get("warmup_inferences", 2)))
+            except RuntimeError:
+                self.close()                   # arm home, motors off, GPU memory free
+                raise
             self.timings["warmup_s"] = round(time.monotonic() - t1, 2)
         self.timings["total_load_s"] = round(time.monotonic() - t0, 2)
         self.loaded = True
@@ -462,6 +466,12 @@ class VLARuntime:
                     else:
                         policy.select_action(pre)
             except Exception as exc:  # noqa: BLE001 - some policies need a history (Diffusion): skip
+                m = (re.search(r"'([\w.\-\[\]]+)' is required but not installed", str(exc))
+                     or re.search(r"No module named '([\w.\-]+)'", str(exc)))
+                if m or isinstance(exc, ImportError):
+                    # 17 Dec (GR00T, dm-tree): found at the first task, the engine died there. Say it now.
+                    raise RuntimeError(f"this model cannot run here: the Python package "
+                                       f"'{m.group(1) if m else exc}' is not installed") from exc
                 log.info("warm-up inference skipped for %s: %s", self.policy_type or "this policy", exc)
                 break
             if str(device).startswith("cuda"):
@@ -562,6 +572,17 @@ class VLARuntime:
         self.controller.end_segment()
         return self._wait(lambda: not self.controller.running, timeout)
 
+    def _missing_package(self) -> str:
+        """The name of a Python package the policy said it needs but cannot import, else ''."""
+        lines = list(self.tap.lines) if self.tap is not None else []
+        tb = getattr(self.controller, "failure_traceback", "") or "" if self.controller is not None else ""
+        for ln in lines[-40:] + tb.splitlines()[-5:]:
+            m = (re.search(r"'([\w.\-\[\]]+)' is required but not installed", ln)
+                 or re.search(r"No module named '([\w.\-]+)'", ln))
+            if m:
+                return m.group(1)
+        return ""
+
     def _check_engine(self) -> Optional[str]:
         if self.controller is not None and self.controller.failed:
             tb = self.controller.failure_traceback or ""
@@ -588,6 +609,12 @@ class VLARuntime:
         for i, (hole, bin_) in enumerate(steps):
             nxt = steps[i + 1] if i + 1 < n else None
             res = self._one_move(hole, bin_, i, n, switch=switch, has_next=nxt is not None)
+            missing = self._missing_package() if res.outcome == "error" else ""
+            if missing:
+                # 17 Dec (GR00T): a reload cannot install a package - it only loaded the model a second
+                # time, ran out of GPU memory and left the cameras off. Say what is missing instead.
+                res.note = f"this model needs the Python package '{missing}', which is not installed"
+                recovered = True
             if res.outcome == "error" and self.rc.get("auto_recover", True) and not recovered \
                     and self._check_engine():
                 # Last resort: the inference engine died (e.g. ran out of actions). Reload once.
@@ -940,6 +967,19 @@ class VLARuntime:
             logging.getLogger("lerobot").removeHandler(self.tap)
         self.loaded = False
         self.state.update(state="closed")
+        # 17 Dec: give the policy's GPU memory back. Before, recover() loaded GR00T (3B) a second time
+        # next to the old copy that was still referenced here: out of memory on the 11 GB card.
+        self.controller = self.strategy = self.ctx = self.robot = None
+        self._serve_thread = None
+        try:
+            import gc
+
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class PersistentArm:

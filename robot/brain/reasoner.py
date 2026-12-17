@@ -507,7 +507,9 @@ def parse_decision(data: Any, world: World) -> Optional[Decision]:
         action = "answer"
     if action not in ACTIONS:
         return None
-    why = re.sub(r"\s+", " ", re.sub(r"\bP\d+\b\s*", "", str(data.get("why") or ""))).strip()
+    why = re.sub(r"\s*\(\s*P\d+\s*\)", "", str(data.get("why") or ""))      # "red pill (P2)" (17 Dec: "()")
+    why = re.sub(r"\s+", " ", re.sub(r"\bP\d+\b\s*", "", why)).strip()
+    why = re.sub(r"\s+([.,;:])", r"\1", why)
     if _RESTATES.search(why):
         why = ""      # 8 Dec eval: "A red pill is being placed into bin 1." - a restatement, not a reason
     d = Decision(action=action, say=str(data.get("say") or "").strip(), think=str(data.get("think") or "").strip(),
