@@ -360,6 +360,9 @@ class VLARuntime:
         rcfg = self._rollout_config(first_task)
         self.ctx = build_rollout_context(rcfg, LinkedEvent(self._parent))
         self.timings["load_policy_and_connect_s"] = round(time.monotonic() - t0, 2)
+        half = self._half_precision(rcfg)
+        if half:
+            self.timings["half_precision"] = half
         try:
             import os
 
@@ -404,6 +407,60 @@ class VLARuntime:
         self.state.update(state="idle")
         self._emit("loaded", timings=dict(self.timings), mock=self.mock)
         return dict(self.timings)
+
+    # Policies whose fp16 actions were compared with bf16 on the same input and noise (17 Dec, GR00T:
+    # at most 0.5 deg apart, mean 0.1 deg). Others stay as they are until they are checked the same way.
+    HALF_OK = ("groot",)
+
+    def _half_precision(self, rcfg) -> str:
+        """vla.runtime.half_precision (auto): a bfloat16 policy runs in float16 on GPUs without fast bf16.
+
+        17 Dec, GR00T N1.7 (3B) on the RTX 2080 Ti (Turing has no bf16 tensor cores): 11 s per plan in
+        bf16 (part of the model stayed fp32, 9.6 GB, the card was full) - the arm waited and stalled.
+        In fp16: 0.44 s per plan, 6.7 GB. Returns what was done ('' = nothing).
+        """
+        mode = str(self.rc.get("half_precision", "auto")).lower()
+        if mode in ("off", "false", "no", "0"):
+            return ""
+        try:
+            import functools
+
+            import torch
+            policy = self.ctx.policy.policy
+            pcfg = getattr(policy, "config", None)
+            ptype = str(getattr(pcfg, "type", "") or self.policy_type or "").lower()
+            if not torch.cuda.is_available() or not str(rcfg.device).startswith("cuda"):
+                return ""
+            wants_bf16 = getattr(pcfg, "dtype", None) == torch.bfloat16 or bool(getattr(pcfg, "use_bf16", False))
+            fast_bf16 = torch.cuda.get_device_capability(torch.device(rcfg.device))[0] >= 8
+            if not wants_bf16 or (mode == "auto" and fast_bf16) or ptype not in self.HALF_OK:
+                return ""
+            inner = getattr(policy, "_groot_model", None)
+            (inner if inner is not None else policy).half()
+            if hasattr(pcfg, "use_bf16"):
+                pcfg.use_bf16 = False                  # its own bf16 autocast off; ours below is fp16
+            targets = [policy]
+            base = policy.get_base_model() if hasattr(policy, "get_base_model") else None
+            if base is not None and base is not policy:
+                targets.append(base)
+            orig = getattr(base if base is not None else policy, "predict_action_chunk")
+
+            @functools.wraps(orig)                     # the RTC engine inspects the signature
+            def predict_fp16(*args, **kwargs):
+                with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    out = orig(*args, **kwargs)
+                return out.float() if torch.is_tensor(out) else out
+
+            for t in targets:
+                object.__setattr__(t, "predict_action_chunk", predict_fp16)
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+            log.info("half precision: %s runs in float16 (GPU without fast bfloat16)", ptype)
+            return "float16"
+        except Exception:  # noqa: BLE001 - keep the policy as it was
+            log.exception("half precision failed; the policy runs unchanged")
+            return ""
 
     def _setup_bin_patch(self) -> None:
         """vla.empty_bins_at_rest: the policy sees EMPTY bins until the arm leaves its rest pose

@@ -135,9 +135,10 @@ vla:
        label: "X-VLA - step 60000 (12 Dec)"}
     - {path: "D:/Intuitive Robot VLA Models/outputs/vla_jepa_seed1000/checkpoints/060000/pretrained_model",
        label: "VLA-JEPA - step 60000 (13 Dec)"}
-    # GR00T: the app copy (Windows paths, bfloat16 so the 3B model fits one 11 GB card; README_app_copy.txt)
+    # GR00T: the app copy (Windows paths, bfloat16 + use_bf16; the runtime runs it in float16 on the
+    # RTX 2080 Ti: 0.44 s per plan instead of 11 s, 6.7 GB; vla.runtime.half_precision; README_app_copy.txt)
     - {path: "D:/Intuitive Robot VLA Models/app_models/groot_seed1000_015000",
-       label: "GR00T N1.7 - step 15000 (14 Dec, LoRA, bfloat16: slower)"}
+       label: "GR00T N1.7 - step 15000 (14 Dec, LoRA, runs in float16)"}
   # The sentence the VLA gets. It MUST be the same in recording and at runtime.
   # No colour on purpose: the VLA learns HOW to pick from a hole; the AI finds
   # WHICH hole holds the pill the user asked for.
