@@ -269,28 +269,26 @@ def test_a_sentence_without_pressing_gets_a_hint_once():
     assert hints == ["Can you hear me?"]                       # once, not for every sentence
 
 
-def test_the_greeting_waits_for_a_settled_picture():
-    """8 Dec robot test: "I don't see any pills on the table. Shall I sort them by colour ...?" """
+def test_the_greeting_is_one_short_hello_for_the_time_of_day():
+    """17 Dec: just a greeting that fits the time and a friendly question - no table report, no offer
+    to sort (the offer drew hole-to-bin arrows before any task), no instructions (they are in the app)."""
+    import time as _t
+    from robot.brain.agent import time_greeting
     cfg = load_config()
     eyes = SimEyes(dict(zip(HOLES, ["red", "blue", "blue", "red"])))
     arm = SimArm(eyes)
     voice = Lines(arm)
     agent = Agent(cfg, eyes, arm, voice, None, sync=True)
-
-    class Live:
-        n = 0
-
-        def ready(self):
-            self.n += 1
-            return self.n > 5                                  # settled after ~0.5 s
-
-        def last_frame(self):
-            return np.zeros((4, 4, 3), np.uint8)
-
-        def scene(self, timeout=0.0):
-            return eyes.look()
-    eyes.live = Live()
-    agent.greet()
-    assert eyes.live.n > 5 and "don't see any pills" not in voice.lines[-1]
-    assert "red pill in the top left hole" in voice.lines[-1]
+    agent.talk_hint = "To talk: hold the space bar."
+    agent.greet(_t.strptime("2026-12-17 09:30", "%Y-%m-%d %H:%M"))
+    said = voice.lines[-1]
+    assert said.startswith("Good morning!") and said.endswith("?") and len(said.split()) <= 10
+    assert "pill" not in said and "bin" not in said and "space bar" not in said
+    assert agent.pending is None and agent.question == "" and agent.plan_overlay()["proposal"] == []
+    assert agent.startup_notes == ["To talk: hold the space bar."]       # shown in the app instead
+    for hhmm, start in (("14:00", "Good afternoon!"), ("19:00", "Good evening!"), ("23:30", "Hi!"),
+                        ("02:00", "Hi!"), ("05:00", "Good morning!")):
+        t = _t.strptime("2026-12-17 " + hhmm, "%Y-%m-%d %H:%M")
+        g = time_greeting(t)
+        assert g.startswith(start) or (start == "Hi!" and g.startswith("Hello!")), (hhmm, g)
     agent.close()

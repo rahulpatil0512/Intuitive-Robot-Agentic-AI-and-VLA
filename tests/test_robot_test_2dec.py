@@ -259,7 +259,8 @@ def test_app_loads_runs_and_closes(sim_app):
     assert "Arm" in names and "Speech recognition" not in names
     assert all(p["status"] in ("ok", "failed") for p in app.parts.values())
     assert app.feed.since(0)[0]["kind"] == "ready"
-    assert wait_for(lambda: any(i["who"] == "robot" and "ready" in i["text"] for i in app.feed.since(0)))
+    assert wait_for(lambda: any(i["who"] == "robot" and i["text"].startswith(("Good ", "Hi", "Hello"))
+                                for i in app.feed.since(0)))            # 17 Dec: the short hello
     st = app.state()
     assert st["sim"] and st["arm"]["state"] == "idle" and len(st["table"]["holes"]) == 4
     assert app.say("put the red pill in bin 2") == "queued"

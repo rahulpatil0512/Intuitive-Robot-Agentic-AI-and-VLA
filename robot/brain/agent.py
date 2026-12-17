@@ -97,6 +97,23 @@ _CAPS = re.compile(r"\b(?:what (?:can|could) you do|what you can do|what are you
                    r"what (?:are )?your (?:skills|abilities)|help me understand you|what can i ask)\b")
 
 
+def time_greeting(now: Optional[time.struct_time] = None) -> str:
+    """A short hello that fits the time of day, then a friendly question (17 Dec: one simple,
+    conversational greeting - no table report, no instructions)."""
+    t = now or time.localtime()
+    h = t.tm_hour
+    if 5 <= h < 12:
+        options = ["Good morning! How are you today?", "Good morning! How's your morning going?"]
+    elif 12 <= h < 17:
+        options = ["Good afternoon! How's your day going?", "Good afternoon! How are you doing?"]
+    elif 17 <= h < 21:
+        options = ["Good evening! How was your day?", "Good evening! How are you doing?"]
+    else:
+        options = ["Hi! It's getting late - how are you holding up?",
+                   "Hello! Working late today? How are you doing?"]
+    return options[(t.tm_yday + t.tm_min) % len(options)]
+
+
 def normalise_text(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())).strip()
 
@@ -233,56 +250,32 @@ class Agent:
         state["trace"]["ms"] = round((time.monotonic() - t0) * 1000, 1)
         self._log(state)
 
-    def greet(self) -> None:
-        """Hello + what is on the table (once; later only changes are told) + an offer."""
-        seen = ""
-        reading = None
-        live = getattr(self.eyes, "live", None)
-        if live is not None and hasattr(live, "ready"):
-            # 8 Dec robot test: "I don't see any pills on the table. Shall I sort them by colour ...?"
-            # The hello came before the live eyes had a settled picture (the first camera frames can
-            # be dark). Wait until every hole has a calm state (normally ~1 s; at most greet_wait_s).
-            t_end = time.monotonic() + float(self.opts.get("greet_wait_s", 8.0))
-            while time.monotonic() < t_end:
-                try:
-                    if live.ready() and live.last_frame() is not None:
-                        break
-                except Exception:  # noqa: BLE001
-                    break
-                time.sleep(0.1)
-        if self.scene_reader is not None:
-            try:
-                # OpenCV only: the hello is not kept waiting; the VLM checks the finds right after
-                # (scene auto-read) and the robot mentions pills it finds off the table by itself
-                reading = self.scene_reader.read(use_vlm=False)
-                from robot.senses.scene_vlm import describe
-                seen = describe(reading)
-                if not reading.things:
-                    seen = ""                      # nothing found: let the holder check below decide
-            except Exception:  # noqa: BLE001
-                log.exception("scene reading for the greeting failed")
-        if not seen:
-            try:
-                seen = (live.scene(timeout=3.0) if live is not None else self.eyes.look(use_vlm=False)).describe()
-            except Exception:  # noqa: BLE001
-                pass
-        text = "Hello, I'm ready." + (f" {seen}" if seen else "") + " " + self._offer(reading)
+    def greet(self, now: Optional[time.struct_time] = None) -> None:
+        """One short, friendly hello for the time of day - nothing else (17 Dec).
+
+        The table is shown in the app (it updates by itself) and the robot talks about it when asked;
+        how to use the app is in the app's help panel. So no table description, no offer to sort
+        (an offer drew hole-to-bin arrows before any task was given) and no instructions here.
+        Things the person must know (push-to-talk, a moved camera) go to the app as notes."""
+        text = time_greeting(now)
+        self.startup_notes = []
         align = getattr(self.eyes, "align_info", {}) or {}
         if align and not align.get("ok", True):
             # the camera's view moved more than the eyes can correct by themselves
-            text += (" Careful: my camera picture does not match my table setup any more, so I may "
-                     "misread the holes. Please run setup-scene.")
+            self.startup_notes.append("My camera picture does not match my table setup any more, so I may "
+                                      "misread the holes. Please run setup-scene.")
         hint = getattr(self, "talk_hint", "")
         if hint:
-            text += " " + hint                            # push-to-talk: once, at the start
+            self.startup_notes.append(hint)               # push-to-talk
         self.last_said = text
         self._remember("robot", text)
-        if seen:
-            self.tell_scene(text)
         self.voice.say(text)
 
     def on_scene_reading(self, reading: Any) -> None:
-        """A new VLM-checked reading: mention a pill found OFF the table (the floor) once, when quiet."""
+        """A new VLM-checked reading. 17 Dec: the robot no longer speaks about the table unasked
+        (agent.speak_scene_notes: false); the app's table panel shows pills off the table anyway."""
+        if not self.opts.get("speak_scene_notes", False):
+            return
         found = {(t.color, t.where) for t in reading.things if t.on == "floor"}
         new = found - self._told_far
         if not new or self.busy or self.hands.busy():
@@ -303,29 +296,6 @@ class Agent:
                 "like: sort them by colour, or put a red one in bin 2. I can see pills anywhere on the "
                 "table, in the bins and on the floor, and I remember what you asked today. "
                 "Say stop at any time and I stop at once.")
-
-    def _offer(self, reading: Any = None) -> str:
-        """A useful next step for what lies on the table (the robot thinks ahead)."""
-        try:
-            v = self._view()
-        except Exception:  # noqa: BLE001
-            return "What should I do?"
-        free = [h for h in v.holes if v.has_pill(h)]
-        colors = sorted({v.color(h) for h in free if v.color(h)})
-        if not free:
-            if v.outside:
-                return "Put a pill into the holder and tell me where it should go."
-            return "Put pills into the holder, then tell me what to do."
-        if len(colors) > 1 and len(colors) <= v.n_bins and len(colors) == len({v.color(h) for h in free}):
-            steps = self._propose(v, "sort them by colour", "bin")
-            if steps:
-                # "yes" sorts them; anything else is a new request (the offer is simply dropped)
-                self.pending = {"kind": "confirm", "llm": True, "steps": steps, "mode": "add",
-                                "text": "sort them by colour"}
-                self.question = "Shall I sort them by colour?"
-                return "Shall I sort them by colour, " + self._proposal(steps) + "?"
-            return "What should I do with them?"
-        return "What should I do with " + ("it?" if len(free) == 1 else "them?")
 
     def stop_now(self, reason: str = "stop") -> None:
         """Emergency stop from a key or the app's STOP button (any thread, no LLM)."""
@@ -474,7 +444,10 @@ class Agent:
                 self._say(state, "Goodbye. It was nice working with you.")
                 state["go_on"] = False
                 return state
-            if _ACK.match(t_norm) and not self.question and not self.pending:
+            if _ACK.match(t_norm) and not self.question and not self.pending \
+                    and not self.last_said.rstrip().endswith("?"):
+                # 17 Dec: after a friendly question ("How are you today?") "Good, thanks" is part of the
+                # conversation: the LLM answers it, not a fixed "Okay."
                 state["trace"]["guard"] = "acknowledgement"
                 self._say(state, "You're welcome." if re.search(r"\bthank", t_norm) else "Okay.")
                 return state
@@ -510,7 +483,7 @@ class Agent:
                 self.tell_scene(said)
                 return state
         corr = is_correction(text) if not parse(text).items or not parse(text).items[0].bin else None
-        if corr is not None and (self.told_scene is not None or self.scene_reader is not None):
+        if corr is not None:   # 17 Dec: the app shows what the robot sees, even before it says so
             # "No, there are total 3 blue pills." - the person corrects what the robot saw: look again
             # carefully (VLM too) and answer honestly (7 Dec: it planned a move instead)
             state["trace"]["guard"] = "correction: look again"

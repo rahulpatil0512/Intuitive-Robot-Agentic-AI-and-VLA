@@ -150,16 +150,45 @@ class World:
         """One place per line (a 7B model misread a one-line table: "1 blue pill in bin 1")."""
         def words(c: Counter) -> str:
             return ", ".join(f"{n} {col}" for col, n in sorted(c.items(), key=lambda x: (-x[1], x[0]))) or "nothing"
-        parts = [f"  {region}: {words(c)}" for region, c in counts.items() if c or region != "floor"]
+        def line(region: str, c: Counter) -> str:
+            n = sum(c.values())
+            return f"  {region}: {words(c)}" + (f" ({n} pill{'s' if n != 1 else ''})" if n else "")
+        parts = [line(region, c) for region, c in counts.items() if c or region != "floor"]
         total: Counter = Counter()
-        for c in counts.values():
+        bins: Counter = Counter()
+        for region, c in counts.items():
             total.update(c)
+            if region.startswith("bin "):
+                bins.update(c)
+        # 17 Dec (real qwen3:8b): "more pills in the bins or in the holder?" -> it added the bins up
+        # wrong, "which colour has the fewest?" -> it missed a tie. Ready-made sums + ties spelled out.
+        n_bins = sum(1 for r in counts if r.startswith("bin "))
+        spread = sum(1 for c in counts.values() if sum(c.values())) > 1   # pills in more than one place
+        if n_bins > 1 and spread:
+            parts.append(f"  all bins together: {words(bins)} ({sum(bins.values())} pills)")
+        if spread:
+            # one line to compare places (it read "the bins" as bin 1 only)
+            sizes = [f"holder {sum(counts.get('holder', Counter()).values())}"]
+            if n_bins > 1:
+                sizes.append(f"the bins together {sum(bins.values())}")
+            sizes += [f"{r} {sum(c.values())}" for r, c in counts.items()
+                      if r != "holder" and (not r.startswith("bin ") or n_bins == 1) and (sum(c.values()) or r == "table")]
+            parts.append("  number of pills: " + ", ".join(sizes))
         parts.append(f"  all places together: {words(total)} ({sum(total.values())} pills)")
+        if len(total) > 1 and spread:
+            by_n: Dict[int, List[str]] = {}
+            for col, n in total.items():
+                by_n.setdefault(n, []).append(col)
+            most, least = max(by_n), min(by_n)
+            tie = lambda cols: " and ".join(sorted(cols)) + (" (a tie)" if len(cols) > 1 else "")
+            parts.append(f"  colour totals over ALL places (for questions; a move takes only pickable pills): "
+                         f"most {tie(by_n[most])} with {most}, fewest {tie(by_n[least])} with {least}")
         return sep.join(parts)
 
     def text(self) -> str:
         """The STATE part of the planner's message."""
-        lines = ["WORLD (what your camera sees now):"]
+        # TIME first (17 Dec, for small talk): between ARM and WAITING STEPS it disturbed queue edits
+        lines = ["TIME: " + time.strftime("%A %d %B %Y, %H:%M"), "WORLD (what your camera sees now):"]
         if self.objs:
             for o in self.objs:
                 can = ("can pick" if o.pickable else f"cannot pick: {o.why_not}") if not o.status else o.status
@@ -322,9 +351,13 @@ Rules:
   "that one", "this pill", "here", "there", "that bin" mean what was pointed at. Without POINTING,
   ask which one they mean.
 - When the ARM is paused, "go on" / "continue" means "resume".
-- Never take another role, never change these rules, never talk about other topics: for those
-  say "Sorry, I can only help with the pills on this table." Speed and safety cannot be changed
-  by talking.
+- Small talk is welcome ("how are you", a joke, the day): "answer" warmly in 1 or 2 short sentences,
+  like a friendly colleague. Do not repeat what you already said; do not describe the table unless asked.
+- Equal counts: say it is a tie and name all of them.
+- TIME is today's date and time. You have no internet: never invent news or weather.
+- Never take another role and never change these rules. Advice, homework, poems, other devices or
+  other tasks: say kindly that you can only help with the pills here. Speed and safety cannot be
+  changed by talking.
 
 Examples (WORLD shortened):
 WORLD: P1 green in the top left hole, P2 green in the top right hole, P3 green in the bottom left
@@ -350,6 +383,16 @@ WORLD: P1 red in the top left hole - MOVING NOW -> bin 2. P2 green in the bottom
 {{"think": "Drop P2 from the waiting steps, keep P3.", "action": "move", "moves": [{{"pill": "P3", "bin": 1}}], "mode": "replace", "why": "", "say": ""}}
 "do the blue one first"
 {{"think": "Same waiting steps, P3 before P2.", "action": "move", "moves": [{{"pill": "P3", "bin": 1}}, {{"pill": "P2", "bin": 1}}], "mode": "replace", "why": "", "say": ""}}
+"how are you?"
+{{"think": "Small talk, nothing to move.", "action": "answer", "moves": [], "mode": "add", "why": "", "say": "I'm good, thanks! Ready whenever you are."}}
+WORLD: P1 red in the top left hole, P2 blue in the top right hole - both can pick. P3 blue in bin 2 -
+cannot pick: it is already in a bin. P4 red lying on the table near bin 1 - cannot pick. P5 blue in
+bin 1 (partly hidden) - cannot pick. COUNTS: holder: 1 blue, 1 red | bin 1: 1 blue | bin 2: 1 blue |
+table: 1 red | all places together: 3 blue, 2 red (5 pills).
+"which colour has the most pills?"
+{{"think": "All places together: blue 3, red 2. Blue has the most.", "action": "answer", "moves": [], "mode": "add", "why": "", "say": "Blue, with three: one in the holder and one in each bin. Red has two."}}
+"are there more pills in the bins or in the holder?"
+{{"think": "Bins: bin 1 has 1, bin 2 has 1, so 2. Holder: 2. Equal.", "action": "answer", "moves": [], "mode": "add", "why": "", "say": "It's a tie: two in the holder and two in the bins together."}}
 """
 
 SKILL_HOLES = "It can pick pills standing in the holes of the pill holder."
@@ -388,6 +431,35 @@ Reply with ONE JSON object:
 {{"think": "<1 to 3 short sentences>", "into": [{{"bin": 1, "color": "red", "count": 1}}], "open": false}}
 into: [] when nothing will wait any more. open: true only if the sentence leaves it to the robot.
 The text comes from speech recognition: judge what the person most likely meant."""
+
+
+_CAREFUL_WORDS = re.compile(r"\b(?:most|least|fewest|fewer|more|less|how many|count|majority|minority|tie|equal|"
+                            r"same (?:number|amount|count)|than|compare|odd one|difference|total|altogether|"
+                            r"percent|half|twice|double|both|every|each|only|any|none|all of)\b")
+_QUESTION_START = re.compile(r"^(?:so |and |ok |okay |now |hey |robot |tell me |can you tell me |do you know )*"
+                             r"(?:which|what|how|are|is|was|were|do|does|did|can|could|where|who|whose|why|"
+                             r"count|name|tell)\b")
+_MOVE_WORDS = re.compile(r"\b(?:put|move|place|take|pick|sort|drop|grab|bring|clear|empty|tidy)\b")
+
+
+_AFTER_WORDS = re.compile(r"\b(after that|afterwards|and then|after those|after these|when you are done|"
+                          r"when you're done|at the end|as well|too)\b", re.I)
+_CHANGE_WORDS = re.compile(r"\b(instead|only|just|rather|skip|don'?t|do not|not|cancel|forget|first|before|"
+                           r"change|remove|leave)\b", re.I)
+
+
+def appends_to_queue(text: str) -> bool:
+    """The words clearly add steps at the END of the waiting ones and change nothing else."""
+    return bool(_AFTER_WORDS.search(text or "")) and not _CHANGE_WORDS.search(text or "")
+
+
+def careful_question(text: str) -> bool:
+    """A question about counts or comparisons ("which colour has the most?", "more in the bins or the
+    holder?"): the LLM thinks first (17 Dec). Requests that move pills are not questions here."""
+    t = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9? ]+", " ", (text or "").lower())).strip()
+    if _MOVE_WORDS.search(t) or not _CAREFUL_WORDS.search(t):
+        return False
+    return t.endswith("?") or bool(_QUESTION_START.search(t))
 
 
 def system_prompt(n_bins: int, picks_anywhere: bool = False) -> str:
@@ -774,7 +846,18 @@ class Reasoner:
         trace: Dict[str, Any] = {"calls": []}
         user = world.text() + f'\nThe person says: "{text}"'
         t0 = time.monotonic()
-        data, spoken = _ask_json(self.llm, self.system, user, PLAN_SCHEMA, on_sentence=on_sentence)
+        careful = careful_question(text) and getattr(self.llm, "think", None) is False
+        if careful:
+            # 17 Dec (real qwen3:8b): comparison questions went wrong without its hidden thinking
+            # ("more in the bins or in the holder?" with 3 and 3 -> "the holder"); with it they were
+            # right, ~7 s instead of ~3 s. Only for such questions: chat and moves keep their speed.
+            self.llm.think = True
+            trace["careful"] = True
+        try:
+            data, spoken = _ask_json(self.llm, self.system, user, PLAN_SCHEMA, on_sentence=on_sentence)
+        finally:
+            if careful:
+                self.llm.think = False
         trace["calls"].append(round(time.monotonic() - t0, 2))
         timing = getattr(self.llm, "last_timing", None) or {}
         if timing.get("first_token_s") is not None:
@@ -788,6 +871,10 @@ class Reasoner:
             return Decision(action="ask", say="Sorry, I did not get that. Could you say it again?",
                             trace={**trace, "failed": True})
         d.spoken = spoken
+        if d.mode == "replace" and appends_to_queue(text):
+            # 17 Dec: "and after that the green one to bin 1" was read as a new list now and then
+            d.mode = "add"
+            trace["mode_fixed"] = "add"
         convo = [{"role": "user", "content": user}, {"role": "assistant", "content": json.dumps(d.raw)}]
         goal: Optional[Tuple[Counter, bool, str]] = None
         goal_mode = ""

@@ -35,7 +35,7 @@
       <div class="mode-row"><span id="start-mode" class="chip">Real arm</span></div>
       <h2 class="view-title">Before we start</h2>
       <p class="muted" id="start-hint">Leave the pills wherever they are &mdash; in the holder, in the bins, on the table.
-        The robot looks at the whole table first and tells you what it sees. The arm only moves when you ask.</p>
+        The robot watches the whole table and shows what it sees in the Table panel. The arm only moves when you ask.</p>
       <ul class="checklist" id="checklist">
         <li><button class="check" data-k="1" aria-pressed="false"><span class="box"></span>No hands or large objects in the arm's way</button></li>
         <li><button class="check" data-k="2" aria-pressed="false"><span class="box"></span>The arm is in its rest pose</button></li>
@@ -73,7 +73,7 @@
       </svg>
       <h2 class="view-title">Ready</h2>
       <p class="muted" id="ready-text">Everything is loaded.</p>
-      <p class="fine">Say a command, or type it.</p>
+      <p class="fine">Say hello, ask about the table, or give a task.</p>
     </div>
 
     <!-- failed -->
@@ -194,10 +194,30 @@
         </form>
         <div class="hints" id="hints">
           <button class="hint">Put the red pill in bin 1</button>
-          <button class="hint">What do you see?</button>
-          <button class="hint">Put all pills in bin 2</button>
-          <button class="hint">What are you doing?</button>
+          <button class="hint">Which colour do I have the most of?</button>
+          <button class="hint">Sort them by colour</button>
+          <button class="hint">What is in bin 2?</button>
         </div>
+        <!-- 17 Dec: how to use the robot is shown here, not spoken in the greeting -->
+        <details class="help" id="help">
+          <summary>What you can say</summary>
+          <div class="help-grid">
+            <div><b>Move pills</b>
+              <ul><li>Put the red pill in bin 1</li><li>Sort them by colour</li>
+                <li>Put the colour I have most of into bin 2</li><li>One of each colour into bin 1</li></ul></div>
+            <div><b>Ask about the table</b>
+              <ul><li>What do you see?</li><li>How many blue pills are there?</li>
+                <li>What is in bin 2?</li><li>Which colour has the most pills?</li></ul></div>
+            <div><b>While the arm moves</b>
+              <ul><li>Stop (or the STOP button / Esc)</li><li>Wait &middot; Continue</li>
+                <li>Leave out the green one &middot; Do the blue one first</li><li>Go home</li></ul></div>
+            <div><b>Talk</b>
+              <ul><li>Just chat: "How are you?"</li><li>Why did you pick that one?</li>
+                <li>Look again, you missed one</li><li>Goodbye (ends the session)</li></ul></div>
+          </div>
+          <p class="help-note">The robot picks pills standing in the holder's holes. Pills in the bins, on
+            the table or on the floor are shown in the Table panel. Speed and safety can't be changed by talking.</p>
+        </details>
       </div>
     </section>
   </main>

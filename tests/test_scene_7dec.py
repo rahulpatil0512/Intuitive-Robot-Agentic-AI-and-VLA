@@ -138,13 +138,13 @@ def test_runtime_turns_the_others_patch_off_when_the_move_is_done():
 
 
 # ================================================================ the talk ===
-def test_greeting_says_the_scene_once_and_offers_to_sort():
+def test_greeting_offers_nothing_so_yes_moves_nothing():
+    """17 Dec: the hello no longer proposes to sort (its proposal drew arrows before any task)."""
     from tests.test_agent import make
     agent, arm, voice, eyes, llm = make(["red", "blue", "red", "blue"], [])
     agent.greet()
-    assert "Shall I sort them by colour" in voice.lines[-1]
-    agent.handle("yes")
-    assert sorted((c, b) for c, h, b in arm.moves) == [("blue", 2), ("blue", 2), ("red", 1), ("red", 1)]
+    assert "sort" not in voice.lines[-1] and agent.pending is None
+    assert agent.plan_overlay()["proposal"] == [] and agent.plan_overlay()["steps"] == []
     agent.close()
 
 
@@ -164,5 +164,4 @@ def test_session_notes_and_told_line_reach_the_llm():
     agent.handle("what did I ask you before?")
     msg = llm.users[-1]
     assert 'asked "put the red pill in bin 2" -> red top left -> bin 2: done' in msg
-    assert "already told the person: what is on the table" in msg
     agent.close()

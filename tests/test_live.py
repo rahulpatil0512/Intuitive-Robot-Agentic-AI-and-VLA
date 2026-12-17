@@ -222,7 +222,7 @@ def test_agent_uses_live_scene_no_photo_and_checks_after_move():
     from robot.brain.agent import Agent
     from robot.body.sim import SimArm
     cfg, table, eyes = setup({"top left": "red", "top right": "blue"}, detect_hz=50, stable_frames=3,
-                             after_move_quiet_s=0.5, announce_delay_s=0.1)
+                             after_move_quiet_s=0.5, announce_delay_s=0.1, announce=True)
     arm = SimArm(table, move_s=0.3)
     live = LivePerception(eyes, table, cfg, busy=arm.busy).start()
     eyes.live = live
@@ -231,7 +231,7 @@ def test_agent_uses_live_scene_no_photo_and_checks_after_move():
     ann = Announcer(cfg, live, mouth, can_speak=lambda: not agent.busy and not arm.busy()).start()
     try:
         agent.greet()
-        assert "I see a red pill in the top left hole" in mouth.lines[0]
+        assert mouth.lines[0].endswith("?") and "pill" not in mouth.lines[0]   # 17 Dec: a hello only
         assert agent.handle("put the red pill in bin 2")
         assert arm.moves == [("red", "top left", 2)]
         assert not any("take a look" in s.lower() for s in mouth.lines)
